@@ -201,4 +201,4 @@ An app with [`single_instance`](/docs/app-zon#single-instance) has one owner per
 
 The root alone keys ownership, as it keys the folders: another `single_instance` app launched on a root that an app already owns hands its launch to that app.
 
-On macOS and Linux the owner holds `.native-sdk-instance.lock` inside its data folder and records its socket address there. Later launches can find that socket even when they use a different temporary or runtime directory. The kernel releases the lock when the process exits, including after a crash. Network filesystems may provide unreliable locking. On Linux, launches with different roots can still reach GTK, which combines launches of the same bundle id into one process.
+On macOS and Linux the owner holds `.native-sdk-instance.lock` inside its data folder and records its socket address there. Later launches can find that socket even when they use a different temporary or runtime directory. The kernel releases the lock when the process exits, including after a crash. Network filesystems may provide unreliable locking.

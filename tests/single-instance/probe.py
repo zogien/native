@@ -139,22 +139,6 @@ def exercise_exfat(binary, work):
         subprocess.run(["hdiutil", "detach", volume], check=True)
 
 
-@contextlib.contextmanager
-def separate_session(env):
-    if sys.platform != "linux":
-        yield env
-        return
-    # Two GTK primaries with the same bundle id need independent session buses.
-    with subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address=1"],
-                          stdout=subprocess.PIPE, text=True) as bus:
-        try:
-            address = bus.stdout.readline().strip()
-            assert address, "private D-Bus session failed to start"
-            yield dict(env, DBUS_SESSION_BUS_ADDRESS=address)
-        finally:
-            bus.terminate()
-
-
 def exercise_routing(binary, work, *, distinct_runtime):
     work.mkdir()
     cwd = work / "caller"
@@ -183,7 +167,7 @@ def exercise_routing(binary, work, *, distinct_runtime):
         assert any(Path(a["TMPDIR"]).glob("*.sock"))
         secondary(binary, cwd, a, "control-a")
         wait_for(lambda: logs[0].read_bytes() == payload("control-a"), first)
-        with separate_session(b) as b, primary(binary, work, b) as second:
+        with primary(binary, work, b) as second:
             wait_for(logs[1].exists, second)
             assert any(Path(b["TMPDIR"]).glob("*.sock"))
             secondary(binary, cwd, b, "control-b")
@@ -244,12 +228,18 @@ def exercise(binary, work, bundle_id):
         wait_for(lambda: log.read_bytes().endswith(b"\0via-env"), owner)
         secondary(binary, cwd, env, "--native-data-dir", alias, "via-flag")
         wait_for(lambda: log.read_bytes() == os.fsencode(cwd.resolve()) + b"\0via-flag", owner)
-        if sys.platform == "darwin":
-            other_log = work / "other.bin"
-            other_env = dict(env, LAUNCH_PROBE_LOG=str(other_log))
-            with primary(binary, work, other_env, "--native-data-dir", str(work / "other")) as other:
-                wait_for(other_log.exists, other)
-                assert owner.poll() is None
+        # Another root runs beside it. On Linux both share one session
+        # bus (CI runs this probe in one dbus-run-session), so GTK must not
+        # fold the second launch into the first process.
+        other_log = work / "other.bin"
+        other_env = dict(env, LAUNCH_PROBE_LOG=str(other_log))
+        with primary(binary, work, other_env, "--native-data-dir", str(work / "other")) as other:
+            wait_for(other_log.exists, other)
+            secondary(binary, cwd, dict(other_env, NATIVE_SDK_DATA_DIR=str(work / "other")), "to-other")
+            wait_for(lambda: other_log.read_bytes().endswith(b"\0to-other"), other)
+            assert owner.poll() is None and other.poll() is None
+            assert log.read_bytes() == os.fsencode(cwd.resolve()) + b"\0via-flag"
+            print(f"second root {other.pid} runs beside {owner.pid} and receives its own launches", flush=True)
 
     # Concurrent first opens of a previously absent lock file must converge
     # on one live primary. A burst can legitimately fill the core's queue.

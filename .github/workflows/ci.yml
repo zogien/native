@@ -470,8 +470,8 @@ jobs:
         run: |
           export GTK_A11Y=none NATIVE_SDK_TEST_REQUIRE_WM=1
           xvfb-run -a --server-args="-screen 0 1280x800x24" sh -c 'openbox --sm-disable & sleep 2; zig build test-linux-window-placement'
-      # Durable receipt for the GLib 2.72 fallback (the pre-2.74
-      # G_APPLICATION_DEFAULT_FLAGS shim in gtk_host.c): no stock image
+      # Durable receipt that gtk_host.c needs nothing newer than GLib
+      # 2.72, GTK 4.10's own GLib floor: no stock image
       # pairs an old glib with GTK >= 4.10 (only backport distros do),
       # and ubuntu 22.04 ships GTK 4.6 — so a clean compile is
       # impossible here by design. This pins the error SET instead:

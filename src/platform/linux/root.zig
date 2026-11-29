@@ -2117,12 +2117,23 @@ test "linux notifications carry only process-scoped record tokens" {
         "char *body_target = g_strconcat(\"body:\", token_copy ? token_copy : \"\", NULL);",
         "char *action_target = g_strconcat(\"action:\", token_copy, NULL);",
         ".kind = NATIVE_SDK_GTK_EVENT_NOTIFICATION_ACTIVATION,",
-        "native_sdk_choose_notification_backend(host->bundle_id);",
+        "native_sdk_choose_notification_backend();",
         "g_setenv(\"GNOTIFICATION_BACKEND\", \"freedesktop\", FALSE);",
     }) |pattern| try std.testing.expect(std.mem.indexOf(u8, host_source, pattern) != null);
     for ([_][]const u8{ "g_variant_new_string(command_copy)", "notification_actions", "action_command" }) |pattern| {
         try std.testing.expect(std.mem.indexOf(u8, host_source, pattern) == null);
     }
+}
+
+test "linux launches never fold into another process through GApplication" {
+    const host_source = @embedFile("gtk_host.c");
+    // Every launch is its own process; the manifest's single_instance
+    // (src/runtime/single_instance.zig) claims a data directory before
+    // GTK starts. A unique GApplication would hand later launches of the
+    // bundle id to the first process and drop their arguments.
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "gtk_application_new(host->bundle_id, G_APPLICATION_NON_UNIQUE);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "G_APPLICATION_DEFAULT_FLAGS") == null);
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "G_APPLICATION_FLAGS_NONE") == null);
 }
 
 test "linux transparent windows clear the main webview background" {
