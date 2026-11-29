@@ -73,6 +73,7 @@ const canvas = @import("canvas");
 const canvas_limits = @import("canvas_limits.zig");
 const platform = @import("../platform/root.zig");
 const runtime_clock = @import("clock.zig");
+const process_job = @import("process_job.zig");
 const persist_store = @import("persist_store.zig");
 const record_store = @import("record_store.zig");
 const relational_store = @import("relational_store.zig");
@@ -4450,6 +4451,12 @@ pub fn Effects(comptime Msg: type) type {
             /// crash the join discipline exists to prevent).
             child_mutex: SpinMutex = .{},
             child_id: ?std.process.Child.Id = null,
+            /// Windows: the job that owns the child's whole tree (see
+            /// `process_job`), published with `child_id` under the same
+            /// mutex. A kill terminates it; the task ends it after
+            /// reaping. An abandoned worker's job stays open, so the
+            /// tree still dies with the process.
+            child_job: ?process_job.Job = null,
             reaping: bool = false,
             /// A kill was requested (cancel or teardown). Read by the
             /// task so a kill that raced the child's publish still
@@ -16428,15 +16435,19 @@ pub fn Effects(comptime Msg: type) type {
             if (ctx.reaping) return;
             const id = ctx.child_id orelse return;
             if (builtin.os.tag == .windows) {
-                // Windows has no process groups in this sense: the
-                // direct-handle terminate cannot reach descendants, so
-                // an escaped grandchild holding the stdout pipe is
-                // converged by the teardown interruption (the threaded
-                // io cancels the blocked read) or, past the deadline,
-                // by the abandon net. Job objects would kill the whole
-                // tree properly — the future strengthening; not built
-                // here.
-                _ = std.os.windows.ntdll.NtTerminateProcess(id, @enumFromInt(1));
+                // The child's job holds its whole tree, so terminating
+                // it reaches every descendant still holding the stdout
+                // pipe and the worker's read sees EOF within
+                // milliseconds. Only a descendant that broke away from
+                // the job on purpose (CREATE_BREAKAWAY_FROM_JOB) is out
+                // of reach; the teardown interruption and the abandon
+                // net bound the worker then, as for an escaped process
+                // group on POSIX.
+                if (ctx.child_job) |job| {
+                    job.terminate();
+                } else {
+                    _ = std.os.windows.ntdll.NtTerminateProcess(id, @enumFromInt(1));
+                }
             } else {
                 // The child owns its process group (see the spawn in
                 // `runChild`), so the negative-pid form signals every
@@ -16596,15 +16607,36 @@ pub fn Effects(comptime Msg: type) type {
                 // read until the orphan exits on its own, stalling
                 // cancel's `.cancelled` terminal and any teardown
                 // joining the worker. Windows has no process groups in
-                // this sense; the direct-handle terminate stands alone
-                // there, as before (see `killPublishedChildCtx` for
-                // the descendant story on both platforms).
+                // this sense; the job below plays their part there (see
+                // `killPublishedChildCtx` for the descendant story on
+                // both platforms).
                 .pgid = if (builtin.os.tag == .windows) null else 0,
+                // Windows: start suspended so the child is in its own job
+                // (`process_job`) before it runs any code; adoption
+                // resumes it.
+                .start_suspended = process_job.supported,
             });
             var child = spawn_result catch return;
+            const job: ?process_job.Job = if (comptime process_job.supported)
+                process_job.Job.adopt(&child) catch {
+                    // Ownership could not be established, and the child
+                    // has run none of its own code: end it and report
+                    // the spawn as failed rather than run it unowned.
+                    // Said loudly, since the exit alone reads like a
+                    // missing executable.
+                    std.debug.print(
+                        "effects spawn: could not place '{s}' in a Windows job object; ending it before it runs and reporting spawn_failed rather than running its process tree unowned\n",
+                        .{ctx.argv()[0]},
+                    );
+                    child.kill(io);
+                    return;
+                }
+            else
+                null;
 
             ctx.child_mutex.lock();
             ctx.child_id = child.id;
+            ctx.child_job = job;
             ctx.child_mutex.unlock();
             // A cancel that raced the spawn still lands.
             if (ctx.kill_requested.load(.acquire)) killPublishedChildCtx(ctx);
@@ -16656,7 +16688,18 @@ pub fn Effects(comptime Msg: type) type {
 
             ctx.child_mutex.lock();
             ctx.reaping = true;
+            const owned_job = ctx.child_job;
+            ctx.child_job = null;
             ctx.child_mutex.unlock();
+            // Kills skip a reaping child, so the job is the task's alone
+            // now. After a requested kill, closing it ends whatever is
+            // left of the tree; a normal finish releases the survivors,
+            // which no longer hold the pipes.
+            defer if (comptime process_job.supported) {
+                if (owned_job) |job_value| {
+                    if (ctx.kill_requested.load(.acquire)) job_value.close() else job_value.release();
+                }
+            };
             const term = child.wait(io) catch {
                 ctx.exit = .{ .key = ctx.key, .code = effect_error_exit_code, .reason = .signaled };
                 if (ctx.kill_requested.load(.acquire)) ctx.exit.reason = .cancelled;

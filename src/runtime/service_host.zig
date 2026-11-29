@@ -9,6 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const effects = @import("effects.zig");
+const process_job = @import("process_job.zig");
 const platform = @import("../platform/root.zig");
 
 const max_frame_bytes: usize = 16 * 1024 * 1024;
@@ -75,6 +76,12 @@ pub fn ServiceHost(comptime Registry: type) type {
         next_request_id: u32 = 1,
         active_key: ?u64 = null,
         child_id: ?std.process.Child.Id = null,
+        /// Windows: the job owning the service child's whole tree (see
+        /// `process_job`), guarded by `mutex` like `child_id`.
+        child_job: ?process_job.Job = null,
+        /// A kill reached the child's job (shutdown or a hard deadline
+        /// kill), so retiring it ends what is left of the tree.
+        child_killed: bool = false,
         child_reaping: bool = false,
         request_timeout_ms: u32 = default_request_timeout_ms,
         active_request_id: ?u32 = null,
@@ -543,10 +550,32 @@ pub fn ServiceHost(comptime Registry: type) type {
                 .stderr = .inherit,
                 .create_no_window = builtin.os.tag == .windows,
                 .pgid = if (builtin.os.tag == .windows) null else 0,
+                // Windows: in its own job before it runs (`process_job`).
+                .start_suspended = process_job.supported,
             });
+            const job: ?process_job.Job = if (comptime process_job.supported)
+                process_job.Job.adopt(&child.*.?) catch {
+                    // Never run and not owned: end it and fail the start
+                    // rather than run the service unowned, loudly, since
+                    // the routed failure alone reads like a dead host.
+                    std.debug.print(
+                        "service host: could not place '{s}' in a Windows job object; ending it before it runs rather than running its process tree unowned\n",
+                        .{self.executable},
+                    );
+                    child.*.?.kill(self.io);
+                    child.* = null;
+                    return error.ServiceProcessJobUnavailable;
+                }
+            else
+                null;
             self.mutex.lockUncancelable(self.io);
             self.child_id = child.*.?.id;
+            self.child_job = job;
+            self.child_killed = false;
             self.child_reaping = false;
+            // A shutdown that ran before the child was published found
+            // nothing to kill; kill it now so the join below it ends.
+            if (self.shutting_down) self.killPublishedChildLocked();
             self.mutex.unlock(self.io);
             const stdout = child.*.?.stdout orelse return error.NoServiceStdout;
             var hello: [5]u8 = undefined;
@@ -562,10 +591,23 @@ pub fn ServiceHost(comptime Registry: type) type {
             if (child.*) |*value| {
                 self.mutex.lockUncancelable(self.io);
                 self.child_reaping = true;
+                // Kills skip a reaping child, so the job is ours alone.
+                const owned_job = self.child_job;
+                const killed = self.child_killed or self.shutting_down;
+                self.child_job = null;
                 self.mutex.unlock(self.io);
                 if (value.stdin) |file| file.close(self.io);
                 value.stdin = null;
                 _ = value.wait(self.io) catch {};
+                // After a kill or at shutdown, closing the job ends what
+                // is left of the service's tree; a service that just
+                // stopped releases its survivors, as the process group
+                // does on POSIX.
+                if (comptime process_job.supported) {
+                    if (owned_job) |job| {
+                        if (killed) job.close() else job.release();
+                    }
+                }
                 child.* = null;
                 self.mutex.lockUncancelable(self.io);
                 self.child_id = null;
@@ -578,7 +620,15 @@ pub fn ServiceHost(comptime Registry: type) type {
             if (self.child_reaping) return;
             const id = self.child_id orelse return;
             if (builtin.os.tag == .windows) {
-                _ = std.os.windows.ntdll.NtTerminateProcess(id, @enumFromInt(1));
+                // The job holds the whole tree, so a descendant that
+                // inherited the protocol stdout dies too and the
+                // worker's read sees EOF.
+                if (self.child_job) |job| {
+                    job.terminate();
+                    self.child_killed = true;
+                } else {
+                    _ = std.os.windows.ntdll.NtTerminateProcess(id, @enumFromInt(1));
+                }
             } else {
                 std.posix.kill(-id, .KILL) catch std.posix.kill(id, .KILL) catch {};
             }

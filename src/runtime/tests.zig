@@ -38,6 +38,7 @@ test {
     _ = @import("terminal_session_tests.zig");
     _ = @import("pty.zig");
     _ = @import("pty_windows.zig");
+    _ = @import("process_job.zig");
     _ = @import("ts_core_host_tests.zig");
     _ = @import("clock.zig");
     _ = @import("frame_profile.zig");

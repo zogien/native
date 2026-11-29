@@ -865,60 +865,198 @@ test "Windows background spawns run without an attached console" {
 
 const windows_process_test = struct {
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
     extern "kernel32" fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) callconv(.winapi) ?std.os.windows.HANDLE;
     extern "kernel32" fn TerminateProcess(hProcess: std.os.windows.HANDLE, uExitCode: u32) callconv(.winapi) i32;
+    extern "kernel32" fn WaitForSingleObject(hHandle: std.os.windows.HANDLE, dwMilliseconds: u32) callconv(.winapi) u32;
 
-    fn kill(pid: u32) void {
-        const process = OpenProcess(PROCESS_TERMINATE, 0, pid) orelse return;
-        defer std.os.windows.CloseHandle(process);
-        _ = TerminateProcess(process, 1);
+    /// A process the test watches and finally ends, held by handle from
+    /// the moment its pid is read: an open handle keeps the pid from
+    /// being reused, so neither the wait nor the cleanup kill can land on
+    /// an unrelated process that inherited the number.
+    const Held = struct {
+        handle: std.os.windows.HANDLE,
+
+        fn open(pid: u32) !Held {
+            return .{ .handle = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) orelse return error.TestUnexpectedResult };
+        }
+
+        fn exitsWithin(self: Held, timeout_ms: u32) bool {
+            return WaitForSingleObject(self.handle, timeout_ms) == WAIT_OBJECT_0;
+        }
+
+        /// Ends the process if it still runs, then drops the handle.
+        fn release(self: Held) void {
+            _ = TerminateProcess(self.handle, 1);
+            std.os.windows.CloseHandle(self.handle);
+        }
+    };
+
+    /// #39's launcher shape: cmd starts a PowerShell grandchild that
+    /// inherits the effect's stdout pipe and prints its pid, then cmd
+    /// exits at once. The grandchild stays in the spawn's job.
+    const launcher_script = "@echo off\r\nstart \"\" /b powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"$PID; Start-Sleep 60\"\r\n";
+
+    /// The Windows counterpart of the POSIX `set -m` escapee: the direct
+    /// child starts a grandchild with CREATE_BREAKAWAY_FROM_JOB that
+    /// inherits the effect's stdout, prints the grandchild's pid (or
+    /// `error <code>`), and exits. The job allows this deliberate
+    /// breakaway, so the grandchild is out of the job's reach.
+    const breakaway_script =
+        \\Add-Type -TypeDefinition @'
+        \\using System;
+        \\using System.Runtime.InteropServices;
+        \\public static class Breakaway {
+        \\    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        \\    struct STARTUPINFO {
+        \\        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+        \\        public int dwX; public int dwY; public int dwXSize; public int dwYSize;
+        \\        public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute; public int dwFlags;
+        \\        public short wShowWindow; public short cbReserved2; public IntPtr lpReserved2;
+        \\        public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError;
+        \\    }
+        \\    [StructLayout(LayoutKind.Sequential)]
+        \\    struct PROCESS_INFORMATION { public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId; }
+        \\    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        \\    static extern bool CreateProcess(string app, System.Text.StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+        \\    [DllImport("kernel32.dll")]
+        \\    static extern IntPtr GetStdHandle(int n);
+        \\    public static string Start(string command) {
+        \\        var si = new STARTUPINFO();
+        \\        si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        \\        si.dwFlags = 0x100;
+        \\        si.hStdInput = GetStdHandle(-10);
+        \\        si.hStdOutput = GetStdHandle(-11);
+        \\        si.hStdError = GetStdHandle(-12);
+        \\        PROCESS_INFORMATION pi;
+        \\        if (!CreateProcess(null, new System.Text.StringBuilder(command), IntPtr.Zero, IntPtr.Zero, true, 0x01000000 | 0x08000000, IntPtr.Zero, null, ref si, out pi))
+        \\            return "error " + Marshal.GetLastWin32Error();
+        \\        return pi.dwProcessId.ToString();
+        \\    }
+        \\}
+        \\'@
+        \\[Breakaway]::Start('powershell.exe -NoLogo -NoProfile -NonInteractive -Command Start-Sleep 60')
+        \\
+    ;
+
+    fn path(buffer: []u8, tmp: *const std.testing.TmpDir, name: []const u8) ![]const u8 {
+        return std.fmt.bufPrint(buffer, ".zig-cache\\tmp\\{s}\\{s}", .{ tmp.sub_path[0..], name });
+    }
+
+    fn firstLinePid(h: *Harness) !u32 {
+        return std.fmt.parseInt(u32, std.mem.trimEnd(u8, h.app_state.model.lineAt(0), "\r"), 10);
     }
 };
 
-test "Windows teardown interrupts a grandchild-held spawn read at half the deadline" {
+test "Windows cancel ends a spawn's whole tree, a grandchild holding stdout included" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // The launcher shape of #39: cmd starts a grandchild that inherits
-    // the effect's stdout pipe, then exits. Terminating the direct child
-    // cannot reach the grandchild, so only teardown's halfway interrupt
-    // ends the blocked read. The grandchild prints its pid first so the
-    // test can end it afterwards.
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "held.cmd",
-        .data = "@echo off\r\nstart \"\" /b powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"$PID; Start-Sleep 60\"\r\n",
-    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "held.cmd", .data = windows_process_test.launcher_script });
     var launcher_buffer: [256]u8 = undefined;
-    const launcher = try std.fmt.bufPrint(&launcher_buffer, ".zig-cache\\tmp\\{s}\\held.cmd", .{tmp.sub_path[0..]});
+    const launcher = try windows_process_test.path(&launcher_buffer, &tmp, "held.cmd");
 
     var h = try Harness.create();
     defer h.destroy();
-    const fx = &h.app_state.effects;
-    fx.spawn_join_deadline_ms = 2_000;
-
     test_argv = &.{ "cmd.exe", "/c", launcher };
     test_stdin = null;
     try h.app_state.dispatch(&h.harness.runtime, 1, .start);
     try waitForRealCompletion(&h, sawLine);
-    const holder_pid = try std.fmt.parseInt(u32, std.mem.trimEnd(u8, h.app_state.model.lineAt(0), "\r"), 10);
-    defer windows_process_test.kill(holder_pid);
+    const grandchild = try windows_process_test.Held.open(try windows_process_test.firstLinePid(&h));
+    defer grandchild.release();
+
+    const start_ns = clock_mod.monotonicNanoseconds();
+    try h.app_state.dispatch(&h.harness.runtime, 1, .stop);
+    try waitForRealCompletion(&h, sawExit);
+    const elapsed_ms = (clock_mod.monotonicNanoseconds() - start_ns) / std.time.ns_per_ms;
+
+    // Terminating the spawn's job reached the grandchild that cmd left
+    // holding stdout, so the read saw EOF and `cancelled` arrived.
+    // Terminating only the direct child (cmd, long gone) never got here.
+    try std.testing.expectEqual(effects_mod.EffectExitReason.cancelled, h.app_state.model.exit_reason.?);
+    try std.testing.expect(elapsed_ms < 5_000);
+    try std.testing.expect(grandchild.exitsWithin(5_000));
+    try std.testing.expectEqual(@as(usize, 0), h.app_state.effects.activeCount());
+}
+
+test "Windows teardown ends a spawn's whole tree and joins its worker at once" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "held.cmd", .data = windows_process_test.launcher_script });
+    var launcher_buffer: [256]u8 = undefined;
+    const launcher = try windows_process_test.path(&launcher_buffer, &tmp, "held.cmd");
+
+    var h = try Harness.create();
+    defer h.destroy();
+    const fx = &h.app_state.effects;
+    test_argv = &.{ "cmd.exe", "/c", launcher };
+    test_stdin = null;
+    try h.app_state.dispatch(&h.harness.runtime, 1, .start);
+    try waitForRealCompletion(&h, sawLine);
+    const grandchild = try windows_process_test.Held.open(try windows_process_test.firstLinePid(&h));
+    defer grandchild.release();
 
     const start_ns = clock_mod.monotonicNanoseconds();
     fx.deinit();
     const elapsed_ms = (clock_mod.monotonicNanoseconds() - start_ns) / std.time.ns_per_ms;
 
-    // The interrupt lands at half the 2 s deadline. Counting 1 ms polls
-    // instead put it past 15 s here, because each Windows sleep lasts a
-    // whole ~15.6 ms timer tick (the 116 s close linger at the default
-    // deadline).
-    try std.testing.expect(elapsed_ms < 5_000);
-    // The interrupt converged the worker, so it was joined, not abandoned.
+    // The job kill closed the last stdout write end, so the worker
+    // converged without waiting for the halfway interrupt (7.5 s at the
+    // default deadline), and the grandchild is gone with the tree.
+    try std.testing.expect(elapsed_ms < 3_000);
+    try std.testing.expect(grandchild.exitsWithin(5_000));
     try std.testing.expectEqual(@as(u32, 0), fx.abandoned_spawn_workers);
     for (&fx.slots) |*slot| {
         try std.testing.expect(slot.worker_thread == null);
         try std.testing.expect(slot.state.load(.acquire) != .running);
     }
+}
+
+test "Windows teardown interrupts a spawn read held by a breakaway descendant at half the deadline" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "breakaway.ps1", .data = windows_process_test.breakaway_script });
+    var script_buffer: [256]u8 = undefined;
+    const script = try windows_process_test.path(&script_buffer, &tmp, "breakaway.ps1");
+
+    var h = try Harness.create();
+    defer h.destroy();
+    const fx = &h.app_state.effects;
+    fx.spawn_join_deadline_ms = 2_000;
+    test_argv = &.{ "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script };
+    test_stdin = null;
+    try h.app_state.dispatch(&h.harness.runtime, 1, .start);
+    try waitForRealCompletion(&h, sawLine);
+    const line = std.mem.trimEnd(u8, h.app_state.model.lineAt(0), "\r");
+    // An enclosing job (a CI runner's, say) that forbids breakaway makes
+    // CreateProcess fail with ERROR_ACCESS_DENIED: this shape cannot be
+    // built there.
+    if (std.mem.eql(u8, line, "error 5")) return error.SkipZigTest;
+    const holder = try windows_process_test.Held.open(try std.fmt.parseInt(u32, line, 10));
+    defer holder.release();
+
+    const start_ns = clock_mod.monotonicNanoseconds();
+    fx.deinit();
+    const elapsed_ms = (clock_mod.monotonicNanoseconds() - start_ns) / std.time.ns_per_ms;
+
+    // Out of the job's reach, the holder keeps the pipe open, so only the
+    // halfway interrupt ends the read. It lands near 1 s here. Counting
+    // the 1 ms polls instead put it past 15 s, because each Windows sleep
+    // lasts a whole ~15.6 ms timer tick.
+    try std.testing.expect(elapsed_ms < 5_000);
+    try std.testing.expectEqual(@as(u32, 0), fx.abandoned_spawn_workers);
+    for (&fx.slots) |*slot| {
+        try std.testing.expect(slot.worker_thread == null);
+        try std.testing.expect(slot.state.load(.acquire) != .running);
+    }
+    // The breakaway was deliberate, so the job left the holder alone.
+    try std.testing.expect(!holder.exitsWithin(0));
 }
 
 test "real executor streams a process's stdout lines into the model" {
