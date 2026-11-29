@@ -2978,6 +2978,15 @@ pub fn build(b: *std.Build) void {
     // keeps CREATE_NO_WINDOW behavior covered without making that runner
     // execute the entire framework runtime suite.
     addTestStep(b, "test-windows-effects-no-console", "Verify Windows effect spawns run without an attached console", filteredTestArtifact(b, desktop_mod, "windows-effects-no-console-tests", &.{"runtime.effects_tests.test.Windows background spawns run without an attached console"}));
+    // Effect deadlines must hold in real time on Windows, where every
+    // sleep lasts a whole ~15.6 ms timer tick: a deadline counted in
+    // polls stays accurate on Linux and macOS and stretches only on
+    // Windows. The fetch timeout test is platform-neutral but can only
+    // fail on Windows, so the real-Windows runner executes both here.
+    addTestStep(b, "test-windows-effect-deadlines", "Verify effect teardown and fetch deadlines elapse in real time on Windows", filteredTestArtifact(b, desktop_mod, "windows-effect-deadline-tests", &.{
+        "runtime.effects_tests.test.Windows teardown interrupts a grandchild-held spawn read at half the deadline",
+        "runtime.effects_fetch_tests.test.a fetch timeout elapses on the clock, not in counted polls",
+    }));
     addTestStep(b, "test-automation-protocol", "Run automation protocol tests", automation_protocol_tests);
     addTestStep(b, "test-automation-cli", "Run native automate CLI tests", automation_cli_tests);
     addTestStep(b, "test-markup-cli", "Run native markup CLI tests", markup_cli_tests);

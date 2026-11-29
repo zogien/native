@@ -1076,6 +1076,32 @@ test "real fetch times out against a hanging route" {
     try std.testing.expectEqual(@as(usize, 0), h.app_state.effects.activeCount());
 }
 
+test "a fetch timeout elapses on the clock, not in counted polls" {
+    var h = try Harness.create();
+    defer h.destroy();
+    const fixture = try Fixture.start(std.testing.allocator);
+    defer fixture.stop();
+
+    var url_buffer: [128]u8 = undefined;
+    test_url = fixture.url(&url_buffer, "/hang");
+    test_method = .GET;
+    test_headers = &.{};
+    test_payload = null;
+    test_timeout_ms = 1_000;
+    const start_ns = clock_mod.monotonicNanoseconds();
+    try h.app_state.dispatch(&h.harness.runtime, 1, .start);
+    try waitForResponse(&h);
+    const elapsed_ms = (clock_mod.monotonicNanoseconds() - start_ns) / std.time.ns_per_ms;
+
+    try std.testing.expectEqual(effects_mod.EffectFetchOutcome.timed_out, h.app_state.model.outcome.?);
+    // Never early. And not stretched by sleep overshoot: the supervisor
+    // polls every 5 ms, a Windows sleep lasts a whole ~15.6 ms timer
+    // tick, so a timeout counted in polls arrived after ~3.1 s here.
+    // The second of slack absorbs a congested runner.
+    try std.testing.expect(elapsed_ms >= 1_000);
+    try std.testing.expect(elapsed_ms < 2_000);
+}
+
 test "real fetch cancels mid-flight with exactly one cancelled terminal" {
     var h = try Harness.create();
     defer h.destroy();
