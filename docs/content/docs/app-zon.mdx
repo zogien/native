@@ -288,7 +288,7 @@ case "launch":
   return [{ ...model, lastLaunch: msg.bytes.slice() }, Cmd.showWindow("main")];
 ```
 
-A launch is at most 4096 bytes. One that arrives before the core opens the source is held for up to 5 seconds. A process that does not own the app fails to open the source: its `started` event reports `failed` with `SingleInstanceNotOwned` (`UnsupportedChannelSource` on hosts without single-instance support). On Windows, the later launch also grants the owner permission to take the foreground, so `Cmd.showWindow` can bring its window to the front.
+A launch is at most 4096 bytes. One that arrives before the core opens the source is held for up to 5 seconds. On macOS, any instance can open this source to receive system file and URL opens, including when `single_instance` is disabled or the app falls back to standalone. System opens have an empty working directory even on cold start. On Windows and Linux, a process without ownership gets a failed `started` event with `SingleInstanceNotOwned`. Other hosts report `UnsupportedChannelSource`. On Windows, the later launch also grants the owner permission to take the foreground, so `Cmd.showWindow` can bring its window to the front.
 
 A later launch's exit code reports what happened, and a failure also prints the reason to stderr:
 
@@ -311,7 +311,7 @@ A later launch's exit code reports what happened, and a failure also prints the 
 
 Debug and release builds share a bundle id, so with the default data directory they count as the same app. On macOS and Linux the owner holds a file lock in the data directory and receives launches over a private Unix socket. If the app cannot establish ownership or start its listener, it writes a warning to stderr and continues running without instance ownership. Use a local data directory for reliable locking. Network filesystems may have different lock semantics.
 
-On macOS, opening an already-running bundle normally activates the existing app through LaunchServices. Direct execution and `open -n` start a process and use the SDK handoff.
+On macOS, opening an already-running bundle normally activates the existing app through LaunchServices. Direct execution and `open -n` start a process and use the SDK handoff when single-instance ownership is enabled. If you force a second instance with `open -n -a App file`, it exits before AppKit can deliver the file. Use `open -a App file` to send files to the running instance.
 
 On Linux every launch runs in its own process, as on the other desktops. Without `single_instance`, launches of the same app run side by side. With it, the SDK hands a later launch on the same data directory to its owner before GTK starts, and launches with different data roots run side by side.
 
@@ -442,6 +442,10 @@ File associations require a `name` and at least one `extensions` or `mime_types`
 URL schemes require a lowercase custom `scheme`. Reserved schemes such as `http`, `https`, and `file` are rejected.
 
 `role` defaults to `viewer` and accepts `viewer`, `editor`, `shell`, or `none`. Package generation emits this metadata into macOS `Info.plist` document/protocol declarations, Linux desktop and shared MIME metadata, and a Windows per-user registration script.
+
+On macOS, Finder and LaunchServices send files and custom URLs to the core through `native-sdk.app.launches` on both cold and running opens. Open the source even if the app does not use `single_instance`. Each system-open record starts with an empty working directory (a leading NUL), followed by absolute POSIX file paths or the original URL strings in request order, separated by NUL bytes. A process handoff starts with its nonempty absolute working directory. Batches split at field boundaries to fit 4096 bytes. A single item that cannot fit, an unopened source after 5 seconds, or a full queue produces a drop warning on stderr. An embedding app that supplies its own `NSApp.delegate` handles system opens itself.
+
+On Windows and Linux, opening a file or URL passes it as a process argument. On cold start the core can read the first argument from `NATIVE_SDK_ARG_1`. With `single_instance` enabled, subsequent processes hand their working directory and arguments to the owner's launch channel.
 
 ## `frontend.dev`
 
