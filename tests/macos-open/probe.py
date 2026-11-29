@@ -164,8 +164,11 @@ def exercise(work, engine, single):
                     after = ticks.stat().st_size
                     assert after > before, "main-thread timer stalled"
                     before = after
-                wait(lambda: "dropped 2 system open item(s): core did not open" in
-                     (logs / "stderr").read_text(errors="replace"), "hold warning", 4)
+                warning = ("warning: dropped 2 system open item(s): core was not listening on "
+                           "native-sdk.app.launches at timeout")
+                stderr = logs / "stderr"
+                wait(lambda: warning in stderr.read_text(errors="replace").splitlines(), "hold warning", 4)
+                assert stderr.read_text(errors="replace").splitlines().count(warning) == 1
                 elapsed = time.monotonic() - start
                 assert 4.8 <= elapsed < 8 and len(processes(bundle)) == 1
                 print(f"silent core: timer still ticking, two items dropped after {elapsed:.2f}s", flush=True)

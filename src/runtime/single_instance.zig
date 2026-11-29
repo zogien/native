@@ -34,8 +34,7 @@ pub const source_name = "native-sdk.app.launches";
 /// directory. The bound is the channel's post bound.
 pub const max_launch_bytes = effects.max_effect_channel_bytes;
 
-/// How long the primary holds a launch while its core has not opened the
-/// source yet (during startup, or in a core that never opens it).
+/// Approximate hold while the core opens the source, polled every 25 ms.
 pub const hold_ms: u64 = 5_000;
 
 /// A later launch's whole budget: waiting for a free endpoint, the
@@ -49,8 +48,7 @@ pub const NotifyResult = enum {
     delivered,
     /// No reply arrived within `notify_timeout_ms`.
     not_responding,
-    /// The primary is running, but its core did not open the
-    /// `native-sdk.app.launches` source within `hold_ms`.
+    /// No live listener on the first poll at or after the hold deadline.
     not_listening,
     /// The source's event queue was full.
     queue_full,
@@ -268,7 +266,7 @@ const Sink = struct {
     }
 };
 
-/// Posts a launch to the core's channel, waiting until the monotonic deadline for a live handle.
+/// Each poll tries the current listener before checking the monotonic deadline.
 fn deliverToCore(io: std.Io, launch: []const u8, deadline: u64) Reply {
     if (launch.len > max_launch_bytes) return .too_large;
     while (true) {
@@ -290,7 +288,7 @@ pub fn deliverSystemOpen(fields: [*]const u8, len: usize, received_ms: u64) call
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const drops = postOpenFields(threaded.io(), fields[0..len], received_ms + hold_ms);
-    if (drops.not_listening != 0) std.log.warn("dropped {d} system open item(s): core did not open " ++ source_name ++ " within {d} ms", .{ drops.not_listening, hold_ms });
+    if (drops.not_listening != 0) std.log.warn("dropped {d} system open item(s): core was not listening on " ++ source_name ++ " at timeout", .{drops.not_listening});
     if (drops.queue_full != 0) std.log.warn("dropped {d} system open item(s): launch queue full", .{drops.queue_full});
     if (drops.too_large != 0) std.log.warn("dropped {d} system open item(s): field exceeds the {d}-byte record limit", .{ drops.too_large, max_launch_bytes });
 }
@@ -302,9 +300,7 @@ const OpenDrops = struct {
 
     fn post(self: *OpenDrops, io: std.Io, record: []const u8, count: usize, deadline: u64) void {
         if (count == 0) return;
-        // Time spent behind other batches counts towards this batch's hold too.
-        const reply = if (clock.monotonicMs() >= deadline) Reply.not_listening else deliverToCore(io, record, deadline);
-        switch (reply) {
+        switch (deliverToCore(io, record, deadline)) {
             .accepted => {},
             .not_listening => self.not_listening += count,
             .queue_full => self.queue_full += count,
@@ -1284,8 +1280,47 @@ test "system opens split at whole fields, with one empty cwd per record" {
     try testing.expectEqualStrings(pair, fx.takeMsg().?.event.bytes);
     try testing.expectEqual(OpenDrops{}, postOpenFields(testing.io, pair, deadline));
     try testing.expectEqualStrings(pair, fx.takeMsg().?.event.bytes);
+}
 
-    // A batch that expired in the serial queue cannot post to a late listener.
+test "system opens try the listener before checking the polling deadline" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) });
+    defer forgetHandle(handle);
+    const pair = "\x00one\x00two";
+
+    // Attach during the first polling sleep. No wall-clock sleep or thread
+    // scheduling is needed to exercise the second pass through deliverToCore.
+    const Listener = struct {
+        handle: effects.ChannelHandle,
+        attached_ms: ?u64 = null,
+
+        fn attachDuringSleep(context: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const listener: *@This() = @ptrCast(@alignCast(context.?));
+            owner.lock();
+            defer owner.unlock();
+            owner.handle = listener.handle;
+            listener.attached_ms = clock.monotonicMs();
+        }
+    };
+    var listener: Listener = .{ .handle = handle };
+    var vtable = testing.io.vtable.*;
+    vtable.sleep = Listener.attachDuringSleep;
+    const io: std.Io = .{ .vtable = &vtable, .userdata = &listener };
+    const poll_deadline = clock.monotonicMs() + hold_ms;
+    try testing.expectEqual(OpenDrops{}, postOpenFields(io, pair, poll_deadline));
+    try testing.expect(listener.attached_ms.? < poll_deadline);
+    try testing.expectEqualStrings(pair, fx.takeMsg().?.event.bytes);
+
+    // On the first poll after the deadline, a live listener still wins.
+    try testing.expectEqual(OpenDrops{}, postOpenFields(testing.io, pair, 0));
+    try testing.expectEqualStrings(pair, fx.takeMsg().?.event.bytes);
+
+    // No listener on that poll: count every item in the expired batch.
+    forgetHandle(handle);
+    const exact = "\x00" ++ ("x" ** (max_launch_bytes - 1));
     try testing.expectEqual(OpenDrops{ .not_listening = 3 }, postOpenFields(testing.io, exact ++ pair, 0));
     try testing.expect(fx.takeMsg() == null);
 }
