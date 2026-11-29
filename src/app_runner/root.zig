@@ -706,6 +706,8 @@ fn manifestSingleInstance() bool {
     return if (comptime @hasField(@TypeOf(app_manifest), "single_instance")) app_manifest.single_instance else false;
 }
 
+extern fn native_sdk_cef_run_child_process() void;
+
 /// Manifest `single_instance`: claims ownership of the launch's data
 /// directory (`data`, resolved by `resolveAppData`) before anything else
 /// starts. A later launch hands its working directory and arguments to
@@ -714,6 +716,9 @@ fn manifestSingleInstance() bool {
 /// call it before its own startup work and the call in `runWithOptions`
 /// is then a no-op.
 pub fn enforceSingleInstance(init: std.process.Init, data: *const native_sdk.app_dirs.AppData) void {
+    if (comptime std.mem.eql(u8, build_options.platform, "macos") and webEngine() == .chromium) {
+        native_sdk_cef_run_child_process();
+    }
     if (comptime !manifestSingleInstance()) return;
     const scope = instanceScope(init.environ_map, app_manifest.id, data) orelse return;
     const outcome = native_sdk.single_instance.claim(init.io, init.gpa, init.minimal.args, scope) orelse return;

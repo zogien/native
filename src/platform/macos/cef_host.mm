@@ -49,6 +49,7 @@ namespace {
 
 static const char *kBridgeMessageName = "native_sdk_bridge";
 static const char *kBridgeEnabledExtraInfo = "nativeSdkBridgeEnabled";
+static constexpr char kCefChildArgument[] = "--native-sdk-cef-child";
 static const uint32_t NativeSdkShortcutModifierPrimary = 1u << 0;
 static const uint32_t NativeSdkShortcutModifierCommand = 1u << 1;
 static const uint32_t NativeSdkShortcutModifierControl = 1u << 2;
@@ -218,9 +219,19 @@ private:
     IMPLEMENT_REFCOUNTING(NativeSdkCefClient);
 };
 
-class NativeSdkCefApp final : public CefApp, public CefRenderProcessHandler {
+class NativeSdkCefApp final : public CefApp, public CefBrowserProcessHandler, public CefRenderProcessHandler {
 public:
     NativeSdkCefApp() = default;
+
+    CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
+        return this;
+    }
+
+    void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line) override {
+        // CEF launches our own executable. Ordinary launches can also have
+        // Chromium-looking arguments, so identify the children at their source.
+        command_line->AppendSwitch(kCefChildArgument + 2);
+    }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
         (void)process_type;
@@ -292,20 +303,25 @@ static void shutdownCefIfNeeded() {
     g_cef_shutdown = true;
 }
 
+static bool loadCefLibrary() {
+    if (g_cef_library_loaded) return true;
+    // The main executable and the children launched via browser_subprocess_path
+    // have the same location relative to the framework.
+    if (!g_cef_library_loader.LoadInMain()) {
+        fprintf(stderr, "failed to load Chromium Embedded Framework\n");
+        return false;
+    }
+    g_cef_library_loaded = true;
+    return true;
+}
+
 static void ensureCefInitialized() {
     if (g_cef_initialized) return;
     g_cef_shutdown = false;
-
-    if (!g_cef_library_loaded) {
-        if (!g_cef_library_loader.LoadInMain()) {
-            fprintf(stderr, "failed to load Chromium Embedded Framework\n");
-            return;
-        }
-        g_cef_library_loaded = true;
-    }
-
+    if (!loadCefLibrary()) return;
     CefMainArgs args(*_NSGetArgc(), *_NSGetArgv());
     CefRefPtr<NativeSdkCefApp> app = new NativeSdkCefApp();
+    // Embedders can create the platform directly, without the app runner.
     const int exit_code = CefExecuteProcess(args, app, nullptr);
     if (exit_code >= 0) exit(exit_code);
 
@@ -594,6 +610,22 @@ static const char *NativeSdkCefBridgeScript() {
 }
 
 } // namespace
+
+// Called before the runner can claim the data directory or forward argv.
+extern "C" void native_sdk_cef_run_child_process(void) {
+    const int argc = *_NSGetArgc();
+    char **argv = *_NSGetArgv();
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--") == 0) break;
+        if (strcmp(argv[i], kCefChildArgument) != 0) continue;
+        @autoreleasepool {
+            if (!loadCefLibrary()) exit(EXIT_FAILURE);
+            const int code = CefExecuteProcess(CefMainArgs(argc, argv), new NativeSdkCefApp(), nullptr);
+            if (code >= 0) exit(code);
+            return;  // CEF identified the browser process.
+        }
+    }
+}
 
 // Defined at file scope further down, like this declaration: in C++ a
 // declaration inside the anonymous namespace names a different function.
