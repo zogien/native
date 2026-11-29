@@ -4,7 +4,10 @@
 //! the primary, reports the delivery through its exit code, and exits
 //! before any window exists. The primary's core receives each launch on
 //! the `native-sdk.app.launches` channel source (`attach`) as one `"data"`
-//! event and decides what to do with it.
+//! event and decides what to do with it. macOS also delivers LaunchServices
+//! file and URL opens on this source, including cold starts and standalone
+//! instances. An empty working directory identifies those records. A serial
+//! host queue preserves their order while the core opens the source.
 //!
 //! Windows uses a message-mode named pipe created with
 //! FILE_FLAG_FIRST_PIPE_INSTANCE is both the ownership lock and the
@@ -31,8 +34,7 @@ pub const source_name = "native-sdk.app.launches";
 /// directory. The bound is the channel's post bound.
 pub const max_launch_bytes = effects.max_effect_channel_bytes;
 
-/// How long the primary holds a launch while its core has not opened the
-/// source yet (during startup, or in a core that never opens it).
+/// Approximate hold while the core opens the source, polled every 25 ms.
 pub const hold_ms: u64 = 5_000;
 
 /// A later launch's whole budget: waiting for a free endpoint, the
@@ -46,8 +48,7 @@ pub const NotifyResult = enum {
     delivered,
     /// No reply arrived within `notify_timeout_ms`.
     not_responding,
-    /// The primary is running, but its core did not open the
-    /// `native-sdk.app.launches` source within `hold_ms`.
+    /// No live listener on the first poll at or after the hold deadline.
     not_listening,
     /// The source's event queue was full.
     queue_full,
@@ -177,7 +178,7 @@ pub fn attach(payload: []const u8, handle: effects.ChannelHandle) !void {
     if (comptime !is_windows and !is_posix_desktop) return error.UnsupportedChannelSource;
     owner.lock();
     defer owner.unlock();
-    if (!owner.owned) return error.SingleInstanceNotOwned;
+    if (builtin.os.tag != .macos and !owner.owned) return error.SingleInstanceNotOwned;
     owner.handle = handle;
 }
 
@@ -265,11 +266,9 @@ const Sink = struct {
     }
 };
 
-/// Posts a launch to the core's channel, holding it up to `hold` while no
-/// live handle is attached.
-fn deliverToCore(io: std.Io, launch: []const u8, hold: u64) Reply {
+/// Each poll tries the current listener before checking the monotonic deadline.
+fn deliverToCore(io: std.Io, launch: []const u8, deadline: u64) Reply {
     if (launch.len > max_launch_bytes) return .too_large;
-    const deadline = clock.monotonicMs() + hold;
     while (true) {
         if (currentHandle()) |handle| switch (handle.post(launch)) {
             .accepted => return .accepted,
@@ -282,6 +281,57 @@ fn deliverToCore(io: std.Io, launch: []const u8, hold: u64) Reply {
         if (clock.monotonicMs() >= deadline) return .not_listening;
         std.Io.sleep(io, std.Io.Duration.fromMilliseconds(25), .awake) catch return .not_listening;
     }
+}
+
+/// Called on the host's serial queue with one NUL-prefixed UTF-8 field per URL.
+pub fn deliverSystemOpen(fields: [*]const u8, len: usize, received_ms: u64) callconv(.c) void {
+    var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const drops = postOpenFields(threaded.io(), fields[0..len], received_ms + hold_ms);
+    if (drops.not_listening != 0) std.log.warn("dropped {d} system open item(s): core was not listening on " ++ source_name ++ " at timeout", .{drops.not_listening});
+    if (drops.queue_full != 0) std.log.warn("dropped {d} system open item(s): launch queue full", .{drops.queue_full});
+    if (drops.too_large != 0) std.log.warn("dropped {d} system open item(s): field exceeds the {d}-byte record limit", .{ drops.too_large, max_launch_bytes });
+}
+
+const OpenDrops = struct {
+    not_listening: usize = 0,
+    queue_full: usize = 0,
+    too_large: usize = 0,
+
+    fn post(self: *OpenDrops, io: std.Io, record: []const u8, count: usize, deadline: u64) void {
+        if (count == 0) return;
+        switch (deliverToCore(io, record, deadline)) {
+            .accepted => {},
+            .not_listening => self.not_listening += count,
+            .queue_full => self.queue_full += count,
+            else => unreachable, // only complete, bounded records reach the channel
+        }
+    }
+};
+
+fn postOpenFields(io: std.Io, fields: []const u8, deadline: u64) OpenDrops {
+    var drops: OpenDrops = .{};
+    var start: usize = 0;
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (pos < fields.len) {
+        std.debug.assert(fields[pos] == 0);
+        const end = std.mem.indexOfScalarPos(u8, fields, pos + 1, 0) orelse fields.len;
+        if (end - start > max_launch_bytes) {
+            drops.post(io, fields[start..pos], count, deadline);
+            start = pos;
+            count = 0;
+        }
+        if (end - pos > max_launch_bytes) {
+            drops.too_large += 1;
+            start = end;
+        } else {
+            count += 1;
+        }
+        pos = end;
+    }
+    drops.post(io, fields[start..], count, deadline);
+    return drops;
 }
 
 fn currentHandle() ?effects.ChannelHandle {
@@ -306,7 +356,7 @@ const CoreSink = struct {
 
     fn deliver(context: *anyopaque, launch: []const u8) Reply {
         const self: *CoreSink = @ptrCast(@alignCast(context));
-        return deliverToCore(self.io, launch, hold_ms);
+        return deliverToCore(self.io, launch, clock.monotonicMs() + hold_ms);
     }
 };
 
@@ -1178,8 +1228,17 @@ test "only the first claim in a process claims; later calls are no-ops" {
     try testing.expect(!owned());
 }
 
-test "the source refuses arguments, and refuses a process that does not own the app" {
+test "the source requires empty arguments" {
     try testing.expectError(error.InvalidChannelSourceArguments, attach("x", .{}));
+}
+
+test "only macOS accepts system opens without instance ownership" {
+    if (builtin.os.tag == .macos) {
+        try attach("", .{});
+        defer forgetHandle(.{});
+        try testing.expect(currentHandle() != null);
+        return;
+    }
     const expected = if (is_windows or is_posix_desktop) error.SingleInstanceNotOwned else error.UnsupportedChannelSource;
     try testing.expectError(expected, attach("", .{}));
 }
@@ -1192,6 +1251,78 @@ test "a launch held with no live channel reports the core is not listening" {
     // The dead handle answered `.closed` and was forgotten.
     try testing.expect(currentHandle() == null);
     try testing.expectEqual(Reply.too_large, deliverToCore(testing.io, &([_]u8{'a'} ** (max_launch_bytes + 1)), 0));
+}
+
+test "system opens split at whole fields, with one empty cwd per record" {
+    const Msg = union(enum) { event: effects.EffectChannelEvent };
+    const Fx = effects.Effects(Msg);
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event), .max_pending = 2 });
+    owner.lock();
+    owner.handle = handle;
+    owner.unlock();
+    defer forgetHandle(handle);
+
+    const deadline = clock.monotonicMs() + hold_ms;
+    const exact = "\x00" ++ ("x" ** (max_launch_bytes - 1));
+    const oversized = exact ++ "y";
+    const pair = "\x00/tmp/a b\x00probe://hello?x=two%20words";
+    const drops = postOpenFields(testing.io, oversized ++ exact ++ pair ++ oversized, deadline);
+    try testing.expectEqual(OpenDrops{ .too_large = 2 }, drops);
+
+    // A full channel counts dropped records; the warning counts their items.
+    try testing.expectEqual(OpenDrops{ .queue_full = 2 }, postOpenFields(testing.io, pair, deadline));
+    const first = fx.takeMsg().?.event;
+    try testing.expectEqualStrings(exact, first.bytes);
+    try testing.expectEqual(@as(u32, 1), first.dropped_total);
+    try testing.expectEqualStrings(pair, fx.takeMsg().?.event.bytes);
+    try testing.expectEqual(OpenDrops{}, postOpenFields(testing.io, pair, deadline));
+    try testing.expectEqualStrings(pair, fx.takeMsg().?.event.bytes);
+}
+
+test "system opens try the listener before checking the polling deadline" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) });
+    defer forgetHandle(handle);
+    const pair = "\x00one\x00two";
+
+    // Attach during the first polling sleep. No wall-clock sleep or thread
+    // scheduling is needed to exercise the second pass through deliverToCore.
+    const Listener = struct {
+        handle: effects.ChannelHandle,
+        attached_ms: ?u64 = null,
+
+        fn attachDuringSleep(context: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const listener: *@This() = @ptrCast(@alignCast(context.?));
+            owner.lock();
+            defer owner.unlock();
+            owner.handle = listener.handle;
+            listener.attached_ms = clock.monotonicMs();
+        }
+    };
+    var listener: Listener = .{ .handle = handle };
+    var vtable = testing.io.vtable.*;
+    vtable.sleep = Listener.attachDuringSleep;
+    const io: std.Io = .{ .vtable = &vtable, .userdata = &listener };
+    const poll_deadline = clock.monotonicMs() + hold_ms;
+    try testing.expectEqual(OpenDrops{}, postOpenFields(io, pair, poll_deadline));
+    try testing.expect(listener.attached_ms.? < poll_deadline);
+    try testing.expectEqualStrings(pair, fx.takeMsg().?.event.bytes);
+
+    // On the first poll after the deadline, a live listener still wins.
+    try testing.expectEqual(OpenDrops{}, postOpenFields(testing.io, pair, 0));
+    try testing.expectEqualStrings(pair, fx.takeMsg().?.event.bytes);
+
+    // No listener on that poll: count every item in the expired batch.
+    forgetHandle(handle);
+    const exact = "\x00" ++ ("x" ** (max_launch_bytes - 1));
+    try testing.expectEqual(OpenDrops{ .not_listening = 3 }, postOpenFields(testing.io, exact ++ pair, 0));
+    try testing.expect(fx.takeMsg() == null);
 }
 
 test "the endpoint name separates bundle ids, users, and sessions" {

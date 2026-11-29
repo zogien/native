@@ -914,6 +914,7 @@ pub fn build(b: *std.Build) void {
             probe_run.addFileArg(b.path(b.fmt("src/platform/macos/{s}", .{probe.file})));
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.m"));
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
+            probe_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
             probe_run.addFileInput(b.path("src/platform/macos/user_notifications.h"));
             probe_run.expectExitCode(0);
             b.step(probe.step, probe.description).dependOn(&probe_run.step);
@@ -936,6 +937,7 @@ pub fn build(b: *std.Build) void {
         placement_run.addFileArg(b.path("src/platform/macos/window_placement_test.m"));
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.m"));
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
+        placement_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
         placement_run.addFileInput(b.path("src/platform/macos/user_notifications.h"));
         placement_run.has_side_effects = true;
         placement_run.expectExitCode(0);

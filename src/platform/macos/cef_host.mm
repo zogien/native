@@ -1,4 +1,5 @@
 #import "appkit_host.h"
+#import "open_urls.h"
 #import "user_notifications.h"
 
 #import <AppKit/AppKit.h>
@@ -48,6 +49,7 @@ namespace {
 
 static const char *kBridgeMessageName = "native_sdk_bridge";
 static const char *kBridgeEnabledExtraInfo = "nativeSdkBridgeEnabled";
+static constexpr char kCefChildArgument[] = "--native-sdk-cef-child";
 static const uint32_t NativeSdkShortcutModifierPrimary = 1u << 0;
 static const uint32_t NativeSdkShortcutModifierCommand = 1u << 1;
 static const uint32_t NativeSdkShortcutModifierControl = 1u << 2;
@@ -217,9 +219,19 @@ private:
     IMPLEMENT_REFCOUNTING(NativeSdkCefClient);
 };
 
-class NativeSdkCefApp final : public CefApp, public CefRenderProcessHandler {
+class NativeSdkCefApp final : public CefApp, public CefBrowserProcessHandler, public CefRenderProcessHandler {
 public:
     NativeSdkCefApp() = default;
+
+    CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
+        return this;
+    }
+
+    void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line) override {
+        // CEF launches our own executable. Ordinary launches can also have
+        // Chromium-looking arguments, so identify the children at their source.
+        command_line->AppendSwitch(kCefChildArgument + 2);
+    }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
         (void)process_type;
@@ -291,20 +303,25 @@ static void shutdownCefIfNeeded() {
     g_cef_shutdown = true;
 }
 
+static bool loadCefLibrary() {
+    if (g_cef_library_loaded) return true;
+    // The main executable and the children launched via browser_subprocess_path
+    // have the same location relative to the framework.
+    if (!g_cef_library_loader.LoadInMain()) {
+        fprintf(stderr, "failed to load Chromium Embedded Framework\n");
+        return false;
+    }
+    g_cef_library_loaded = true;
+    return true;
+}
+
 static void ensureCefInitialized() {
     if (g_cef_initialized) return;
     g_cef_shutdown = false;
-
-    if (!g_cef_library_loaded) {
-        if (!g_cef_library_loader.LoadInMain()) {
-            fprintf(stderr, "failed to load Chromium Embedded Framework\n");
-            return;
-        }
-        g_cef_library_loaded = true;
-    }
-
+    if (!loadCefLibrary()) return;
     CefMainArgs args(*_NSGetArgc(), *_NSGetArgv());
     CefRefPtr<NativeSdkCefApp> app = new NativeSdkCefApp();
+    // Embedders can create the platform directly, without the app runner.
     const int exit_code = CefExecuteProcess(args, app, nullptr);
     if (exit_code >= 0) exit(exit_code);
 
@@ -594,6 +611,22 @@ static const char *NativeSdkCefBridgeScript() {
 
 } // namespace
 
+// Called before the runner can claim the data directory or forward argv.
+extern "C" void native_sdk_cef_run_child_process(void) {
+    const int argc = *_NSGetArgc();
+    char **argv = *_NSGetArgv();
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--") == 0) break;
+        if (strcmp(argv[i], kCefChildArgument) != 0) continue;
+        @autoreleasepool {
+            if (!loadCefLibrary()) exit(EXIT_FAILURE);
+            const int code = CefExecuteProcess(CefMainArgs(argc, argv), new NativeSdkCefApp(), nullptr);
+            if (code >= 0) exit(code);
+            return;  // CEF identified the browser process.
+        }
+    }
+}
+
 // Defined at file scope further down, like this declaration: in C++ a
 // declaration inside the anonymous namespace names a different function.
 static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_style, NativeSdkChromiumWindowDelegate *delegate);
@@ -625,8 +658,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @end
 
 /// NSApp's delegate (unretained by NSApp; the host keeps the strong
-/// ref). One job: the Dock-icon reopen re-shows windows hidden by
-/// their close_policy — mirrors the AppKit host's delegate.
+/// ref). It receives system open requests and Dock reopens.
 @interface NativeSdkChromiumAppDelegate : NSObject <NSApplicationDelegate>
 @property(nonatomic, assign) NativeSdkChromiumHost *host;
 @end
@@ -694,6 +726,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @property(nonatomic, strong) NSMutableSet<NSNumber *> *policyHiddenWindows;
 @property(nonatomic, strong) NSMutableSet<NSNumber *> *passiveShowWindows;
 @property(nonatomic, strong) id reopenDelegate;
+@property(nonatomic, assign) native_sdk_open_urls_callback_t deliverOpenURLs;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSView *> *webviewViews;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *webviewPendingURLs;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *webviewPendingZooms;
@@ -934,6 +967,10 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @end
 
 @implementation NativeSdkChromiumAppDelegate
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    NativeSdkOpenURLs(urls, self.host.deliverOpenURLs);
+}
 
 // Dock reopen with no visible windows: re-show policy-hidden windows
 // and answer NO (handled); otherwise keep AppKit's default behavior.
@@ -1367,7 +1404,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     self.callback = callback;
     self.context = context;
 
-    // The Dock-reopen delegate (close_policy .hide's re-show path).
+    // An embedding app keeps its own delegate and handles system open requests itself.
     if (!NSApp.delegate) {
         NativeSdkChromiumAppDelegate *reopenDelegate = [[NativeSdkChromiumAppDelegate alloc] init];
         reopenDelegate.host = self;
@@ -2581,6 +2618,11 @@ int native_sdk_appkit_check_for_updates(native_sdk_appkit_host_t *host, int user
     (void)host;
     (void)user_initiated;
     return 0;
+}
+
+void native_sdk_appkit_set_open_urls_callback(native_sdk_appkit_host_t *host, native_sdk_open_urls_callback_t deliver) {
+    NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    object.deliverOpenURLs = deliver;
 }
 
 void native_sdk_appkit_run(native_sdk_appkit_host_t *host, native_sdk_appkit_event_callback_t callback, void *context) {
