@@ -313,7 +313,7 @@ Debug and release builds share a bundle id, so with the default data directory t
 
 On macOS, opening an already-running bundle normally activates the existing app through LaunchServices. Direct execution and `open -n` start a process and use the SDK handoff.
 
-On Linux the SDK hands off same-directory launches before GTK starts. GTK can still combine launches of the same bundle id that reach GTK, including launches with different data roots. Those launches exit without forwarding their arguments to the core.
+On Linux every launch runs in its own process, as on the other desktops. Without `single_instance`, launches of the same app run side by side. With it, the SDK hands a later launch on the same data directory to its owner before GTK starts, and launches with different data roots run side by side.
 
 ## `shell`
 
