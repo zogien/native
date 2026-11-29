@@ -565,9 +565,9 @@ fn createDesktopArtifact(allocator: std.mem.Allocator, io: std.Io, options: Pack
         const desktop_entry = try linuxDesktopEntry(allocator, options.metadata);
         defer allocator.free(desktop_entry);
         // Named after the bundle id, which is also the GApplication id the
-        // GTK host registers: GNOME Shell attributes notifications (and
-        // windows) by looking up `<app-id>.desktop`, and rejects
-        // notifications from an app id it cannot find.
+        // GTK host gives its windows: GNOME Shell matches windows to
+        // `<app-id>.desktop` for their name and icon, and notifications
+        // through their desktop-entry hint.
         const desktop_path = try std.fmt.allocPrint(allocator, "share/applications/{s}.desktop", .{options.metadata.id});
         defer allocator.free(desktop_path);
         try writeFile(dir, io, desktop_path, desktop_entry);

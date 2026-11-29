@@ -57,18 +57,6 @@ typedef struct native_sdk_absent_content_manager WebKitUserContentManager;
 #error "webkit/webkit.h not found: install the WebKitGTK 6.0 development package (libwebkitgtk-6.0-dev on Debian/Ubuntu), or define NATIVE_SDK_ALLOW_WEBKITGTK_STUB to build without the embedded web layer"
 #endif
 
-/* G_APPLICATION_DEFAULT_FLAGS arrived in GLib 2.74 as the
- * non-deprecated spelling of "no flags". This host's GTK floor is 4.10
- * (the GtkFileDialog family below), and GTK 4.10's own GLib floor is
- * 2.72 — distros that backport GTK 4.10 onto a GLib 2.72 base (Ubuntu
- * 22.04 derivatives) must still compile this file. Same value, gated to
- * older GLib only; the pre-2.74 name G_APPLICATION_FLAGS_NONE is not
- * used because it is deprecated from 2.74 on and would emit a warning
- * exactly where the newer name exists. */
-#if !GLIB_CHECK_VERSION(2, 74, 0)
-#define G_APPLICATION_DEFAULT_FLAGS ((GApplicationFlags) 0)
-#endif
-
 #define NATIVE_SDK_MAX_WINDOWS 16
 #define NATIVE_SDK_MAX_WEBVIEWS 16
 #define NATIVE_SDK_MAX_TIMERS 64
@@ -3692,41 +3680,25 @@ static void on_activate(GtkApplication *app, gpointer data) {
     host->frame_timer = g_timeout_add(16, native_sdk_frame_tick, host);
 }
 
-/* GLib picks GNOME Shell's org.gtk.Notifications whenever that name has
- * an owner, and the Shell rejects a notification whose app id has no
- * installed <app-id>.desktop (INVALID_APP); GLib sends it without reading
- * the reply, so the notification is dropped silently. That is every
- * development run and every package not installed into an XDG data dir.
- * Without that desktop file, use the freedesktop server instead (GNOME
- * Shell runs one too, and it needs no desktop file). This is GLib's own
+/* Notifications go to the freedesktop notification server (GNOME Shell
+ * runs one too). GLib would otherwise pick GNOME Shell's
+ * org.gtk.Notifications whenever that name has an owner, and that path
+ * cannot serve this host:
+ * - the Shell delivers a click by calling ActivateAction on the bus name
+ *   that equals the app id, which a non-unique application never owns
+ *   (see native_sdk_gtk_create), so the click is lost;
+ * - the Shell rejects a notification whose app id has no installed
+ *   <app-id>.desktop (INVALID_APP), and GLib does not read the reply, so
+ *   development runs lose the notification itself.
+ * The freedesktop backend hands each click back to the process that
+ * showed the notification. Its desktop-entry hint still lets the Shell
+ * show an installed entry's name and icon. This is GLib's own
  * GNOTIFICATION_BACKEND switch: a value the user set wins, and sandboxed
  * apps keep the portal. GLib reads it when the app sends its first
- * notification; it is set here, before GTK starts its threads.
- *
- * The lookup checks `applications/<app-id>.desktop` in the XDG data dirs
- * directly: that is where packages install it, and GDesktopAppInfo's
- * header lives in gio-unix-2.0, which the app build does not put on the
- * include path. */
-static int native_sdk_desktop_entry_installed(const char *desktop_id) {
-    char *path = g_build_filename(g_get_user_data_dir(), "applications", desktop_id, NULL);
-    int found = g_file_test(path, G_FILE_TEST_IS_REGULAR);
-    g_free(path);
-    for (const char *const *dir = g_get_system_data_dirs(); !found && dir && *dir; dir++) {
-        path = g_build_filename(*dir, "applications", desktop_id, NULL);
-        found = g_file_test(path, G_FILE_TEST_IS_REGULAR);
-        g_free(path);
-    }
-    return found;
-}
-
-static void native_sdk_choose_notification_backend(const char *app_id) {
-    if (!app_id || app_id[0] == '\0') return;
+ * notification; it is set here, before GTK starts its threads. */
+static void native_sdk_choose_notification_backend(void) {
     if (g_getenv("GNOTIFICATION_BACKEND")) return;
     if (g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS) || g_getenv("SNAP")) return;
-    char *desktop_id = g_strconcat(app_id, ".desktop", NULL);
-    const int installed = native_sdk_desktop_entry_installed(desktop_id);
-    g_free(desktop_id);
-    if (installed) return;
     g_setenv("GNOTIFICATION_BACKEND", "freedesktop", FALSE);
 }
 
@@ -3769,8 +3741,15 @@ native_sdk_gtk_host_t *native_sdk_gtk_create(
     host->allowed_external_urls = NULL;
     host->allowed_external_urls_count = 0;
 
-    native_sdk_choose_notification_backend(host->bundle_id);
-    host->app = gtk_application_new(host->bundle_id, G_APPLICATION_DEFAULT_FLAGS);
+    native_sdk_choose_notification_backend();
+    /* Non-unique: every launch runs as its own process. GApplication's
+     * default uniqueness would fold each later launch of the bundle id
+     * into the first process and drop its arguments, whatever its data
+     * directory. Ownership is the SDK's: the manifest's single_instance
+     * claims the launch's data directory before GTK starts. The app id
+     * still names the windows, so the shell matches them to the installed
+     * <app-id>.desktop. */
+    host->app = gtk_application_new(host->bundle_id, G_APPLICATION_NON_UNIQUE);
 
     return host;
 }
