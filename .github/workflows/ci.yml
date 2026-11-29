@@ -118,6 +118,8 @@ jobs:
       - run: zig build test-macos-window-placement
       - name: Hand off a second launch to its owning core
         run: python3 tests/single-instance/probe.py
+      - name: Deliver macOS file and URL opens to the core
+        run: python3 tests/macos-open/probe.py
       # Signed-package seal pin: an ad-hoc signed package must pass
       # codesign --verify --strict (macOS runners are the only tier with
       # codesign; the step skips loudly anywhere else).
@@ -163,6 +165,9 @@ jobs:
         run: zig build test-webview-cef-link
       - if: ${{ !cancelled() && (steps.cef-runtime.outputs.cache-hit == 'true' || steps.cef-install.outcome == 'success') }}
         run: zig build test-cef-app-link
+      - name: Deliver macOS opens through the Chromium host
+        if: ${{ !cancelled() && (steps.cef-runtime.outputs.cache-hit == 'true' || steps.cef-install.outcome == 'success') }}
+        run: python3 tests/macos-open/probe.py --chromium
 
   macos-gpu-perf:
     name: macOS GPU Perf
