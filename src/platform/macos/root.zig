@@ -197,6 +197,7 @@ extern fn native_sdk_appkit_set_dock_icon_file(host: *AppKitHost, path: [*]const
 extern fn native_sdk_appkit_configure_updates(host: *AppKitHost, feed_url: [*]const u8, feed_url_len: usize, public_key: [*]const u8, public_key_len: usize, check_on_start: c_int, target: [*]const u8, target_len: usize) void;
 extern fn native_sdk_appkit_set_web_profile(path: [*]const u8, path_len: usize, isolated: c_int, store_identifier: *const [16]u8) void;
 extern fn native_sdk_appkit_check_for_updates(host: *AppKitHost, user_initiated: c_int) c_int;
+extern fn native_sdk_appkit_set_open_urls_callback(host: *AppKitHost, deliver: *const fn ([*]const u8, usize, u64) callconv(.c) void) void;
 extern fn native_sdk_appkit_run(host: *AppKitHost, callback: AppKitCallback, context: ?*anyopaque) void;
 extern fn native_sdk_appkit_stop(host: *AppKitHost) void;
 extern fn native_sdk_appkit_request_stop(host: *AppKitHost) void;
@@ -1008,6 +1009,7 @@ pub const MacPlatform = struct {
         };
         native_sdk_appkit_set_bridge_callback(self.host, appkitBridgeCallback, &self.state);
         native_sdk_appkit_set_tray_callback(self.host, appkitTrayCallback, &self.state);
+        native_sdk_appkit_set_open_urls_callback(self.host, @import("../../runtime/single_instance.zig").deliverSystemOpen);
         native_sdk_appkit_run(self.host, appkitCallback, &self.state);
         if (self.state.failed) return error.CallbackFailed;
     }

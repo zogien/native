@@ -64,7 +64,8 @@ def exercise_lock_files(binary, work):
         log.unlink()
         stderr = work / f"{kind}.stderr"
         with stderr.open("wb") as stream, primary(binary, work, env, stderr=stream) as app:
-            wait_for(lambda: log.exists() and log.read_bytes() == b"SingleInstanceNotOwned", app)
+            expected = b"" if sys.platform == "darwin" else b"SingleInstanceNotOwned"
+            wait_for(lambda: log.exists() and log.read_bytes() == expected, app)
             warning, = [line for line in stderr.read_text().splitlines() if "running without instance ownership" in line]
             assert reason in warning and app.poll() is None, warning
             if kind == "endpoint":

@@ -374,6 +374,7 @@ typedef struct {
     int notification_activation;
 } native_sdk_appkit_event_t;
 
+typedef void (*native_sdk_open_urls_callback_t)(const uint8_t *fields, size_t len, uint64_t received_ms);
 typedef void (*native_sdk_appkit_event_callback_t)(void *context, const native_sdk_appkit_event_t *event);
 typedef void (*native_sdk_appkit_bridge_callback_t)(void *context, uint64_t window_id, const char *webview_label, size_t webview_label_len, const char *message, size_t message_len, const char *origin, size_t origin_len);
 
@@ -446,6 +447,7 @@ int native_sdk_macos_updates_download(const char *url, size_t url_len, int allow
 int native_sdk_macos_updates_stage(const char *archive_path, size_t archive_path_len, const char *bundle_id, size_t bundle_id_len, const char *version, size_t version_len);
 void native_sdk_macos_updates_discard(void);
 int native_sdk_macos_updates_install(const char *bundle_id, size_t bundle_id_len, const char *from_version, size_t from_version_len, int relaunch);
+void native_sdk_appkit_set_open_urls_callback(native_sdk_appkit_host_t *host, native_sdk_open_urls_callback_t deliver);
 void native_sdk_appkit_run(native_sdk_appkit_host_t *host, native_sdk_appkit_event_callback_t callback, void *context);
 // The host-side shutdown request: a failed event emit asks the host to
 // deliver SHUTDOWN and stop. While the run loop is live the delivery is

@@ -1,4 +1,5 @@
 #import "appkit_host.h"
+#import "open_urls.h"
 #import "user_notifications.h"
 
 #import <AppKit/AppKit.h>
@@ -625,8 +626,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @end
 
 /// NSApp's delegate (unretained by NSApp; the host keeps the strong
-/// ref). One job: the Dock-icon reopen re-shows windows hidden by
-/// their close_policy — mirrors the AppKit host's delegate.
+/// ref). It receives system open requests and Dock reopens.
 @interface NativeSdkChromiumAppDelegate : NSObject <NSApplicationDelegate>
 @property(nonatomic, assign) NativeSdkChromiumHost *host;
 @end
@@ -694,6 +694,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @property(nonatomic, strong) NSMutableSet<NSNumber *> *policyHiddenWindows;
 @property(nonatomic, strong) NSMutableSet<NSNumber *> *passiveShowWindows;
 @property(nonatomic, strong) id reopenDelegate;
+@property(nonatomic, assign) native_sdk_open_urls_callback_t deliverOpenURLs;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSView *> *webviewViews;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *webviewPendingURLs;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *webviewPendingZooms;
@@ -934,6 +935,10 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @end
 
 @implementation NativeSdkChromiumAppDelegate
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    NativeSdkOpenURLs(urls, self.host.deliverOpenURLs);
+}
 
 // Dock reopen with no visible windows: re-show policy-hidden windows
 // and answer NO (handled); otherwise keep AppKit's default behavior.
@@ -1367,7 +1372,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     self.callback = callback;
     self.context = context;
 
-    // The Dock-reopen delegate (close_policy .hide's re-show path).
+    // An embedding app keeps its own delegate and handles system open requests itself.
     if (!NSApp.delegate) {
         NativeSdkChromiumAppDelegate *reopenDelegate = [[NativeSdkChromiumAppDelegate alloc] init];
         reopenDelegate.host = self;
@@ -2581,6 +2586,11 @@ int native_sdk_appkit_check_for_updates(native_sdk_appkit_host_t *host, int user
     (void)host;
     (void)user_initiated;
     return 0;
+}
+
+void native_sdk_appkit_set_open_urls_callback(native_sdk_appkit_host_t *host, native_sdk_open_urls_callback_t deliver) {
+    NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    object.deliverOpenURLs = deliver;
 }
 
 void native_sdk_appkit_run(native_sdk_appkit_host_t *host, native_sdk_appkit_event_callback_t callback, void *context) {

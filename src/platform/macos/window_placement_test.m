@@ -77,7 +77,7 @@ static int record_count;
 static int record_overflow;
 static int shutdown_seen;
 
-@interface NativeSdkPlacementTestHost : NativeSdkAppKitHost
+@interface NativeSdkPlacementTestHost : NativeSdkAppKitHost <NSApplicationDelegate>
 @property(nonatomic, assign) BOOL pointerHeld;
 @end
 
@@ -734,6 +734,7 @@ static BOOL startupVisibleBeforeRun;
 @implementation NativeSdkPlacementTestHost (Cases)
 - (void)runCases {
     printf("screens=%lu, app active=%d\n", (unsigned long)NSScreen.screens.count, NSApp.isActive);
+    CHECK(NSApp.delegate == self && self.reopenDelegate == nil, "the embedding app keeps its delegate");
     caseStartupWindow(startupNormal, startupVisibleBeforeRun);
     caseRoundTrip();
     caseZoomedRoundTrip();
@@ -764,6 +765,7 @@ int main(void) {
             iconPath:@"" windowLabel:@"main" x:startupNormal.origin.x y:startupNormal.origin.y width:startupNormal.size.width height:startupNormal.size.height
             restoreFrame:YES initialPlacement:0 restorePolicy:0 resizable:YES titlebarStyle:0 showPolicy:0 windowFlags:(1u << 6)];
         startupVisibleBeforeRun = windowOf(1).isVisible;
+        NSApp.delegate = host;
         [host runWithCallback:NULL context:NULL];
     }
     return 1;

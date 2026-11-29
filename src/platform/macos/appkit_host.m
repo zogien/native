@@ -1,4 +1,5 @@
 #import "appkit_host.h"
+#import "open_urls.h"
 #import "user_notifications.h"
 #include "../webview_window_drag.h"
 
@@ -446,9 +447,7 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 /// otherwise drives NSApplication entirely through notification
 /// observers, and staying that way for activation keeps those events
 /// single-sourced (a delegate implementing applicationDidBecomeActive:
-/// would ALSO receive the notification, double-emitting). The one job
-/// here is the Dock-icon reopen: with no window visible, re-show the
-/// windows the .hide close policy hid.
+/// would ALSO receive the notification, double-emitting). The delegate receives system open requests and Dock reopens.
 @interface NativeSdkAppDelegate : NSObject <NSApplicationDelegate>
 @property(nonatomic, assign) NativeSdkAppKitHost *host;
 @end
@@ -934,6 +933,7 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 /// delegate that turns a Dock-icon reopen into re-showing
 /// policy-hidden windows.
 @property(nonatomic, strong) id reopenDelegate;
+@property(nonatomic, assign) native_sdk_open_urls_callback_t deliverOpenURLs;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, WKWebView *> *childWebViews;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSView *> *nativeViews;
 /// App-owned NSViews adopted into native view containers (native-surface
@@ -1630,6 +1630,10 @@ static NSPoint NativeSdkViewLocalYDownPoint(NSView *view, NSPoint point) {
 @end
 
 @implementation NativeSdkAppDelegate
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    NativeSdkOpenURLs(urls, self.host.deliverOpenURLs);
+}
 
 // Clicking the Dock icon with every window gone from the glass: when
 // policy-hidden windows exist, re-show them and answer NO (the reopen
@@ -10823,9 +10827,7 @@ static NSString *NativeSdkSigningTeamIdentifier(NSString *bundlePath) {
     self.callback = callback;
     self.context = context;
 
-    // The Dock-reopen delegate (close_policy .hide's re-show path).
-    // NSApp.delegate is free in this host — everything else rides
-    // notification observers — and NSApp does not retain it.
+    // An embedding app keeps its own delegate and handles system open requests itself.
     if (!NSApp.delegate) {
         NativeSdkAppDelegate *reopenDelegate = [[NativeSdkAppDelegate alloc] init];
         reopenDelegate.host = self;
@@ -13942,6 +13944,11 @@ int native_sdk_macos_updates_install(const char *bundle_id, size_t bundle_id_len
         }
         return 1;
     }
+}
+
+void native_sdk_appkit_set_open_urls_callback(native_sdk_appkit_host_t *host, native_sdk_open_urls_callback_t deliver) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    object.deliverOpenURLs = deliver;
 }
 
 void native_sdk_appkit_run(native_sdk_appkit_host_t *host, native_sdk_appkit_event_callback_t callback, void *context) {
