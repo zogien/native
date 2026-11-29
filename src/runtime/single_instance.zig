@@ -376,13 +376,13 @@ const Posix = struct {
     fn lockDigest(lock: std.Io.File, uid: c.uid_t) !Digest {
         var stat = try descriptorStat(lock.handle);
         try verifyLock(stat, uid);
-        if (stat.mode & 0o7777 != 0o600) {
-            // A restored lock may have inherited the backup's permissions.
-            // Repair and recheck the same inode we opened with O_NOFOLLOW.
+        // exFAT can report 0700 for a file created with 0600. Only group
+        // or other access needs repair on the verified descriptor.
+        if (stat.mode & 0o077 != 0) {
             if (c.fchmod(lock.handle, 0o600) != 0) return error.InvalidLockFile;
             stat = try descriptorStat(lock.handle);
             try verifyLock(stat, uid);
-            if (stat.mode & 0o7777 != 0o600) return error.InvalidLockFile;
+            if (stat.mode & 0o077 != 0) return error.InvalidLockFile;
         }
         const device: u64 = if (builtin.os.tag == .linux)
             @as(u64, stat.dev_major) << 32 | stat.dev_minor
@@ -435,7 +435,12 @@ const Posix = struct {
         return addr;
     }
 
-    fn startListener(io: std.Io, lock: std.Io.File, digest: Digest, uid: c.uid_t) !void {
+    fn startListener(io: std.Io, lock: std.Io.File, uid: c.uid_t) !void {
+        // macOS exFAT assigns a different inode when an empty file gets its
+        // first cluster. Allocate it under the data lock before naming the socket.
+        errdefer lock.setLength(io, 0) catch {};
+        if (try lock.length(io) == 0) try lock.writePositionalAll(io, &.{0}, 0);
+        const digest = try lockDigest(lock, uid);
         const addr = try endpoint(io, digest, uid);
         if (try publishedEndpoint(io, lock, digest, uid)) |old| {
             // A retired runtime directory need not remain writable.
@@ -443,7 +448,6 @@ const Posix = struct {
         }
         // Publish before binding so a crash cannot strand an unrecorded socket.
         // Contenders retry a missing listener while the kernel lock is held.
-        errdefer lock.setLength(io, 0) catch {};
         try lock.writePositionalAll(io, &addr.path, 0);
         const server = try listen(io, &addr);
         errdefer _ = c.close(server);
@@ -468,12 +472,13 @@ const Posix = struct {
         } else return error.InstanceLockUnavailable;
         var held_for_process = false;
         defer if (!held_for_process) lock.close(io);
-        const digest = try lockDigest(lock, uid);
         var launch_buffer: [max_launch_bytes]u8 = undefined;
         var launch: ?[]const u8 = null;
         while (true) {
+            // A contender may have seen the empty inode before the owner's first write.
+            const digest = try lockDigest(lock, uid);
             if (try lock.tryLock(io, .exclusive)) {
-                startListener(io, lock, digest, uid) catch |err| return .{ .standalone = switch (err) {
+                startListener(io, lock, uid) catch |err| return .{ .standalone = switch (err) {
                     error.ListenerThreadFailed => "the launch listener thread could not start",
                     else => "the instance endpoint could not be created",
                 } };
@@ -1461,6 +1466,17 @@ test "POSIX locks survive contention and release on close without unlinking" {
     first.close(testing.io);
     first_open = false;
     try testing.expect(try second.tryLock(testing.io, .exclusive));
+}
+
+test "POSIX accepts a 0700 lock without changing its owner-only permissions" {
+    if (comptime !is_posix_desktop) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lock = try tmp.dir.createFile(testing.io, Posix.lock_name, .{ .read = true });
+    defer lock.close(testing.io);
+    try lock.setPermissions(testing.io, .fromMode(0o700));
+    _ = try Posix.lockDigest(lock, Posix.c.geteuid());
+    try testing.expectEqual(@as(std.posix.mode_t, 0o700), (try lock.stat(testing.io)).permissions.toMode() & 0o777);
 }
 
 test "POSIX verifies directory ownership, published address and socket permissions" {

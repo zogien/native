@@ -109,6 +109,36 @@ def exercise_lock_files(binary, work):
         lock.unlink()
 
 
+def exercise_exfat(binary, work):
+    image = work / "profile.dmg"
+    volume = work / "volume"
+    volume.mkdir()
+    subprocess.run(["hdiutil", "create", "-size", "64m", "-fs", "ExFAT", "-volname", "LaunchProbe", image],
+                   check=True)
+    attach = subprocess.run(["hdiutil", "attach", "-nobrowse", "-mountpoint", volume, image],
+                            capture_output=True, text=True)
+    if attach.returncode:
+        print(f"SKIP exFAT: hdiutil attach exited {attach.returncode}: {attach.stderr.strip() or attach.stdout.strip()}",
+              flush=True)
+        return
+    try:
+        assert volume.is_mount(), "exFAT image did not mount at the requested path"
+        root = volume / "profile"
+        log = work / "exfat.bin"
+        env = dict(os.environ, LAUNCH_PROBE_LOG=str(log), NATIVE_SDK_DATA_DIR=str(root))
+        with primary(binary, work, env) as owner:
+            wait_for(log.exists, owner)
+            assert log.read_bytes() == b"", f"exFAT core failed to open launches: {log.read_bytes()!r}"
+            mode = stat.S_IMODE((root / "data/.native-sdk-instance.lock").stat().st_mode)
+            secondary(binary, work, env, "exfat-handoff", "two words", "")
+            expected = os.fsencode(work.resolve()) + b"\0exfat-handoff\0two words\0"
+            wait_for(lambda: log.read_bytes() == expected, owner)
+            print(f"exFAT lock={mode:04o}, secondary exit=0, primary {owner.pid} received {log.read_bytes()!r}",
+                  flush=True)
+    finally:
+        subprocess.run(["hdiutil", "detach", volume], check=True)
+
+
 @contextlib.contextmanager
 def separate_session(env):
     if sys.platform != "linux":
@@ -277,6 +307,8 @@ def main():
         (app / "src/core.ts").write_bytes(Path(__file__).with_name("core.ts").read_bytes())
         (app / "src/app.native").write_text("<column><text>Launch probe</text></column>\n")
         subprocess.run([CLI, "build"], cwd=app, check=True)
+        if sys.platform == "darwin":
+            exercise_exfat(app / "zig-out/bin/launch-probe", work)
         exercise_lock_files(app / "zig-out/bin/launch-probe", work)
         exercise(app / "zig-out/bin/launch-probe", work, config["id"])
         exercise_routing(app / "zig-out/bin/launch-probe", work / "different-runtime", distinct_runtime=True)
