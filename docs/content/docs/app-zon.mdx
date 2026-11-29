@@ -309,7 +309,7 @@ A later launch's exit code reports what happened, and a failure also prints the 
   </tbody>
 </table>
 
-Debug and release builds share a bundle id, so with the default data directory they count as the same app. On macOS and Linux the owner holds a file lock in the data directory and receives launches over a private Unix socket. Use a local data directory for reliable locking. Network filesystems may have different lock semantics.
+Debug and release builds share a bundle id, so with the default data directory they count as the same app. On macOS and Linux the owner holds a file lock in the data directory and receives launches over a private Unix socket. If the app cannot establish ownership or start its listener, it writes a warning to stderr and continues running without instance ownership. Use a local data directory for reliable locking. Network filesystems may have different lock semantics.
 
 On macOS, opening an already-running bundle normally activates the existing app through LaunchServices. Direct execution and `open -n` start a process and use the SDK handoff.
 

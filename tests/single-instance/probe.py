@@ -25,8 +25,8 @@ def wait_for(check, process, timeout=30):
 
 
 @contextlib.contextmanager
-def primary(binary, cwd, env, *args):
-    with subprocess.Popen([binary, *args], cwd=cwd, env=env) as process:
+def primary(binary, cwd, env, *args, stderr=None):
+    with subprocess.Popen([binary, *args], cwd=cwd, env=env, stderr=stderr) as process:
         try:
             yield process
         finally:
@@ -38,6 +38,75 @@ def primary(binary, cwd, env, *args):
 def secondary(binary, cwd, env, *args, expect=0):
     code = subprocess.run([binary, *args], cwd=cwd, env=env, timeout=15).returncode
     assert code == expect, f"expected exit {expect}, got {code}"
+
+
+def exercise_lock_files(binary, work):
+    root = work / "restore"
+    lock = root / "data/.native-sdk-instance.lock"
+    lock.parent.mkdir(parents=True)
+    runtime = work / "lock-ipc"
+    runtime.mkdir(mode=0o700)
+    log = work / "lock-probe.bin"
+    env = dict(os.environ, NATIVE_SDK_DATA_DIR=str(root), TMPDIR=str(runtime),
+               XDG_RUNTIME_DIR=str(runtime), LAUNCH_PROBE_LOG=str(log))
+    lock.touch()
+    lock.chmod(0o644)
+    inode = lock.stat().st_ino
+    with primary(binary, work, env) as owner:
+        wait_for(log.exists, owner)
+        assert lock.stat().st_ino == inode and stat.S_IMODE(lock.stat().st_mode) == 0o600
+        secondary(binary, work, env, "restored", "two words", "")
+        expected = os.fsencode(work.resolve()) + b"\0restored\0two words\0"
+        wait_for(lambda: log.read_bytes() == expected, owner)
+        print(f"restored lock: 0644 -> 0600, same inode, secondary exit=0, core={expected!r}", flush=True)
+
+    def assert_standalone(kind, reason):
+        log.unlink()
+        stderr = work / f"{kind}.stderr"
+        with stderr.open("wb") as stream, primary(binary, work, env, stderr=stream) as app:
+            wait_for(lambda: log.exists() and log.read_bytes() == b"SingleInstanceNotOwned", app)
+            warning, = [line for line in stderr.read_text().splitlines() if "running without instance ownership" in line]
+            assert reason in warning and app.poll() is None, warning
+            if kind == "endpoint":
+                with lock.open("r+b") as contender:
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    assert contender.read() == b""
+            print(f"{kind}: standalone core running, stderr: {warning}", flush=True)
+
+    # A regular file at the old socket path forces listener initialization to fail
+    # after taking the lock. A subsequent process must be able to take the lock.
+    sock, = runtime.glob("*.sock")
+    sock.unlink()
+    sock.write_bytes(b"keep endpoint file")
+    assert_standalone("endpoint", "endpoint")
+    assert sock.read_bytes() == b"keep endpoint file"
+    sock.unlink()
+    with primary(binary, work, env) as replacement:
+        wait_for(lambda: log.read_bytes() == b"", replacement)
+        secondary(binary, work, env, "after-endpoint-failure")
+        wait_for(lambda: log.read_bytes().endswith(b"\0after-endpoint-failure"), replacement)
+
+    lock.unlink()
+    lock.mkdir(mode=0o755)
+    original_mode = stat.S_IMODE(lock.stat().st_mode)
+    assert_standalone("directory", "lock")
+    assert lock.is_dir() and stat.S_IMODE(lock.stat().st_mode) == original_mode
+    lock.rmdir()
+
+    target = work / "target.txt"
+    target.write_bytes(b"preserve these bytes")
+    target.chmod(0o644)
+    for kind in ("symlink", "hardlink"):
+        if kind == "symlink":
+            lock.symlink_to(target)
+        else:
+            os.link(target, lock)
+        assert_standalone(kind, "lock")
+        assert lock.samefile(target) and lock.is_symlink() == (kind == "symlink")
+        mode, contents = stat.S_IMODE(target.stat().st_mode), target.read_bytes()
+        assert (mode, contents) == (0o644, b"preserve these bytes")
+        print(f"{kind} target: mode={mode:04o}, contents={contents!r}", flush=True)
+        lock.unlink()
 
 
 @contextlib.contextmanager
@@ -208,6 +277,7 @@ def main():
         (app / "src/core.ts").write_bytes(Path(__file__).with_name("core.ts").read_bytes())
         (app / "src/app.native").write_text("<column><text>Launch probe</text></column>\n")
         subprocess.run([CLI, "build"], cwd=app, check=True)
+        exercise_lock_files(app / "zig-out/bin/launch-probe", work)
         exercise(app / "zig-out/bin/launch-probe", work, config["id"])
         exercise_routing(app / "zig-out/bin/launch-probe", work / "different-runtime", distinct_runtime=True)
         exercise_routing(app / "zig-out/bin/launch-probe", work / "different-home", distinct_runtime=False)

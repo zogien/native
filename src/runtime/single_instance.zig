@@ -148,7 +148,8 @@ fn endpointDigest(kind: []const u8, key: []const u8, user: []const u8) [Scope.di
 pub fn claim(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, scope: Scope) ?Claim {
     if (!beginClaim()) return null;
     if (comptime is_windows) return claimWindows(io, gpa, args, scope);
-    if (comptime is_posix_desktop) return Posix.claimScope(io, gpa, args, scope) catch .{ .secondary = .ipc_failed };
+    if (comptime is_posix_desktop) return Posix.claimScope(io, gpa, args, scope) catch
+        .{ .standalone = "the instance lock could not be opened, verified, or acquired" };
     return .{ .standalone = "single_instance is not implemented on this platform yet" };
 }
 
@@ -351,12 +352,16 @@ const Posix = struct {
         return .{ .handle = fd, .flags = .{ .nonblocking = true } };
     }
 
-    fn descriptorStat(fd: c_int) !if (builtin.os.tag == .linux) std.os.linux.Statx else c.Stat {
+    const DescriptorStat = if (builtin.os.tag == .linux) std.os.linux.Statx else c.Stat;
+
+    fn descriptorStat(fd: c_int) !DescriptorStat {
         if (builtin.os.tag == .linux) {
             const linux = std.os.linux;
             var stat: linux.Statx = undefined;
             const fields: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true, .INO = true, .NLINK = true };
             if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, fields, &stat)) != .SUCCESS) return error.StatFailed;
+            const required: u32 = @bitCast(fields);
+            if (@as(u32, @bitCast(stat.mask)) & required != required) return error.StatFailed;
             return stat;
         }
         var stat: c.Stat = undefined;
@@ -364,10 +369,21 @@ const Posix = struct {
         return stat;
     }
 
+    fn verifyLock(stat: DescriptorStat, uid: c.uid_t) !void {
+        if (!std.posix.S.ISREG(stat.mode) or stat.nlink != 1 or stat.uid != uid) return error.InvalidLockFile;
+    }
+
     fn lockDigest(lock: std.Io.File, uid: c.uid_t) !Digest {
-        const stat = try descriptorStat(lock.handle);
-        if (!std.posix.S.ISREG(stat.mode) or stat.nlink != 1 or stat.uid != uid or stat.mode & 0o077 != 0)
-            return error.InvalidLockFile;
+        var stat = try descriptorStat(lock.handle);
+        try verifyLock(stat, uid);
+        if (stat.mode & 0o7777 != 0o600) {
+            // A restored lock may have inherited the backup's permissions.
+            // Repair and recheck the same inode we opened with O_NOFOLLOW.
+            if (c.fchmod(lock.handle, 0o600) != 0) return error.InvalidLockFile;
+            stat = try descriptorStat(lock.handle);
+            try verifyLock(stat, uid);
+            if (stat.mode & 0o7777 != 0o600) return error.InvalidLockFile;
+        }
         const device: u64 = if (builtin.os.tag == .linux)
             @as(u64, stat.dev_major) << 32 | stat.dev_minor
         else
@@ -419,6 +435,23 @@ const Posix = struct {
         return addr;
     }
 
+    fn startListener(io: std.Io, lock: std.Io.File, digest: Digest, uid: c.uid_t) !void {
+        const addr = try endpoint(io, digest, uid);
+        if (try publishedEndpoint(io, lock, digest, uid)) |old| {
+            // A retired runtime directory need not remain writable.
+            if (!std.mem.eql(u8, &old.path, &addr.path)) removeStaleSocket(io, &old) catch {};
+        }
+        // Publish before binding so a crash cannot strand an unrecorded socket.
+        // Contenders retry a missing listener while the kernel lock is held.
+        errdefer lock.setLength(io, 0) catch {};
+        try lock.writePositionalAll(io, &addr.path, 0);
+        const server = try listen(io, &addr);
+        errdefer _ = c.close(server);
+        errdefer std.Io.Dir.cwd().deleteFile(io, std.mem.sliceTo(&addr.path, 0)) catch {};
+        const listener = std.Thread.spawn(.{}, listenMain, .{server}) catch return error.ListenerThreadFailed;
+        listener.detach();
+    }
+
     fn claimScope(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, scope: Scope) !Claim {
         const deadline = clock.monotonicMs() + notify_timeout_ms;
         const uid = c.geteuid();
@@ -432,27 +465,18 @@ const Posix = struct {
                 },
                 else => return err,
             };
-        } else return .{ .secondary = .ipc_failed };
+        } else return error.InstanceLockUnavailable;
         var held_for_process = false;
         defer if (!held_for_process) lock.close(io);
         const digest = try lockDigest(lock, uid);
         var launch_buffer: [max_launch_bytes]u8 = undefined;
         var launch: ?[]const u8 = null;
-        while (remainingMs(deadline) != null) {
+        while (true) {
             if (try lock.tryLock(io, .exclusive)) {
-                const addr = try endpoint(io, digest, uid);
-                if (try publishedEndpoint(io, lock, digest, uid)) |old| {
-                    // A retired runtime directory need not remain writable.
-                    if (!std.mem.eql(u8, &old.path, &addr.path)) removeStaleSocket(io, &old) catch {};
-                }
-                // Publish before binding so a crash cannot strand an unrecorded socket.
-                // Contenders retry a missing listener while the kernel lock is held.
-                try lock.writePositionalAll(io, &addr.path, 0);
-                const server = try listen(io, &addr);
-                errdefer _ = c.close(server);
-                errdefer std.Io.Dir.cwd().deleteFile(io, std.mem.sliceTo(&addr.path, 0)) catch {};
-                const listener = try std.Thread.spawn(.{}, listenMain, .{server});
-                listener.detach();
+                startListener(io, lock, digest, uid) catch |err| return .{ .standalone = switch (err) {
+                    error.ListenerThreadFailed => "the launch listener thread could not start",
+                    else => "the instance endpoint could not be created",
+                } };
                 // Never unlink the lock file: a waiting process already has
                 // this inode open. Closing the fd at process exit releases it.
                 held_for_process = true;
@@ -461,16 +485,16 @@ const Posix = struct {
                 owner.unlock();
                 return .primary;
             }
+            if (remainingMs(deadline) == null) return .{ .secondary = .not_responding };
             if (launch == null) launch = encodeCurrentLaunch(io, gpa, args, &launch_buffer) orelse return .{ .secondary = .too_large };
-            if (try publishedEndpoint(io, lock, digest, uid)) |addr| {
+            if (publishedEndpoint(io, lock, digest, uid) catch null) |addr| {
                 switch (notifyOwner(&addr, launch.?, deadline)) {
                     .result => |result| return .{ .secondary = result },
                     .vanished => {},
                 }
             }
-            try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
         }
-        return .{ .secondary = .not_responding };
     }
 
     fn newSocket(nonblocking: bool) !c_int {
@@ -1451,6 +1475,9 @@ test "POSIX verifies directory ownership, published address and socket permissio
     try testing.expect(!Posix.privateDirectory(io, path, uid ^ 1));
     const lock = try Posix.openLock(io, .{ .root = path });
     defer lock.close(io);
+    try lock.setPermissions(io, .fromMode(0o644));
+    try testing.expectError(error.InvalidLockFile, Posix.lockDigest(lock, uid ^ 1));
+    try testing.expectEqual(@as(std.posix.mode_t, 0o644), (try lock.stat(io)).permissions.toMode() & 0o777);
     const digest = try Posix.lockDigest(lock, uid);
     const addr = try Posix.socketAddress(path, digest);
     try lock.writePositionalAll(io, addr.path[0..1], 0);

@@ -24,8 +24,8 @@ export function update(model: Model, msg: Msg): Model | [Model, Cmd<Msg>] {
       if (msg.state !== "data") return model;
       return [model, Cmd.writeFile(model.log, msg.bytes, { key: "log", ok: "saved", err: "failed" })];
     case "source_started":
-      if (msg.state !== "started") return model;
-      return [model, Cmd.writeFile(model.log, new Uint8Array(0), { key: "ready", ok: "saved", err: "failed" })];
+      if (msg.state === "skipped") return model;
+      return [model, Cmd.writeFile(model.log, msg.bytes, { key: "ready", ok: "saved", err: "failed" })];
     case "saved":
     case "failed":
       return model;
