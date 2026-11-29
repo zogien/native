@@ -1034,10 +1034,18 @@ test "Windows teardown interrupts a spawn read held by a breakaway descendant at
     try h.app_state.dispatch(&h.harness.runtime, 1, .start);
     try waitForRealCompletion(&h, sawLine);
     const line = std.mem.trimEnd(u8, h.app_state.model.lineAt(0), "\r");
-    // An enclosing job (a CI runner's, say) that forbids breakaway makes
-    // CreateProcess fail with ERROR_ACCESS_DENIED: this shape cannot be
-    // built there.
-    if (std.mem.eql(u8, line, "error 5")) return error.SkipZigTest;
+    // An enclosing job that forbids breakaway makes CreateProcess fail
+    // with ERROR_ACCESS_DENIED, and this shape cannot be built. A local
+    // run skips then. CI fails instead: a passing `zig build` step prints
+    // no skip count, so a skip there would silently drop the only
+    // Windows check of the halfway interrupt's timing.
+    if (std.mem.eql(u8, line, "error 5")) {
+        if (std.testing.environ.containsUnempty(std.testing.allocator, "CI") catch false) {
+            std.debug.print("breakaway descendant refused (ERROR_ACCESS_DENIED): an enclosing job forbids breakaway on this CI runner\n", .{});
+            return error.TestUnexpectedResult;
+        }
+        return error.SkipZigTest;
+    }
     const holder = try windows_process_test.Held.open(try std.fmt.parseInt(u32, line, 10));
     defer holder.release();
 
