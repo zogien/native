@@ -93,7 +93,7 @@ def record(logs, index):
     path = logs / f"{index}.bin"
     wait(path.exists, path.name)
     data = path.read_bytes()
-    assert 0 < len(data) <= 4096 and data.startswith(b"\0"), repr(data)
+    assert 0 < len(data) <= 4096, repr(data)
     return data
 
 
@@ -107,6 +107,7 @@ def exercise(work, engine, single):
         url = f"{scheme}://hello?x=1&y=two%20words"
         logs = work / "files"
         with session(bundle, logs) as send:
+            assert processes(bundle) == []
             send("-a", bundle, *files[:2])
             cold = record(logs, 0)
             assert cold == b"\0" + os.fsencode(files[0]) + b"\0" + os.fsencode(files[1]), repr(cold)
@@ -114,10 +115,22 @@ def exercise(work, engine, single):
             send("-a", bundle, files[2])
             hot = record(logs, 1)
             assert hot == b"\0" + os.fsencode(files[2]), repr(hot)
+            assert processes(bundle) == [pid]
             send(url)
             assert record(logs, 2) == b"\0" + url.encode()
             assert processes(bundle) == [pid]
             print(f"{engine} single={single}, pid={pid}, cold={cold!r}, hot={hot!r}, URL={url!r}", flush=True)
+
+            if engine == "chromium" and single:
+                # An ordinary secondary may have switches resembling CEF's.
+                args = ["--type=gpu-process", "two words", ""]
+                env = dict(os.environ, OPEN_PROBE_DIR=str(logs), NATIVE_SDK_DATA_DIR=str(logs / "profile"))
+                subprocess.run([bundle / "Contents/MacOS/open-probe", *args], cwd=work,
+                               env=env, check=True, timeout=15)
+                handoff = b"\0".join(os.fsencode(arg) for arg in [work, *args])
+                assert record(logs, 3) == handoff
+                assert processes(bundle) == [pid]
+                print(f"direct handoff to pid={pid}: {handoff!r}", flush=True)
 
             if engine == "system" and not single:
                 many = [work / (f"{i:03}-" + "x" * 190 + ".nsprobe") for i in range(300)]
@@ -127,7 +140,9 @@ def exercise(work, engine, single):
                 received = []
                 index = 3
                 while len(received) < len(many):
-                    received.extend(record(logs, index)[1:].split(b"\0"))
+                    cwd, *paths = record(logs, index).split(b"\0")
+                    assert cwd == b""
+                    received.extend(paths)
                     index += 1
                 assert received == list(map(os.fsencode, many))
                 print(f"300 paths in order across {index - 3} records", flush=True)
@@ -141,6 +156,12 @@ def exercise(work, engine, single):
                     assert record(logs, index) == b"\0" + url.encode()
                     wait(lambda: "dropped 1 system open item(s): field exceeds" in
                          (logs / "stderr").read_text(errors="replace"), "oversized URL warning")
+
+        if engine == "chromium" and single:
+            # Inspect the whole stream after the process exits, including any
+            # unexpected child-process launches after the final expected record.
+            records = [p.read_bytes() for p in sorted(logs.glob("*.bin"), key=lambda p: int(p.stem))]
+            assert records == [cold, hot, b"\0" + url.encode(), handoff], records
 
         logs = work / "url"
         with session(bundle, logs) as send:
@@ -185,7 +206,7 @@ def main():
         print(f"SKIP LaunchServices: cannot resolve Finder: {check.stderr.strip()}", flush=True)
         return
     subprocess.run(["zig", "build", "cli"], cwd=REPO, check=True)
-    for single in ([False] if args.chromium else [False, True]):
+    for single in (False, True):
         # LaunchServices suppresses URL scheme bindings for bundles under /tmp.
         with tempfile.TemporaryDirectory(prefix="nsopen-", dir=Path.home()) as temp:
             exercise(Path(temp).resolve(), "chromium" if args.chromium else "system", single)

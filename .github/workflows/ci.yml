@@ -165,7 +165,7 @@ jobs:
         run: zig build test-webview-cef-link
       - if: ${{ !cancelled() && (steps.cef-runtime.outputs.cache-hit == 'true' || steps.cef-install.outcome == 'success') }}
         run: zig build test-cef-app-link
-      - name: Deliver macOS opens through the Chromium host
+      - name: Deliver macOS opens through Chromium with single-instance mode off and on
         if: ${{ !cancelled() && (steps.cef-runtime.outputs.cache-hit == 'true' || steps.cef-install.outcome == 'success') }}
         run: python3 tests/macos-open/probe.py --chromium
 
