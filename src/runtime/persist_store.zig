@@ -255,12 +255,16 @@ pub const Coordinator = struct {
 
             // Io.Condition has no timed wait. Polling in short, bounded sleeps
             // keeps shutdown responsive while preserving a true trailing edge:
-            // every replacement restarts the full debounce window.
-            var waited_ms: u32 = 0;
-            while (!force and waited_ms < self.debounce_ms) {
+            // every replacement restarts the full debounce window. The window
+            // is read off the clock rather than summed from the requested
+            // slices, because a sleep lasts at least one timer tick (~15.6 ms
+            // on Windows by default).
+            var window_start = std.Io.Clock.Timestamp.now(self.store.io, .awake);
+            while (!force) {
+                const waited_ms: u64 = @intCast(@max(0, window_start.untilNow(self.store.io).raw.toMilliseconds()));
+                if (waited_ms >= self.debounce_ms) break;
                 const slice_ms = @min(self.debounce_ms - waited_ms, 10);
-                std.Io.sleep(self.store.io, std.Io.Duration.fromMilliseconds(slice_ms), .awake) catch {};
-                waited_ms += slice_ms;
+                std.Io.sleep(self.store.io, std.Io.Duration.fromMilliseconds(@intCast(slice_ms)), .awake) catch {};
                 self.mutex.lockUncancelable(self.store.io);
                 if (self.stopping) {
                     self.mutex.unlock(self.store.io);
@@ -272,7 +276,7 @@ pub const Coordinator = struct {
                 }
                 if (self.generation != observed_generation) {
                     observed_generation = self.generation;
-                    waited_ms = 0;
+                    window_start = std.Io.Clock.Timestamp.now(self.store.io, .awake);
                 }
                 self.mutex.unlock(self.store.io);
             }

@@ -271,6 +271,10 @@ jobs:
       # Windows-only PowerShell probe natively so removing CREATE_NO_WINDOW
       # cannot leave the platform-neutral and Wine lanes green.
       - run: zig build test-windows-effects-no-console
+      # Effect deadlines in real time: Windows sleeps overshoot to a whole
+      # timer tick, so only this runner can catch a deadline counted in
+      # polls.
+      - run: zig build test-windows-effect-deadlines
       - run: zig build test-single-instance
       # The registered-font receipt, natively on Windows: runs the
       # font-registry suite — registration validation, the glyph-budget

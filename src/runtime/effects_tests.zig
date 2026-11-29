@@ -863,6 +863,64 @@ test "Windows background spawns run without an attached console" {
     try std.testing.expectEqual(effects_mod.EffectExitReason.exited, h.app_state.model.exit_reason.?);
 }
 
+const windows_process_test = struct {
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    extern "kernel32" fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) callconv(.winapi) ?std.os.windows.HANDLE;
+    extern "kernel32" fn TerminateProcess(hProcess: std.os.windows.HANDLE, uExitCode: u32) callconv(.winapi) i32;
+
+    fn kill(pid: u32) void {
+        const process = OpenProcess(PROCESS_TERMINATE, 0, pid) orelse return;
+        defer std.os.windows.CloseHandle(process);
+        _ = TerminateProcess(process, 1);
+    }
+};
+
+test "Windows teardown interrupts a grandchild-held spawn read at half the deadline" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The launcher shape of #39: cmd starts a grandchild that inherits
+    // the effect's stdout pipe, then exits. Terminating the direct child
+    // cannot reach the grandchild, so only teardown's halfway interrupt
+    // ends the blocked read. The grandchild prints its pid first so the
+    // test can end it afterwards.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "held.cmd",
+        .data = "@echo off\r\nstart \"\" /b powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"$PID; Start-Sleep 60\"\r\n",
+    });
+    var launcher_buffer: [256]u8 = undefined;
+    const launcher = try std.fmt.bufPrint(&launcher_buffer, ".zig-cache\\tmp\\{s}\\held.cmd", .{tmp.sub_path[0..]});
+
+    var h = try Harness.create();
+    defer h.destroy();
+    const fx = &h.app_state.effects;
+    fx.spawn_join_deadline_ms = 2_000;
+
+    test_argv = &.{ "cmd.exe", "/c", launcher };
+    test_stdin = null;
+    try h.app_state.dispatch(&h.harness.runtime, 1, .start);
+    try waitForRealCompletion(&h, sawLine);
+    const holder_pid = try std.fmt.parseInt(u32, std.mem.trimEnd(u8, h.app_state.model.lineAt(0), "\r"), 10);
+    defer windows_process_test.kill(holder_pid);
+
+    const start_ns = clock_mod.monotonicNanoseconds();
+    fx.deinit();
+    const elapsed_ms = (clock_mod.monotonicNanoseconds() - start_ns) / std.time.ns_per_ms;
+
+    // The interrupt lands at half the 2 s deadline. Counting 1 ms polls
+    // instead put it past 15 s here, because each Windows sleep lasts a
+    // whole ~15.6 ms timer tick (the 116 s close linger at the default
+    // deadline).
+    try std.testing.expect(elapsed_ms < 5_000);
+    // The interrupt converged the worker, so it was joined, not abandoned.
+    try std.testing.expectEqual(@as(u32, 0), fx.abandoned_spawn_workers);
+    for (&fx.slots) |*slot| {
+        try std.testing.expect(slot.worker_thread == null);
+        try std.testing.expect(slot.state.load(.acquire) != .running);
+    }
+}
+
 test "real executor streams a process's stdout lines into the model" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var h = try Harness.create();

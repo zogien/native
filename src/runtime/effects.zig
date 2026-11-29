@@ -2613,6 +2613,15 @@ const IoThreaded = if (io_threaded_supported) std.Io.Threaded else void;
 /// ever spawns, so the slot field compiles away to a `?void`.
 const WorkerThread = if (io_threaded_supported) std.Thread else void;
 
+/// Milliseconds since `start` on the `.awake` clock the polling sleeps
+/// use. Deadline loops read elapsed time here instead of adding up the
+/// sleeps they requested: a sleep lasts at least one timer tick (~15.6 ms
+/// on Windows by default), so counted polls stretched every deadline
+/// there (a counted 1 ms poll took 15.6x as long, a 5 ms poll 3.1x).
+fn awakeMsSince(io: std.Io, start: std.Io.Clock.Timestamp) u64 {
+    return @intCast(@max(0, start.untilNow(io).raw.toMilliseconds()));
+}
+
 /// Process-lifetime allocator backing everything an ABANDONED file
 /// worker can still reach: its `FileWorkerContext`, that context's
 /// data buffer, and the shared executor io (`IoThreaded` and its
@@ -5718,10 +5727,18 @@ pub fn Effects(comptime Msg: type) type {
                     const io = threaded.io();
                     const file_deadline_ms = self.file_join_deadline_ms;
                     const spawn_deadline_ms = self.spawn_join_deadline_ms;
-                    var waited_ms: u64 = 0;
+                    // Both marks are read off the clock (`awakeMsSince`),
+                    // never a count of the 1 ms polls below. A poll gap
+                    // can therefore span both marks (a stalled teardown,
+                    // a deadline shorter than one timer tick), so a due
+                    // interrupt is sent before the deadline check and
+                    // always gets one more poll: an interruptible worker
+                    // is interrupted before it can be abandoned.
+                    const join_start = std.Io.Clock.Timestamp.now(io, .awake);
                     var file_interrupt_sent = false;
                     var spawn_interrupt_sent = false;
                     while (true) {
+                        const waited_ms = awakeMsSince(io, join_start);
                         var converging = false;
                         var file_pending = false;
                         var spawn_pending = false;
@@ -5733,28 +5750,30 @@ pub fn Effects(comptime Msg: type) type {
                                 else => converging = true,
                             }
                         }
-                        if (!converging and
-                            (!file_pending or waited_ms >= file_deadline_ms) and
-                            (!spawn_pending or waited_ms >= spawn_deadline_ms)) break;
-                        if (file_pending and !file_interrupt_sent and self.file_join_interrupt and waited_ms >= file_deadline_ms / 2) {
+                        var interrupted_now = false;
+                        if (file_pending and !file_interrupt_sent and self.file_join_interrupt and file_deadline_ms > 0 and waited_ms >= file_deadline_ms / 2) {
                             file_interrupt_sent = true;
+                            interrupted_now = true;
                             for (&self.slots) |*slot| {
                                 if (slot.kind != .file or slot.fake) continue;
                                 if (slot.state.load(.acquire) != .running) continue;
                                 if (slot.file_ctx) |ctx| ctx.interrupt.store(true, .release);
                             }
                         }
-                        if (spawn_pending and !spawn_interrupt_sent and self.spawn_join_interrupt and waited_ms >= spawn_deadline_ms / 2) {
+                        if (spawn_pending and !spawn_interrupt_sent and self.spawn_join_interrupt and spawn_deadline_ms > 0 and waited_ms >= spawn_deadline_ms / 2) {
                             spawn_interrupt_sent = true;
+                            interrupted_now = true;
                             for (&self.slots) |*slot| {
                                 if (slot.kind != .spawn or slot.fake) continue;
                                 if (slot.state.load(.acquire) != .running) continue;
                                 if (slot.spawn_ctx) |ctx| ctx.interrupt.store(true, .release);
                             }
                         }
+                        if (!interrupted_now and !converging and
+                            (!file_pending or waited_ms >= file_deadline_ms) and
+                            (!spawn_pending or waited_ms >= spawn_deadline_ms)) break;
                         self.clearQueue();
                         std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch break;
-                        waited_ms += 1;
                     }
                     var abandoned_any = false;
                     for (&self.slots) |*slot| {
@@ -15885,10 +15904,24 @@ pub fn Effects(comptime Msg: type) type {
                 const ctx = slot.worker_ctx;
                 const io = self.ensureIo() catch null;
                 const deadline_ms = self.file_join_deadline_ms;
-                var waited_ms: u64 = 0;
-                while (ctx != null and !ctx.?.done.load(.acquire) and waited_ms < deadline_ms) : (waited_ms += 1) {
-                    if (self.file_join_interrupt and waited_ms == deadline_ms / 2) ctx.?.interrupt.store(true, .release);
-                    if (io) |value| std.Io.sleep(value, std.Io.Duration.fromMilliseconds(1), .awake) catch break;
+                // Timed like the teardown join: off the clock, with a
+                // due interrupt sent before the deadline check. Without
+                // an executor io (`ensureIo` fails only when it cannot
+                // allocate one) there is nothing to sleep or read time
+                // on, so it does not wait at all.
+                if (ctx) |worker_ctx| {
+                    if (io) |value| {
+                        const start = std.Io.Clock.Timestamp.now(value, .awake);
+                        var interrupt_sent = false;
+                        while (!worker_ctx.done.load(.acquire)) {
+                            const waited_ms = awakeMsSince(value, start);
+                            if (self.file_join_interrupt and !interrupt_sent and deadline_ms > 0 and waited_ms >= deadline_ms / 2) {
+                                worker_ctx.interrupt.store(true, .release);
+                                interrupt_sent = true;
+                            } else if (waited_ms >= deadline_ms) break;
+                            std.Io.sleep(value, std.Io.Duration.fromMilliseconds(1), .awake) catch break;
+                        }
+                    }
                 }
                 var abandoned = false;
                 if (ctx) |worker_ctx| {
@@ -16757,7 +16790,9 @@ pub fn Effects(comptime Msg: type) type {
                     break :supervise;
                 };
                 const poll_ms: u64 = 5;
-                var waited_ms: u64 = 0;
+                // The timeout is read off the clock (`awakeMsSince`):
+                // counting the 5 ms polls tripled it on Windows.
+                const start = std.Io.Clock.Timestamp.now(io, .awake);
                 var timed_out = false;
                 while (true) {
                     if (slot.fetch_done.load(.acquire)) break;
@@ -16765,13 +16800,12 @@ pub fn Effects(comptime Msg: type) type {
                         future.cancel(io);
                         break;
                     }
-                    if (waited_ms >= slot.timeout_ms) {
+                    if (awakeMsSince(io, start) >= slot.timeout_ms) {
                         timed_out = true;
                         future.cancel(io);
                         break;
                     }
                     std.Io.sleep(io, std.Io.Duration.fromMilliseconds(poll_ms), .awake) catch {};
-                    waited_ms += poll_ms;
                 }
                 future.await(io);
                 if (!slot.fetch_done.load(.acquire)) {
@@ -17596,7 +17630,8 @@ pub fn Effects(comptime Msg: type) type {
                     break :supervise;
                 };
                 const poll_ms: u64 = 5;
-                var waited_ms: u64 = 0;
+                // Off the clock, like the fetch timeout.
+                const start = std.Io.Clock.Timestamp.now(io, .awake);
                 var timed_out = false;
                 while (true) {
                     if (slot.fetch_done.load(.acquire)) break;
@@ -17604,13 +17639,12 @@ pub fn Effects(comptime Msg: type) type {
                         future.cancel(io);
                         break;
                     }
-                    if (waited_ms >= slot.timeout_ms) {
+                    if (awakeMsSince(io, start) >= slot.timeout_ms) {
                         timed_out = true;
                         future.cancel(io);
                         break;
                     }
                     std.Io.sleep(io, std.Io.Duration.fromMilliseconds(poll_ms), .awake) catch {};
-                    waited_ms += poll_ms;
                 }
                 future.await(io);
                 if (!slot.fetch_done.load(.acquire)) {
