@@ -2984,8 +2984,17 @@ pub fn build(b: *std.Build) void {
     // Windows. The fetch timeout test is platform-neutral but can only
     // fail on Windows, so the real-Windows runner executes both here.
     addTestStep(b, "test-windows-effect-deadlines", "Verify effect teardown and fetch deadlines elapse in real time on Windows", filteredTestArtifact(b, desktop_mod, "windows-effect-deadline-tests", &.{
-        "runtime.effects_tests.test.Windows teardown interrupts a grandchild-held spawn read at half the deadline",
+        "runtime.effects_tests.test.Windows teardown interrupts a spawn read held by a breakaway descendant at half the deadline",
         "runtime.effects_fetch_tests.test.a fetch timeout elapses on the clock, not in counted polls",
+    }));
+    // Windows process-tree ownership (`process_job`): each spawned child
+    // runs in its own job, so stopping it, tearing down, or the host
+    // dying ends the whole tree. Only a real Windows host has jobs; the
+    // Linux lanes compile and skip these.
+    addTestStep(b, "test-windows-process-trees", "Verify spawned process trees are owned by per-child job objects on Windows", filteredTestArtifact(b, desktop_mod, "windows-process-tree-tests", &.{
+        "runtime.process_job.test",
+        "runtime.effects_tests.test.Windows cancel ends a spawn's whole tree",
+        "runtime.effects_tests.test.Windows teardown ends a spawn's whole tree",
     }));
     addTestStep(b, "test-automation-protocol", "Run automation protocol tests", automation_protocol_tests);
     addTestStep(b, "test-automation-cli", "Run native automate CLI tests", automation_cli_tests);

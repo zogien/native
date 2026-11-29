@@ -275,6 +275,9 @@ jobs:
       # timer tick, so only this runner can catch a deadline counted in
       # polls.
       - run: zig build test-windows-effect-deadlines
+      # Per-child job objects: stopping a spawn, teardown, and host death
+      # end the whole process tree, which only a real Windows host has.
+      - run: zig build test-windows-process-trees
       - run: zig build test-single-instance
       # The registered-font receipt, natively on Windows: runs the
       # font-registry suite — registration validation, the glyph-budget
