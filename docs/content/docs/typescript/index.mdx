@@ -439,7 +439,7 @@ Duplicate keys and cancellation depend on the effect. Buffered engine effects an
 
 `Cmd.openExternalUrl(url)` enforces the [external-link policy](/docs/security#external-links), and `Cmd.revealPath(path)` opens the desktop file manager. `Cmd.credentials.set(key, secret, route)`, `.get(key, route)`, and `.delete(key, route)` use a string key within the namespace derived from the app manifest id. Set/delete use payload-free success arms; get returns secret bytes. A missing get routes `miss`; deleting an absent key succeeds. Declare both the `credentials` capability and permission.
 
-`Cmd.openPath(path, { app? }, route)` opens a local file or folder with the app the OS associates with it, or with `app`, an id `Cmd.defaultApp(scheme, route)` returns. Querying `https` first opens a file in the default browser even when the user associates its type with an editor. Declare the `filesystem` permission; [Capabilities](/docs/capabilities#open-paths-with-other-apps) lists the reasons on `err`.
+`Cmd.openPath(path, { app? }, route)` opens a local file or folder with the app the OS associates with it, or with `app`, an id `Cmd.defaultApp(scheme, route)` returns. On macOS, both engines return the absolute path to the application’s `.app` bundle. Querying `https` first opens a file in the default browser even when the user associates its type with an editor. Declare the `filesystem` permission; [Capabilities](/docs/capabilities#open-paths-with-other-apps) lists the reasons on `err`.
 
 `Cmd.formatLocalTime(timestampMs, "date" | "time" | "datetime", route)` returns localized UTF-8 text using the host locale and time zone. Recording captures the result, so replay does not read those ambient settings.
 

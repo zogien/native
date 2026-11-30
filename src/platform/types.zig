@@ -252,7 +252,7 @@ pub const max_external_url_bytes: usize = 4096;
 pub const max_reveal_path_bytes: usize = 4096;
 pub const max_open_path_bytes: usize = 4096;
 /// An app id names an application the OS can open files with: a ProgId
-/// on Windows, a desktop-file id on Linux.
+/// on Windows, a desktop-file id on Linux, or an absolute .app bundle path on macOS.
 pub const max_app_id_bytes: usize = 1024;
 /// A URL scheme such as `https`, without the colon.
 pub const max_url_scheme_bytes: usize = 64;
