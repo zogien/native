@@ -12,6 +12,7 @@ const Probe = struct {
     io: std.Io,
     dir: std.Io.Dir,
     heartbeat: ?std.Io.File,
+    confirm: bool,
     records: usize = 0,
 
     fn start(context: *anyopaque, runtime: *sdk.Runtime) !void {
@@ -28,7 +29,7 @@ const Probe = struct {
                 if (timer.id != 1) return;
                 if (self.heartbeat) |file| return file.writeStreamingAll(self.io, ".");
                 const handle = self.fx.openChannel(.{ .key = 1, .on_event = Effects.channelMsg(.launch) });
-                const source = self.fx.startChannelSource(1, handle, "native-sdk.app.launches", "");
+                const source = self.fx.startChannelSource(1, handle, "native-sdk.app.launches", if (self.confirm) "confirm" else "");
                 if (source.state != .started) {
                     std.debug.print("opening launch source: {t} {s}\n", .{ source.state, source.bytes });
                     return error.SourceDidNotStart;
@@ -55,6 +56,7 @@ pub fn main(init: std.process.Init) !void {
     probe.* = .{
         .fx = Effects.init(init.gpa),
         .io = init.io,
+        .confirm = init.environ_map.get("OPEN_PROBE_CONFIRM") != null,
         .dir = dir,
         .heartbeat = if (init.environ_map.get("OPEN_PROBE_SILENT") != null) try dir.createFile(init.io, "ticks", .{}) else null,
     };

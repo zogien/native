@@ -63,10 +63,12 @@ def processes(bundle):
 
 
 @contextmanager
-def session(bundle, logs, *, silent=False):
+def session(bundle, logs, *, silent=False, confirm=False):
     logs.mkdir()
     err = logs / "stderr"
     options = ["--env", f"OPEN_PROBE_DIR={logs}", "--env", f"NATIVE_SDK_DATA_DIR={logs}/profile", "--stderr", err]
+    if confirm:
+        options += ["--env", "OPEN_PROBE_CONFIRM=1"]
     if silent:
         options += ["--env", "OPEN_PROBE_SILENT=1"]
 
@@ -169,6 +171,15 @@ def exercise(work, engine, single):
             assert record(logs, 0) == b"\0" + url.encode()
             pid, = processes(bundle)
             assert pid > 0
+
+        if engine == "system" and single:
+            with session(bundle, work / "confirm", confirm=True) as send:
+                send("-a", bundle, files[0])
+                confirmed = record(work / "confirm", 0)
+                assert confirmed == b"\0\0" + os.fsencode(files[0])
+                send("-a", bundle, files[1])
+                assert record(work / "confirm", 1) == b"\0\0" + os.fsencode(files[1])
+                print(f"confirm system open: empty token, empty cwd, path={files[1]}", flush=True)
 
         if engine == "system" and not single:
             logs = work / "silent"
