@@ -939,6 +939,7 @@ pub fn build(b: *std.Build) void {
             probe_run.addFileArg(b.path(b.fmt("src/platform/macos/{s}", .{probe.file})));
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.m"));
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
+            probe_run.addFileInput(b.path("src/platform/macos/open_path.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
             probe_run.addFileInput(b.path("src/platform/macos/user_notifications.h"));
             probe_run.expectExitCode(0);
@@ -962,11 +963,26 @@ pub fn build(b: *std.Build) void {
         placement_run.addFileArg(b.path("src/platform/macos/window_placement_test.m"));
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.m"));
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
+        placement_run.addFileInput(b.path("src/platform/macos/open_path.h"));
         placement_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
         placement_run.addFileInput(b.path("src/platform/macos/user_notifications.h"));
         placement_run.has_side_effects = true;
         placement_run.expectExitCode(0);
         b.step("test-macos-window-placement", "Verify the AppKit host's window placement: size round trips, settle points, zoomed opens (needs a window server session)").dependOn(&placement_run.step);
+
+        // Exercise the production workspace services without building a WebView or starting an app.
+        const open_path_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc", "-framework", "AppKit", "-cflags", "-fobjc-arc" });
+        if (b.sysroot) |sysroot| open_path_run.addArgs(&.{ "-isysroot", sysroot });
+        open_path_run.addArg("--");
+        open_path_run.addFileArg(b.path("src/platform/macos/open_path_test.m"));
+        open_path_run.addFileInput(b.path("src/platform/macos/open_path.h"));
+        open_path_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
+        if (b.args) |args| {
+            open_path_run.addArg("--");
+            open_path_run.addArgs(args);
+        }
+        open_path_run.has_side_effects = true;
+        b.step("test-macos-open-path", "Verify macOS open-path and default-app failures, or run a manual --open/--default query").dependOn(&open_path_run.step);
     }
     test_step.dependOn(&b.addRunArtifact(record_store_tests).step);
     test_step.dependOn(&file_crash_run.step);
