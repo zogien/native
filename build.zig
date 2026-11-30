@@ -3070,8 +3070,10 @@ pub fn build(b: *std.Build) void {
             const mod = module(b, target, optimize, "src/image_decoder_tests.zig");
             mod.addImport("native_sdk", desktop_mod);
             const tests = filteredTestArtifact(b, mod, "desktop-image-decode-tests", &.{"concurrent image decode"});
-            var sdk: std.Build.Dependency = .{ .builder = b };
-            @import("build/app.zig").linkPlatform(b, &sdk, target, mod, tests, switch (os) {
+            // LazyPath retains this dependency until the compile step resolves its sources.
+            const sdk = b.allocator.create(std.Build.Dependency) catch @panic("OOM");
+            sdk.* = .{ .builder = b };
+            @import("build/app.zig").linkPlatform(b, sdk, target, mod, tests, switch (os) {
                 .macos => .macos,
                 .linux => .linux,
                 .windows => .windows,
