@@ -8,6 +8,8 @@ import { CodeToggle } from "@/components/code-toggle";
 
 Load images at **runtime** — from disk or the network — decode them through the platform codec, and show them in views by id. `Cmd.imageLoad` is effects-as-data all the way down: your core names a model-owned `ImageId` and a source, the host does the I/O and the decode, and exactly one result Msg comes back — `loaded` with the decoded dimensions, or an error state. Views bind the id; nothing in `update` ever touches a file, a socket, or a codec.
 
+A live load reads and decodes on a background thread. The UI thread registers the resulting pixels. If you cancel during decoding, the codec finishes and the runtime discards its result. Boot images and Zig’s `fx.registerImageBytes` decode synchronously on the UI thread. Use `fx.loadImage` for large images.
+
 Declare static images in the [manifest’s `assets.images`](/docs/app-zon) — read once at launch, registered before the first frame. This page is the **dynamic** half: cover art fetched from a CDN, a chart PNG a subprocess rendered, an avatar that arrives after login.
 
 ## Load, then show

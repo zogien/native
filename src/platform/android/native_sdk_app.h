@@ -238,6 +238,7 @@ void native_sdk_app_audio_event(void *app, int kind, uint64_t position_ms, uint6
 // Register before native_sdk_app_start; without a registration the runtime
 // declines image decoding honestly and image/avatar widgets keep their
 // fallback.
+// Decode may run concurrently on any thread. Keep mutable codec state per call.
 typedef struct native_sdk_image_service {
   int (*decode)(void *context, const uint8_t *bytes, uintptr_t bytes_len, uint8_t *pixels, uintptr_t pixels_len, uintptr_t max_pixels, uintptr_t *out_width, uintptr_t *out_height);
 } native_sdk_image_service_t;

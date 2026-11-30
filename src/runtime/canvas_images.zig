@@ -29,6 +29,7 @@
 //! encoded inputs decode-to-fit — never silent.
 
 const std = @import("std");
+const platform = @import("../platform/root.zig");
 const registry_policy = @import("image_registry_policy.zig");
 const canvas = @import("canvas");
 const canvas_frame_module = @import("canvas_frame.zig");
@@ -49,12 +50,8 @@ pub const CanvasImageEntry = struct {
     byte_len: usize = 0,
 };
 
-/// Dimensions of a successfully registered image (the decode-and-register
-/// path reports what the platform codec produced).
-pub const RegisteredCanvasImage = struct {
-    width: usize = 0,
-    height: usize = 0,
-};
+/// Geometry of the pixels committed to a registry slot.
+pub const RegisteredCanvasImage = effects_mod.RegisteredImage;
 
 /// Runtime-sized decode scratch for `registerCanvasImageBytes`. The TLS
 /// slot itself is one pointer; its backing grows lazily to the largest app
@@ -160,6 +157,7 @@ pub fn RuntimeCanvasImages(comptime Runtime: type) type {
         /// Decode encoded image bytes (PNG, JPEG, ... — whatever the
         /// platform codec supports) through
         /// `PlatformServices.decode_image_fn` and register the pixels
+        /// synchronously on the loop thread (including boot images)
         /// under `id` in one step — the fetch-avatar path:
         /// `fx.fetch` bytes in `update`, decode+register here, store the
         /// id in the model. On top of `registerCanvasImage`'s errors:
@@ -173,8 +171,15 @@ pub fn RuntimeCanvasImages(comptime Runtime: type) type {
         /// `registerCanvasImage` refuses (0 and the reserved
         /// media-surface namespace) and fires before any decode work.
         pub fn registerCanvasImageBytes(self: *Runtime, id: canvas.ImageId, bytes: []const u8) anyerror!RegisteredCanvasImage {
+            try admitEncoded(self, id, bytes.len);
+            const scratch = try imageDecodeScratch(effects_mod.imageDecodeScratchLen(self.max_image_pixel_bytes));
+            const decoded = try self.options.platform.services.decodeImage(bytes, scratch, self.max_image_pixel_bytes / 4);
+            return storeDecoded(self, id, decoded);
+        }
+
+        fn admitEncoded(self: *Runtime, id: canvas.ImageId, source_len: usize) !void {
             if (self.image_registry_policy) |policy| {
-                const program = registry_policy.plan(policy, .encoded, &.{}, max_registered_canvas_images, .{ .id = id, .length = bytes.len, .source_limit = effects_mod.max_effect_image_source_bytes });
+                const program = registry_policy.plan(policy, .encoded, &.{}, max_registered_canvas_images, .{ .id = id, .length = source_len, .source_limit = effects_mod.max_effect_image_source_bytes });
                 try program.admit();
             } else {
                 if (id == 0) return error.InvalidImageId;
@@ -189,11 +194,19 @@ pub fn RuntimeCanvasImages(comptime Runtime: type) type {
                 // Runtime.registerCanvasImageBytes calls must not hand an
                 // arbitrarily large allocation to a host codec merely because
                 // they bypassed the file/fetch executor.
-                if (bytes.len > effects_mod.max_effect_image_source_bytes) return error.ImageTooLarge;
+                if (source_len > effects_mod.max_effect_image_source_bytes) return error.ImageTooLarge;
             }
-            const scratch_len = self.max_image_pixel_bytes + self.max_image_pixel_bytes / 4;
-            const scratch = try imageDecodeScratch(scratch_len);
-            const decoded = try self.options.platform.services.decodeImage(bytes, scratch, self.max_image_pixel_bytes / 4);
+        }
+
+        /// Live load completion. Admission observes the registry at delivery,
+        /// including replacements in a full table, before reporting codec errors.
+        fn registerCanvasImageDecoded(self: *Runtime, id: canvas.ImageId, source_len: usize, result: anyerror!platform.DecodedImage) !RegisteredCanvasImage {
+            try admitEncoded(self, id, source_len);
+            if (self.canvas_image_count == max_registered_canvas_images and findCanvasImageIndex(self, id) == null) return error.ImageRegistryFull;
+            return storeDecoded(self, id, try result);
+        }
+
+        fn storeDecoded(self: *Runtime, id: canvas.ImageId, decoded: platform.DecodedImage) !RegisteredCanvasImage {
             if (decoded.rgba8.len > self.max_image_pixel_bytes) return error.ImageTooLarge;
             try registerCanvasImage(self, id, decoded.width, decoded.height, decoded.rgba8);
             return .{ .width = decoded.width, .height = decoded.height };
@@ -292,8 +305,15 @@ pub fn RuntimeCanvasImages(comptime Runtime: type) type {
                 }
                 fn registerBytes(context: *anyopaque, id: u64, bytes: []const u8) anyerror!effects_mod.RegisteredImage {
                     const runtime: *Runtime = @ptrCast(@alignCast(context));
-                    const info = try registerCanvasImageBytes(runtime, id, bytes);
-                    return .{ .width = info.width, .height = info.height };
+                    return registerCanvasImageBytes(runtime, id, bytes);
+                }
+                fn decoder(context: *anyopaque) platform.ImageDecoder {
+                    const runtime: *Runtime = @ptrCast(@alignCast(context));
+                    return runtime.options.platform.services.imageDecoder();
+                }
+                fn registerDecoded(context: *anyopaque, id: u64, source_len: usize, result: anyerror!platform.DecodedImage) anyerror!effects_mod.RegisteredImage {
+                    const runtime: *Runtime = @ptrCast(@alignCast(context));
+                    return registerCanvasImageDecoded(runtime, id, source_len, result);
                 }
                 fn unregister(context: *anyopaque, id: u64) bool {
                     const runtime: *Runtime = @ptrCast(@alignCast(context));
@@ -302,6 +322,11 @@ pub fn RuntimeCanvasImages(comptime Runtime: type) type {
             };
             return .{
                 .context = self,
+                .load = .{
+                    .max_image_pixel_bytes = self.max_image_pixel_bytes,
+                    .decoder_fn = Adapter.decoder,
+                    .register_decoded_fn = Adapter.registerDecoded,
+                },
                 .register_fn = Adapter.register,
                 .register_bytes_fn = Adapter.registerBytes,
                 .unregister_fn = Adapter.unregister,

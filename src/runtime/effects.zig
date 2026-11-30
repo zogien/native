@@ -321,11 +321,22 @@ pub const max_effect_host_result_bytes: usize = 256 * 1024;
 /// The exit `code` reported for every non-`.exited` reason.
 pub const effect_error_exit_code: i32 = -1;
 
+pub fn imageDecodeScratchLen(pixel_budget: usize) usize {
+    return pixel_budget + pixel_budget / 4;
+}
+
 /// Type-erased handle to the runtime's canvas image registry, bound onto
 /// the effects channel (`bindImages`) so `update` can turn fetched bytes
 /// into drawable ImageIds without reaching for the runtime. Constructed
 /// by `Runtime.canvasImageRegistryBinding()`.
 pub const ImageRegistryBinding = struct {
+    /// The runtime supplies this split path. Older custom bindings can
+    /// still implement synchronous registration alone.
+    load: ?struct {
+        max_image_pixel_bytes: usize,
+        decoder_fn: *const fn (*anyopaque) platform.ImageDecoder,
+        register_decoded_fn: *const fn (*anyopaque, u64, usize, anyerror!platform.DecodedImage) anyerror!RegisteredImage,
+    } = null,
     context: *anyopaque,
     register_fn: *const fn (context: *anyopaque, id: u64, width: usize, height: usize, rgba8: []const u8) anyerror!void,
     register_bytes_fn: *const fn (context: *anyopaque, id: u64, bytes: []const u8) anyerror!RegisteredImage,
@@ -4038,7 +4049,7 @@ pub fn Effects(comptime Msg: type) type {
             stderr_truncated: bool = false,
             /// `.image` entries: the source stage's outcome (`.loaded`
             /// means bytes are staged in the slot buffer and the drain
-            /// decodes + registers them; anything else is the terminal
+            /// registers the decode result; anything else is the terminal
             /// failure class as-is).
             image_outcome: EffectImageOutcome = .loaded,
             /// `.image` entries fed with a RECORDED terminal (session
@@ -4729,10 +4740,14 @@ pub fn Effects(comptime Msg: type) type {
             image_cache_storage: [max_effect_image_path_bytes]u8 = undefined,
             image_cache_len: usize = 0,
             image_expected_bytes: u64 = 0,
+            image_scratch: ?[]u8 = null,
+            image_decoder: platform.ImageDecoder = .{},
+            image_max_pixels: usize = 0,
+            image_decoded: anyerror!platform.DecodedImage = error.UnsupportedService,
             /// Terminal source-stage state, written by the image task
             /// before `fetch_done` (the shared completion latch):
             /// `.loaded` means encoded bytes are staged in
-            /// `fetch_buffer` for the drain to decode + register.
+            /// `fetch_buffer` for journaling, alongside the decode result.
             image_outcome: EffectImageOutcome = .loaded,
             // ---- fetch/file fields ----
             /// `.stream` frames the response body into line entries;
@@ -5897,6 +5912,7 @@ pub fn Effects(comptime Msg: type) type {
             }
             self.clearQueue();
             for (&self.slots) |*slot| {
+                self.freeImageScratch(slot);
                 if (slot.fetch_buffer) |buffer| {
                     if (slot.kind == .credentials) std.crypto.secureZero(u8, buffer);
                     self.allocator.free(buffer);
@@ -6916,7 +6932,7 @@ pub fn Effects(comptime Msg: type) type {
 
         /// Decode encoded image bytes (PNG, JPEG, ... — whatever the
         /// platform codec supports) and register the pixels under `id` in
-        /// one step: the fetch-avatar path. Call it from `update` on the
+        /// one synchronous loop-thread step. Prefer `loadImage` for large images. Call it from `update` on the
         /// `on_response` Msg with the delivered body; store `id` in the
         /// model only on success, so views fall back (avatar initials)
         /// while the image is loading or after it failed. On top of
@@ -7548,9 +7564,9 @@ pub fn Effects(comptime Msg: type) type {
         /// terminal Msg follows through `on_result`: `.loaded` with the
         /// decoded width/height, or one failure class — never a crash,
         /// never silence. Views referencing the id repaint with the
-        /// pixels on their next frame; `update` stays pure. Decode and
-        /// registration run at drain time on the loop thread (the
-        /// registry and its decode scratch are loop-thread state), so
+        /// pixels on their next frame. The source task decodes into its
+        /// own buffer. Cancellation during decode discards the result
+        /// when the codec returns. The loop registers the pixels, and
         /// the journal records the encoded bytes exactly as the effect
         /// boundary delivered them and replay re-runs the same
         /// decode-and-register offline. Never fails from the caller's
@@ -7606,6 +7622,19 @@ pub fn Effects(comptime Msg: type) type {
             slot.generation = self.next_generation;
             self.next_generation +%= 1;
             if (self.next_generation == 0) self.next_generation = 1;
+            if (self.images) |binding| {
+                if (binding.load) |load| {
+                    if (!self.replay) {
+                        slot.image_scratch = self.allocator.alloc(u8, imageDecodeScratchLen(load.max_image_pixel_bytes)) catch {
+                            self.allocator.free(buffer);
+                            return self.rejectImage(options.id, options.on_result, false);
+                        };
+                        slot.image_decoder = load.decoder_fn(binding.context);
+                        slot.image_max_pixels = load.max_image_pixel_bytes / 4;
+                    }
+                }
+            }
+            slot.image_decoded = error.UnsupportedService;
             slot.key = options.id;
             slot.kind = .image;
             slot.on_line = null;
@@ -12907,6 +12936,7 @@ pub fn Effects(comptime Msg: type) type {
                         // early thread reclaim still key off it), and
                         // re-storing `.draining` is idempotent.
                         slot.state.store(.draining, .release);
+                        defer self.freeImageScratch(slot);
                         const image_fn = entry.image_fn;
                         const bytes: []const u8 = if (self.drain_fetch_body) |buffer|
                             buffer[0..entry.line_len]
@@ -12924,7 +12954,7 @@ pub fn Effects(comptime Msg: type) type {
                         // INVARIANT: a journaled `.loaded` always
                         // carries non-empty bytes, because `.loaded`
                         // reaches the journal only after
-                        // `register_bytes_fn` decoded and registered
+                        // the runtime decoded and registered
                         // these exact bytes (a failure rewrites the
                         // outcome below, and empty bytes cannot decode).
                         // Session replay refuses `.loaded` records with
@@ -12961,7 +12991,11 @@ pub fn Effects(comptime Msg: type) type {
                         } else if (result.outcome == .loaded) {
                             journal_bytes = bytes;
                             if (self.images) |binding| {
-                                if (binding.register_bytes_fn(binding.context, entry.key, bytes)) |info| {
+                                const registration = if (binding.load) |load|
+                                    load.register_decoded_fn(binding.context, entry.key, bytes.len, slot.image_decoded)
+                                else
+                                    binding.register_bytes_fn(binding.context, entry.key, bytes);
+                                if (registration) |info| {
                                     result.width = info.width;
                                     result.height = info.height;
                                 } else |err| {
@@ -13921,8 +13955,8 @@ pub fn Effects(comptime Msg: type) type {
 
         /// Feed synthetic ENCODED source bytes to the fake image load
         /// with `id`, retiring its slot — the test mirror of a real
-        /// cascade that produced bytes: the drain decodes and registers
-        /// them through the bound registry exactly like the real
+        /// cascade that produced bytes: decode here, then register at
+        /// drain through the bound registry exactly like the real
         /// executor, so tests exercise the full decode→register→Msg
         /// path. Bytes over `max_effect_image_bytes` deliver `.too_large`
         /// without decoding, mirroring the real bound.
@@ -13939,6 +13973,7 @@ pub fn Effects(comptime Msg: type) type {
                 staged_len = bytes.len;
             }
             slot.body_len = staged_len;
+            if (outcome == .loaded) decodeImageLoad(slot);
             try self.finishFedImage(slot, .{
                 .kind = .image,
                 .slot_index = @intCast(slot_index),
@@ -15203,6 +15238,7 @@ pub fn Effects(comptime Msg: type) type {
         /// `.idle` (spawn-time failures and fake cancels). Loop-thread
         /// only.
         fn releaseFetchSlot(self: *Self, slot: *Slot) void {
+            self.freeImageScratch(slot);
             if (slot.fetch_buffer) |buffer| {
                 if (slot.kind == .credentials) std.crypto.secureZero(u8, buffer);
                 self.allocator.free(buffer);
@@ -15216,6 +15252,12 @@ pub fn Effects(comptime Msg: type) type {
             slot.desktop_waiting = false;
             slot.replay_window_reply_len = 0;
             slot.state.store(.idle, .release);
+        }
+
+        fn freeImageScratch(self: *Self, slot: *Slot) void {
+            if (slot.image_scratch) |buffer| self.allocator.free(buffer);
+            slot.image_scratch = null;
+            slot.image_decoded = error.UnsupportedService;
         }
 
         fn releaseDrainFetchBody(self: *Self) void {
@@ -17701,10 +17743,9 @@ pub fn Effects(comptime Msg: type) type {
         /// fetch, cache install) runs as ONE cancelable `Io` task,
         /// polled against `cancel`, `shutdown`, and the effect timeout.
         /// Unlike bare file effects — which have no deadline at all and
-        /// need the abandon safety net — every blocking phase here is
-        /// deadline-bounded: the timeout (or teardown) cancels the task
-        /// the same way it cancels a fetch exchange, so teardown joins
-        /// image workers unconditionally, exactly like fetch workers.
+        /// need the abandon safety net — I/O is cancellable. A codec
+        /// already running must return before cancellation or teardown
+        /// can reclaim its buffers. Teardown always joins these workers.
         fn imageWorkerMain(self: *Self, slot_index: usize, generation: u32, io: std.Io) void {
             const slot = &self.slots[slot_index];
             supervise: {
@@ -17779,7 +17820,15 @@ pub fn Effects(comptime Msg: type) type {
             self.runImageLoad(slot, io) catch |err| {
                 slot.body_len = 0;
                 slot.image_outcome = classifyImageFetchError(err);
+                return;
             };
+            if (slot.image_outcome == .loaded) decodeImageLoad(slot);
+        }
+
+        fn decodeImageLoad(slot: *Slot) void {
+            const scratch = slot.image_scratch orelse return;
+            if (slot.cancel_requested.load(.acquire)) return;
+            slot.image_decoded = slot.image_decoder.decode(slot.fetch_buffer.?[0..slot.body_len], scratch, slot.image_max_pixels);
         }
 
         /// The source cascade, the `playAudio` resolution order made
@@ -17789,8 +17838,7 @@ pub fn Effects(comptime Msg: type) type {
         /// mask the real problem), then a verified cache entry, then
         /// the network with a cache install behind it. On success the
         /// encoded bytes sit in the slot buffer with
-        /// `image_outcome == .loaded`; the drain decodes and registers
-        /// them on the loop thread.
+        /// `image_outcome == .loaded`, ready for decode in this task.
         fn runImageLoad(self: *Self, slot: *Slot, io: std.Io) !void {
             const buffer = slot.fetch_buffer.?;
             const cwd = std.Io.Dir.cwd();

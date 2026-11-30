@@ -3383,7 +3383,9 @@ pub const PlatformServices = struct {
     /// do not fit `buffer`.
     /// Null on platforms without a codec (the null platform by default),
     /// which surfaces as `error.UnsupportedService`.
-    decode_image_fn: ?*const fn (context: ?*anyopaque, bytes: []const u8, buffer: []u8, max_pixels: usize) anyerror!DecodedImage = null,
+    /// May be called concurrently from any thread. Implementations must be
+    /// reentrant and keep mutable decode state local to each call.
+    decode_image_fn: ?ImageDecoder.DecodeFn = null,
 
     pub fn readClipboard(self: PlatformServices, buffer: []u8) anyerror![]const u8 {
         const read_fn = self.read_clipboard_fn orelse return error.UnsupportedService;
@@ -4091,12 +4093,27 @@ pub const PlatformServices = struct {
         return update_fn(self.context, snapshot);
     }
 
+    pub fn imageDecoder(self: *const PlatformServices) ImageDecoder {
+        return .{ .context = self.context, .decode_fn = self.decode_image_fn };
+    }
+
     /// Decode encoded image bytes through the platform codec into
-    /// straight-alpha RGBA8 (see `decode_image_fn`). Loop-thread only.
+    /// straight-alpha RGBA8 (see `decode_image_fn`).
     pub fn decodeImage(self: PlatformServices, bytes: []const u8, buffer: []u8, max_pixels: usize) anyerror!DecodedImage {
+        return self.imageDecoder().decode(bytes, buffer, max_pixels);
+    }
+};
+
+/// Copy only the codec and its context when issuing work off the loop.
+pub const ImageDecoder = struct {
+    pub const DecodeFn = *const fn (?*anyopaque, []const u8, []u8, usize) anyerror!DecodedImage;
+    context: ?*anyopaque = null,
+    decode_fn: ?DecodeFn = null,
+
+    pub fn decode(self: ImageDecoder, bytes: []const u8, buffer: []u8, max_pixels: usize) anyerror!DecodedImage {
         if (bytes.len == 0) return error.ImageDecodeFailed;
         if (max_pixels == 0) return error.ImageTooLarge;
-        const decode_fn = self.decode_image_fn orelse return error.UnsupportedService;
+        const decode_fn = self.decode_fn orelse return error.UnsupportedService;
         const decoded = try decode_fn(self.context, bytes, buffer, max_pixels);
         const pixels = std.math.mul(usize, decoded.width, decoded.height) catch return error.ImageTooLarge;
         if (decoded.width > max_decoded_image_dimension or decoded.height > max_decoded_image_dimension or pixels > max_pixels) return error.ImageTooLarge;

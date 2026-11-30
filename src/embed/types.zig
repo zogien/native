@@ -339,7 +339,8 @@ pub const MobileCredentialService = extern struct {
 /// 1 when the image decoded (`*out_width * *out_height * 4` bytes fill a
 /// prefix of `pixels`), -1 when the decoded pixels do not fit
 /// `pixels_len`, anything else for undecodable bytes — the exact contract
-/// of the macOS host's `native_sdk_appkit_decode_image`.
+/// of the macOS host's `native_sdk_appkit_decode_image`. Calls can overlap
+/// on any threads. The codec must be reentrant with per-call mutable state.
 pub const MobileImageDecodeFn = *const fn (
     context: ?*anyopaque,
     bytes: ?[*]const u8,
