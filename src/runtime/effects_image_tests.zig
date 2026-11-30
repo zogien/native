@@ -709,6 +709,30 @@ test "an update that reloads the same id from its own terminal parks instead of 
     try std.testing.expectEqual(@as(usize, 0), h.app_state.model.rejected_count);
 }
 
+test "an image result callback can reuse the retired slot before the drain returns" {
+    var h = try Harness.create();
+    defer h.destroy();
+    const fx = &h.app_state.effects;
+    fx.executor = .fake;
+    fx.bindImages(h.harness.runtime.canvasImageRegistryBinding());
+
+    const Reload = struct {
+        var channel: *ImageEffects = undefined;
+        fn result(value: effects_mod.EffectImageResult) ImageMsg {
+            channel.loadImage(.{ .id = value.id, .path = "next.png", .on_result = ImageEffects.imageMsg(.result) });
+            return .{ .result = value };
+        }
+    };
+    Reload.channel = fx;
+    var buffer: [2048]u8 = undefined;
+    const png = encodePngFixture(&buffer, 3, 2);
+    fx.loadImage(.{ .id = image_id, .path = "first.png", .on_result = Reload.result });
+    try fx.feedImageBytes(image_id, png);
+    try std.testing.expectEqual(effects_mod.EffectImageOutcome.loaded, fx.takeMsg().?.result.outcome);
+    try fx.feedImageBytes(image_id, png);
+    try std.testing.expectEqual(effects_mod.EffectImageOutcome.loaded, fx.takeMsg().?.result.outcome);
+}
+
 test "an unrelated dispatch reloading the id inside the undelivered window rejects; the window ends at delivery" {
     var h = try Harness.create();
     defer h.destroy();

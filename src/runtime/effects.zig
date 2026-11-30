@@ -12921,6 +12921,11 @@ pub fn Effects(comptime Msg: type) type {
                         self.drain_fetch_body = slot.fetch_buffer;
                         self.drain_fetch_body_sensitive = false;
                         slot.fetch_buffer = null;
+                        const decoded = slot.image_decoded;
+                        const scratch = slot.image_scratch;
+                        slot.image_scratch = null;
+                        slot.image_decoded = error.UnsupportedService;
+                        defer if (scratch) |pixels| self.allocator.free(pixels);
                         // Retire the slot BEFORE the terminal reaches any
                         // handler. The real worker stores `.draining`
                         // only AFTER posting this entry, so a drain can
@@ -12936,7 +12941,6 @@ pub fn Effects(comptime Msg: type) type {
                         // early thread reclaim still key off it), and
                         // re-storing `.draining` is idempotent.
                         slot.state.store(.draining, .release);
-                        defer self.freeImageScratch(slot);
                         const image_fn = entry.image_fn;
                         const bytes: []const u8 = if (self.drain_fetch_body) |buffer|
                             buffer[0..entry.line_len]
@@ -12992,7 +12996,7 @@ pub fn Effects(comptime Msg: type) type {
                             journal_bytes = bytes;
                             if (self.images) |binding| {
                                 const registration = if (binding.load) |load|
-                                    load.register_decoded_fn(binding.context, entry.key, bytes.len, slot.image_decoded)
+                                    load.register_decoded_fn(binding.context, entry.key, bytes.len, decoded)
                                 else
                                     binding.register_bytes_fn(binding.context, entry.key, bytes);
                                 if (registration) |info| {
