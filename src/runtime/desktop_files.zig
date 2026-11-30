@@ -134,9 +134,33 @@ fn caseOnlySourceAlias(io: std.Io, old_path: []const u8, new_path: []const u8) b
     return std.mem.eql(u8, old_storage[0..old_len], new_storage[0..new_len]);
 }
 
+/// EINVAL from an exclusive rename means one of two things: the file system
+/// cannot rename without replacing (Linux: NFS and some FUSE file systems),
+/// or a directory would move into itself. Only the failure path pays for
+/// telling them apart.
+fn invalidRenameError(io: std.Io, old_path: []const u8, new_path: []const u8) error{ MoveIntoItself, OperationUnsupported } {
+    if (movesIntoItself(io, old_path, new_path)) return error.MoveIntoItself;
+    return error.OperationUnsupported;
+}
+
+fn movesIntoItself(io: std.Io, old_path: []const u8, new_path: []const u8) bool {
+    var source_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var parent_storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const cwd = std.Io.Dir.cwd();
+    const source_len = cwd.realPathFile(io, old_path, &source_storage) catch return false;
+    const parent_len = cwd.realPathFile(io, std.fs.path.dirname(new_path) orelse ".", &parent_storage) catch return false;
+    const source = source_storage[0..source_len];
+    const parent = parent_storage[0..parent_len];
+    if (std.mem.eql(u8, parent, source)) return true;
+    return parent.len > source.len and std.mem.startsWith(u8, parent, source) and std.fs.path.isSep(parent[source.len]);
+}
+
 pub fn renameExclusive(io: std.Io, old_path: []const u8, new_path: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     if (caseOnlySourceAlias(io, old_path, new_path)) return cwd.rename(old_path, cwd, new_path, io);
+    // Linux calls renameat2 itself: Zig's renamePreserve treats its EINVAL
+    // as a programmer bug and panics in Debug builds.
+    if (builtin.os.tag == .linux) return renameExclusiveLinux(io, cwd, old_path, new_path);
     if (builtin.os.tag != .macos) return cwd.renamePreserve(old_path, cwd, new_path, io);
     const Darwin = struct {
         extern "c" fn renameatx_np(std.posix.fd_t, [*:0]const u8, std.posix.fd_t, [*:0]const u8, c_uint) c_int;
@@ -167,6 +191,43 @@ pub fn renameExclusive(io: std.Io, old_path: []const u8, new_path: []const u8) !
         .NODEV => return error.NoDevice,
         .CANCELED => return error.Canceled,
         .ILSEQ => return error.BadPathName,
+        // RENAME_EXCL itself is always valid, so EINVAL is a directory moving
+        // into itself (or a `.`/`..` source). File systems without the flag
+        // answer ENOTSUP above.
+        .INVAL => return invalidRenameError(io, old_path, new_path),
+        else => |err| return std.posix.unexpectedErrno(err),
+    };
+}
+
+fn renameExclusiveLinux(io: std.Io, cwd: std.Io.Dir, old_path: []const u8, new_path: []const u8) !void {
+    const linux = std.os.linux;
+    const from = try std.posix.toPosixPath(old_path);
+    const to = try std.posix.toPosixPath(new_path);
+    try io.checkCancel();
+    while (true) switch (linux.errno(linux.renameat2(cwd.handle, &from, cwd.handle, &to, .{ .NOREPLACE = true }))) {
+        .SUCCESS => return,
+        .INTR => try io.checkCancel(),
+        .INVAL => return invalidRenameError(io, old_path, new_path),
+        .EXIST, .NOTEMPTY => return error.PathAlreadyExists,
+        .ACCES => return error.AccessDenied,
+        .PERM => return error.PermissionDenied,
+        .BUSY, .TXTBSY => return error.FileBusy,
+        .DQUOT => return error.DiskQuota,
+        .IO => return error.HardwareFailure,
+        .ISDIR => return error.IsDir,
+        .LOOP => return error.SymLinkLoop,
+        .MLINK => return error.LinkQuotaExceeded,
+        .NAMETOOLONG => return error.NameTooLong,
+        .NOENT => return error.FileNotFound,
+        .NOTDIR => return error.NotDir,
+        .NOMEM => return error.SystemResources,
+        .NOSPC => return error.NoSpaceLeft,
+        .ROFS => return error.ReadOnlyFileSystem,
+        .XDEV => return error.CrossDevice,
+        .ILSEQ => return error.BadPathName,
+        // FUSE file systems that cannot rename at all answer ENOTSUP
+        // (measured on a gvfs archive mount).
+        .OPNOTSUPP => return error.OperationUnsupported,
         else => |err| return std.posix.unexpectedErrno(err),
     };
 }
@@ -186,4 +247,37 @@ test "exclusive rename retains a destination created after enumeration" {
     const bytes = try tmp.dir.readFileAlloc(std.testing.io, "new", std.testing.allocator, .limited(64));
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("destination", bytes);
+}
+
+test "moving a directory into itself is its own error, apart from an unsupported file system" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "folder" ++ std.fs.path.sep_str ++ "inner");
+    try tmp.dir.createDirPath(std.testing.io, "elsewhere");
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const allocator = std.testing.allocator;
+    const folder = try std.fs.path.join(allocator, &.{ root, "folder" });
+    defer allocator.free(folder);
+    const into_inner = try std.fs.path.join(allocator, &.{ root, "folder", "inner", "folder" });
+    defer allocator.free(into_inner);
+    const into_itself = try std.fs.path.join(allocator, &.{ root, "folder", "folder" });
+    defer allocator.free(into_itself);
+    const beside = try std.fs.path.join(allocator, &.{ root, "elsewhere", "folder" });
+    defer allocator.free(beside);
+    // A sibling whose name only starts with the source's is not inside it.
+    const sibling = try std.fs.path.join(allocator, &.{ root, "folder-two", "folder" });
+    defer allocator.free(sibling);
+    try tmp.dir.createDirPath(std.testing.io, "folder-two");
+
+    try std.testing.expectEqual(error.MoveIntoItself, invalidRenameError(std.testing.io, folder, into_inner));
+    try std.testing.expectEqual(error.MoveIntoItself, invalidRenameError(std.testing.io, folder, into_itself));
+    try std.testing.expectEqual(error.OperationUnsupported, invalidRenameError(std.testing.io, folder, beside));
+    try std.testing.expectEqual(error.OperationUnsupported, invalidRenameError(std.testing.io, folder, sibling));
+
+    // The kernels answer that move with EINVAL, which now names it.
+    if (builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        try std.testing.expectError(error.MoveIntoItself, renameExclusive(std.testing.io, folder, into_inner));
+        try renameExclusive(std.testing.io, folder, beside);
+    }
 }
