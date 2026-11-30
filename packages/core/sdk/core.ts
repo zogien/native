@@ -2037,9 +2037,9 @@ export const Cmd = {
 
   /// The app id of the application the OS uses for URLs with `scheme`
   /// (such as `https` for the default browser), for `Cmd.openPath`. The id
-  /// is opaque and platform-specific: a ProgId on Windows, a desktop-file
-  /// id on Linux. Ok carries the id bytes; err carries `no_application`,
-  /// `invalid_request`, `unsupported`, or `failed`.
+  /// is a ProgId on Windows, a desktop-file id on Linux, or an absolute
+  /// `.app` bundle path on macOS. Ok carries the opaque id bytes.
+  /// Err carries `no_application`, `invalid_request`, `unsupported`, or `failed`.
   defaultApp<M extends Msgish>(scheme: Uint8Array, route: RequestRoute<M>): Cmd<M> {
     return Cmd.request("native-sdk.os.defaultApp", scheme, route);
   },

@@ -290,6 +290,8 @@ extern fn native_sdk_appkit_notifications_available() c_int;
 extern fn native_sdk_appkit_show_notification(host: *AppKitHost, title: [*]const u8, title_len: usize, subtitle: [*]const u8, subtitle_len: usize, body: [*]const u8, body_len: usize, notification_id: [*]const u8, notification_id_len: usize, action_label: [*]const u8, action_label_len: usize, token: [*]const u8, token_len: usize) c_int;
 extern fn native_sdk_appkit_open_external_url(host: *AppKitHost, url: [*]const u8, url_len: usize) c_int;
 extern fn native_sdk_appkit_reveal_path(host: *AppKitHost, path: [*]const u8, path_len: usize) c_int;
+extern fn native_sdk_appkit_open_path(host: *AppKitHost, path: [*]const u8, path_len: usize, app: ?[*]const u8, app_len: usize) c_int;
+extern fn native_sdk_appkit_default_app(host: *AppKitHost, scheme: [*]const u8, scheme_len: usize, buffer: [*]u8, buffer_len: usize, out_len: *usize) c_int;
 extern fn native_sdk_appkit_add_recent_document(host: *AppKitHost, path: [*]const u8, path_len: usize) c_int;
 extern fn native_sdk_appkit_clear_recent_documents(host: *AppKitHost) c_int;
 extern fn native_sdk_appkit_set_credential(host: *AppKitHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, secret: [*]const u8, secret_len: usize) c_int;
@@ -866,6 +868,8 @@ pub const MacPlatform = struct {
                 .format_local_time_fn = formatLocalTime,
                 .open_external_url_fn = openExternalUrl,
                 .reveal_path_fn = revealPath,
+                .open_path_fn = openPath,
+                .default_app_fn = defaultApp,
                 .send_key_chord_fn = keyboard_input.sendKeyChord,
                 .keyboard_input_access_fn = keyboard_input.access,
                 .add_recent_document_fn = addRecentDocument,
@@ -2526,6 +2530,30 @@ fn openExternalUrl(context: ?*anyopaque, url: []const u8) anyerror!void {
 fn revealPath(context: ?*anyopaque, path: []const u8) anyerror!void {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
     if (native_sdk_appkit_reveal_path(self.host, path.ptr, path.len) == 0) return error.UnsupportedService;
+}
+
+fn openPath(context: ?*anyopaque, path: []const u8, app: ?[]const u8) anyerror!void {
+    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    const id = app orelse "";
+    return switch (native_sdk_appkit_open_path(self.host, path.ptr, path.len, if (id.len == 0) null else id.ptr, id.len)) {
+        1 => {},
+        -1 => error.FileNotFound,
+        -2 => if (id.len == 0) error.NoApplication else error.ApplicationNotFound,
+        -3 => error.AccessDenied,
+        -4 => error.OpenPathFailed,
+        else => error.UnsupportedService,
+    };
+}
+
+fn defaultApp(context: ?*anyopaque, scheme: []const u8, buffer: []u8) anyerror![]const u8 {
+    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    var len: usize = 0;
+    return switch (native_sdk_appkit_default_app(self.host, scheme.ptr, scheme.len, buffer.ptr, buffer.len, &len)) {
+        1 => if (len == 0 or len > buffer.len) error.DefaultAppFailed else buffer[0..len],
+        -1 => error.NoApplication,
+        -2 => error.DefaultAppFailed,
+        else => error.UnsupportedService,
+    };
 }
 
 fn addRecentDocument(context: ?*anyopaque, path: []const u8) anyerror!void {

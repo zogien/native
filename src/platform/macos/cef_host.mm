@@ -1,4 +1,5 @@
 #import "appkit_host.h"
+#import "open_path.h"
 #import "open_urls.h"
 #import "user_notifications.h"
 
