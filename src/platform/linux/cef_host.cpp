@@ -518,6 +518,25 @@ int native_sdk_gtk_reveal_path(Host *host, const char *path, size_t path_len) {
     return 0;
 }
 
+int native_sdk_gtk_open_path(Host *host, const char *path, size_t path_len, const char *app, size_t app_len) {
+    (void)host;
+    (void)path;
+    (void)path_len;
+    (void)app;
+    (void)app_len;
+    return 0;
+}
+
+int native_sdk_gtk_default_app(Host *host, const char *scheme, size_t scheme_len, char *buffer, size_t buffer_len, size_t *out_len) {
+    (void)host;
+    (void)scheme;
+    (void)scheme_len;
+    (void)buffer;
+    (void)buffer_len;
+    if (out_len) *out_len = 0;
+    return 0;
+}
+
 int native_sdk_gtk_show_notification(Host *host, const char *title, size_t title_len, const char *subtitle, size_t subtitle_len, const char *body, size_t body_len, const char *notification_id, size_t notification_id_len, const char *action_label, size_t action_label_len, const char *token, size_t token_len) {
     (void)host;
     (void)title;

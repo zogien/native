@@ -205,6 +205,8 @@ extern fn native_sdk_windows_set_webview_layer(host: *WindowsHost, window_id: u6
 extern fn native_sdk_windows_close_webview(host: *WindowsHost, window_id: u64, label: [*]const u8, label_len: usize) c_int;
 extern fn native_sdk_windows_open_external_url(host: *WindowsHost, url: [*]const u8, url_len: usize) c_int;
 extern fn native_sdk_windows_reveal_path(host: *WindowsHost, path: [*]const u8, path_len: usize) c_int;
+extern fn native_sdk_windows_open_path(host: *WindowsHost, path: [*]const u8, path_len: usize, app: ?[*]const u8, app_len: usize) c_int;
+extern fn native_sdk_windows_default_app(host: *WindowsHost, scheme: [*]const u8, scheme_len: usize, buffer: [*]u8, buffer_len: usize, out_len: *usize) c_int;
 extern fn native_sdk_windows_show_open_dialog(host: *WindowsHost, opts: *const WindowsOpenDialogOpts, buffer: [*]u8, buffer_len: usize) WindowsOpenDialogResult;
 extern fn native_sdk_windows_show_save_dialog(host: *WindowsHost, opts: *const WindowsSaveDialogOpts, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_windows_show_message_dialog(host: *WindowsHost, opts: *const WindowsMessageDialogOpts) c_int;
@@ -527,6 +529,8 @@ pub const WindowsPlatform = struct {
                 .remove_tray_fn = removeTray,
                 .open_external_url_fn = openExternalUrl,
                 .reveal_path_fn = revealPath,
+                .open_path_fn = openPath,
+                .default_app_fn = defaultApp,
                 .send_key_chord_fn = keyboard_input.sendKeyChord,
                 .keyboard_input_access_fn = keyboard_input.access,
                 .add_recent_document_fn = addRecentDocument,
@@ -1897,6 +1901,34 @@ fn revealPath(context: ?*anyopaque, path: []const u8) anyerror!void {
     const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
     if (self.web_engine != .system) return error.UnsupportedService;
     if (native_sdk_windows_reveal_path(self.host, path.ptr, path.len) == 0) return error.UnsupportedService;
+}
+
+fn openPath(context: ?*anyopaque, path: []const u8, app: ?[]const u8) anyerror!void {
+    const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
+    if (self.web_engine != .system) return error.UnsupportedService;
+    const id = app orelse "";
+    return switch (native_sdk_windows_open_path(self.host, path.ptr, path.len, if (id.len == 0) null else id.ptr, id.len)) {
+        1 => {},
+        -1 => error.FileNotFound,
+        // With an explicit app the file's association plays no part, so a
+        // missing handler means that app id names nothing usable.
+        -2 => if (id.len == 0) error.NoApplication else error.ApplicationNotFound,
+        -3 => error.AccessDenied,
+        -4 => error.OpenPathFailed,
+        else => error.UnsupportedService,
+    };
+}
+
+fn defaultApp(context: ?*anyopaque, scheme: []const u8, buffer: []u8) anyerror![]const u8 {
+    const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
+    if (self.web_engine != .system) return error.UnsupportedService;
+    var len: usize = 0;
+    return switch (native_sdk_windows_default_app(self.host, scheme.ptr, scheme.len, buffer.ptr, buffer.len, &len)) {
+        1 => if (len == 0 or len > buffer.len) error.DefaultAppFailed else buffer[0..len],
+        -1 => error.NoApplication,
+        -2 => error.DefaultAppFailed,
+        else => error.UnsupportedService,
+    };
 }
 
 fn addRecentDocument(context: ?*anyopaque, path: []const u8) anyerror!void {

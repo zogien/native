@@ -392,6 +392,10 @@ pub const SystemServiceBinding = struct {
     context: *anyopaque,
     open_external_url_fn: *const fn (context: *anyopaque, url: []const u8) anyerror!void,
     reveal_path_fn: *const fn (context: *anyopaque, path: []const u8) anyerror!void,
+    /// `native-sdk.os.openPath` and `native-sdk.os.defaultApp`; null
+    /// answers both requests `unsupported`.
+    open_path_fn: ?*const fn (context: *anyopaque, path: []const u8, app: ?[]const u8) anyerror!void = null,
+    default_app_fn: ?*const fn (context: *anyopaque, scheme: []const u8, buffer: []u8) anyerror![]const u8 = null,
     format_local_time_fn: *const fn (context: *anyopaque, timestamp_ms: i64, style: platform.LocalTimeStyle, buffer: []u8) anyerror![]const u8,
     execute_capability_fn: ?*const fn (context: *anyopaque, name: []const u8, payload: []const u8, output: []u8) anyerror![]const u8 = null,
     /// Start a capability that finishes later (a native dialog) and return
@@ -9861,6 +9865,8 @@ pub fn Effects(comptime Msg: type) type {
                 std.mem.eql(u8, name, "native-sdk.launch-at-login.status") or
                 std.mem.eql(u8, name, "native-sdk.launch-at-login.set") or
                 std.mem.eql(u8, name, "native-sdk.time.formatLocal") or
+                std.mem.eql(u8, name, "native-sdk.os.openPath") or
+                std.mem.eql(u8, name, "native-sdk.os.defaultApp") or
                 keyboard_input.isRequestName(name) or
                 std.mem.startsWith(u8, name, update_engine.request_prefix);
         }
@@ -10043,7 +10049,10 @@ pub fn Effects(comptime Msg: type) type {
                 self.performBoundStoreRequest(name, key, payload);
                 return;
             }
-            if (std.mem.eql(u8, name, "native-sdk.time.formatLocal")) {
+            if (std.mem.eql(u8, name, "native-sdk.time.formatLocal") or
+                std.mem.eql(u8, name, "native-sdk.os.openPath") or
+                std.mem.eql(u8, name, "native-sdk.os.defaultApp"))
+            {
                 self.performBoundSystemRequest(name, key, payload);
                 return;
             }
@@ -10408,7 +10417,49 @@ pub fn Effects(comptime Msg: type) type {
                 return;
             }
 
+            if (std.mem.eql(u8, name, "native-sdk.os.openPath")) {
+                // The `{ app, path }` record: each field a u32 length and
+                // its bytes, in key order. An empty app opens by association.
+                var at: usize = 0;
+                const app = takeNativeRequestBytes(payload, &at) orelse return self.feedInvalidNativeRequest(key);
+                const path = takeNativeRequestBytes(payload, &at) orelse return self.feedInvalidNativeRequest(key);
+                if (at != payload.len) return self.feedInvalidNativeRequest(key);
+                const open_fn = binding.open_path_fn orelse return self.feedUnsupportedNativeRequest(key);
+                open_fn(binding.context, path, if (app.len == 0) null else app) catch |err| {
+                    self.feedHostResult(key, false, openPathErrorName(err)) catch {};
+                    return;
+                };
+                self.feedHostResult(key, true, "") catch {};
+                return;
+            }
+
+            if (std.mem.eql(u8, name, "native-sdk.os.defaultApp")) {
+                const default_fn = binding.default_app_fn orelse return self.feedUnsupportedNativeRequest(key);
+                var id_buffer: [platform.max_app_id_bytes]u8 = undefined;
+                const id = default_fn(binding.context, payload, &id_buffer) catch |err| {
+                    self.feedHostResult(key, false, openPathErrorName(err)) catch {};
+                    return;
+                };
+                self.feedHostResult(key, true, id) catch {};
+                return;
+            }
+
             self.feedInvalidNativeRequest(key);
+        }
+
+        /// The reason bytes `Cmd.openPath` and `Cmd.defaultApp` route to err.
+        fn openPathErrorName(err: anyerror) []const u8 {
+            return switch (err) {
+                error.UnsupportedService => "unsupported",
+                // The reason keyboard and file effects give a missing grant.
+                error.PermissionDenied => "rejected",
+                error.InvalidOpenPath, error.OpenPathTooLarge, error.InvalidAppId, error.InvalidUrlScheme => "invalid_request",
+                error.FileNotFound => "not_found",
+                error.NoApplication => "no_application",
+                error.ApplicationNotFound => "application_not_found",
+                error.AccessDenied => "access_denied",
+                else => "failed",
+            };
         }
 
         fn takeNativeRequestBytes(payload: []const u8, at: *usize) ?[]const u8 {

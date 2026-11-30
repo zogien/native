@@ -155,6 +155,26 @@ export function update(model: Model, msg: Msg): Model | [Model, Cmd<Msg>] {
   assert.equal(raw.diagnostics.filter((d) => d.id === "NS1075").length, 1);
 });
 
+test("NS1076 keeps opening paths with other apps behind the filesystem permission", () => {
+  const source = `
+import { Cmd, utf8Bytes } from "@native-sdk/core";
+export interface Model { readonly app: Uint8Array; }
+export type Msg = { readonly kind: "go" } | { readonly kind: "found"; readonly id: Uint8Array } | { readonly kind: "done"; readonly bytes: Uint8Array };
+export function initialModel(): Model { return { app: new Uint8Array(0) }; }
+export function update(model: Model, msg: Msg): Model | [Model, Cmd<Msg>] {
+  if (msg.kind === "go") return [model, Cmd.defaultApp(utf8Bytes("https"), { ok: "found", err: "done" })];
+  if (msg.kind === "found") return [{ app: msg.id }, Cmd.openPath(utf8Bytes("/tmp/report.html"), { app: msg.id }, { ok: "done", err: "done" })];
+  return model;
+}
+`;
+  const allowed = check(source, { permissions: ["filesystem"] });
+  assert.equal(allowed.ok, true, JSON.stringify(allowed));
+  const missing = check(source, { permissions: [] });
+  assert.equal(missing.diagnostics.filter((d) => d.id === "NS1076").length, 1);
+  const raw = check(source.replace("Cmd.openPath(utf8Bytes(\"/tmp/report.html\"), { app: msg.id },", "Cmd.request(\"native-sdk.os.openPath\", new Uint8Array(0),"), { permissions: [] });
+  assert.equal(raw.diagnostics.filter((d) => d.id === "NS1076").length, 1);
+});
+
 test("NS1073 reserves the core credential request namespace for typed factories", () => {
   const result = check(`
 import { Cmd } from "@native-sdk/core";

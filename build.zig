@@ -292,6 +292,22 @@ pub fn build(b: *std.Build) void {
         // which are no cache inputs: always run it.
         placement_run.has_side_effects = true;
         b.step("test-linux-window-placement", "Verify the GTK host's window placement: size round trips, settle points, maximized opens (needs an X11 display)").dependOn(&placement_run.step);
+
+        // Opening paths with other apps against the same production host
+        // (see src/platform/linux/open_path_test.c): default-app queries,
+        // missing paths and unknown app ids, without launching an app or
+        // needing a display. It links GTK, so it is its own step.
+        const open_path_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+        open_path_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/open_path_test.c"), .flags = &.{"-DNATIVE_SDK_ALLOW_WEBKITGTK_STUB"} });
+        open_path_mod.linkSystemLibrary("gtk4", .{});
+        open_path_mod.linkSystemLibrary("dl", .{});
+        const open_path_test = b.addExecutable(.{ .name = "linux-open-path-test", .root_module = open_path_mod });
+        const open_path_run = b.addRunArtifact(open_path_test);
+        open_path_run.expectExitCode(0);
+        // The answers depend on the installed applications, which are
+        // no cache inputs: always run it.
+        open_path_run.has_side_effects = true;
+        b.step("test-linux-open-path", "Verify the GTK host's open-path and default-app answers without launching apps").dependOn(&open_path_run.step);
     }
     const spectrum_bins_test_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc", "-cflags", "-std=c11", "-Wall", "-Wextra", "-Werror", "--" });
     spectrum_bins_test_run.addFileArg(b.path("src/platform/macos/spectrum_bins_test.c"));
@@ -839,6 +855,15 @@ pub fn build(b: *std.Build) void {
         icon_packaged_run.expectExitCode(0);
         icon_step.dependOn(&icon_packaged_run.step);
         test_step.dependOn(icon_step);
+
+        // Opening paths with other apps against the same production host
+        // (see src/platform/windows/open_path_test.cpp): default-app
+        // queries, missing paths, unassociated files and unregistered
+        // classes, all without launching an app.
+        const open_path_test = windowsHostHarness(b, "windows-open-path-test", "src/platform/windows/open_path_test.cpp", loop_target, optimize);
+        const open_path_run = windowsHostHarnessRun(b, open_path_test, loop_target);
+        b.step("test-windows-open-path", "Verify the Windows host's open-path and default-app answers without launching apps").dependOn(&open_path_run.step);
+        test_step.dependOn(&open_path_run.step);
 
         // The same harnesses built for the host architecture's MSVC ABI in
         // Debug, the build an MSVC app's `native dev` runs. Under that ABI

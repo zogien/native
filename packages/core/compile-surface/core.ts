@@ -897,6 +897,18 @@ export const Cmd = {
     return { op: "host_bytes", name: "native-sdk.os.revealPath", payload: path };
   },
 
+  openPath(
+    path: Uint8Array,
+    options: { readonly app?: Uint8Array },
+    route: { readonly key?: string; readonly ok: string; readonly err: string },
+  ): CmdData {
+    return Cmd.request("native-sdk.os.openPath", hostRecordBytes({ app: options.app ?? new Uint8Array(0), path }), route);
+  },
+
+  defaultApp(scheme: Uint8Array, route: { readonly key?: string; readonly ok: string; readonly err: string }): CmdData {
+    return Cmd.request("native-sdk.os.defaultApp", scheme, route);
+  },
+
   keyboard: {
     sendChord(chord: KeyChord, route: { readonly key?: string; readonly ok: string; readonly err: string }): CmdData {
       return Cmd.request("native-sdk.keyboard.sendChord", hostRecordBytes({ key: chord.key, modifiers: shortcutModifierBits(chord) }), route);

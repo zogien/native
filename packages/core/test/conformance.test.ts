@@ -1303,7 +1303,7 @@ export function initialModel(): Model { return { code: -1, data: new Uint8Array(
 const namedOpCases: Case[] = [
   {
     name: "every named op emits in its documented shape",
-    checkOptions: { capabilities: ["credentials"], permissions: ["credentials"] },
+    checkOptions: { capabilities: ["credentials"], permissions: ["credentials", "filesystem"] },
     src: `
 import { Cmd, asciiBytes } from "@native-sdk/core";
 export interface Model { readonly code: number; readonly data: Uint8Array; readonly saved: boolean; readonly errs: number; readonly at: number; }
@@ -1333,6 +1333,8 @@ export function update(model: Model, msg: Msg): Model | [Model, Cmd<Msg>] {
       if (msg.which === 11) return [model, Cmd.credentials.get("alice", { key: "credential-get", ok: "loaded", err: "failed" })];
       if (msg.which === 12) return [model, Cmd.credentials.delete("alice", { key: "credential-delete", ok: "wrote", err: "failed" })];
       if (msg.which === 13) return [model, Cmd.formatLocalTime(model.at, "datetime", { key: "local-time", ok: "loaded", err: "failed" })];
+      if (msg.which === 15) return [model, Cmd.defaultApp(asciiBytes("https"), { key: "default-app", ok: "loaded", err: "failed" })];
+      if (msg.which === 16) return [model, Cmd.openPath(asciiBytes("/tmp/report.html"), { app: model.data }, { key: "open-path", ok: "loaded", err: "failed" })];
       return [model, Cmd.batch([Cmd.delay("d", 250, "fired"), Cmd.cancel("d")])];
     case "loaded": return { ...model, data: msg.body };
     case "wrote": return { ...model, saved: true };

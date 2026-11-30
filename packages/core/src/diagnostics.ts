@@ -555,6 +555,13 @@ export const rules = {
     why: "Typing into other apps is default-deny: on hosts that can post input, the runtime answers every undeclared keyboard request with `rejected`, so a missing grant is caught at check time instead of shipping a command that can never succeed.",
     class: "guarantee",
   },
+  NS1076: {
+    id: "NS1076",
+    title: "opening paths with other apps requires filesystem permission",
+    fix: "Add `\"filesystem\"` to app.zon's `permissions`, or remove the `Cmd.openPath` call or `native-sdk.os.openPath` request.",
+    why: "Opening a path by its association can run executables, so the runtime refuses `openPath` without the `filesystem` grant (`rejected`); catching it at check time avoids shipping a command that can never succeed.",
+    class: "guarantee",
+  },
   NS1420: {
     id: "NS1420",
     title: "declare stable SQL in src/queries.sql",

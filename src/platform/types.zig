@@ -250,6 +250,12 @@ pub const max_webview_label_bytes: usize = 64;
 pub const max_webview_url_bytes: usize = 4096;
 pub const max_external_url_bytes: usize = 4096;
 pub const max_reveal_path_bytes: usize = 4096;
+pub const max_open_path_bytes: usize = 4096;
+/// An app id names an application the OS can open files with: a ProgId
+/// on Windows, a desktop-file id on Linux.
+pub const max_app_id_bytes: usize = 1024;
+/// A URL scheme such as `https`, without the colon.
+pub const max_url_scheme_bytes: usize = 64;
 pub const max_recent_document_path_bytes: usize = 4096;
 pub const max_notification_title_bytes: usize = 128;
 pub const max_notification_subtitle_bytes: usize = 128;
@@ -3068,6 +3074,19 @@ pub const PlatformServices = struct {
     format_local_time_fn: ?*const fn (context: ?*anyopaque, timestamp_ms: i64, style: LocalTimeStyle, buffer: []u8) anyerror![]const u8 = null,
     open_external_url_fn: ?*const fn (context: ?*anyopaque, url: []const u8) anyerror!void = null,
     reveal_path_fn: ?*const fn (context: ?*anyopaque, path: []const u8) anyerror!void = null,
+    /// Open the absolute local `path` (a file or a folder) with the
+    /// application the OS associates with it, or with `app` — an app id
+    /// as `default_app_fn` returns it — regardless of that association.
+    /// Returns once the OS accepted the request. Errors:
+    /// `error.FileNotFound` (no such path), `error.NoApplication` (nothing
+    /// is associated with it), `error.ApplicationNotFound` (`app` names no
+    /// usable application), `error.AccessDenied`, `error.OpenPathFailed`.
+    /// The file's associations are never changed.
+    open_path_fn: ?*const fn (context: ?*anyopaque, path: []const u8, app: ?[]const u8) anyerror!void = null,
+    /// The app id of the application the OS currently uses for URLs with
+    /// `scheme` (for `https`, the user's default browser), written into
+    /// `buffer`; `error.NoApplication` when none is registered.
+    default_app_fn: ?*const fn (context: ?*anyopaque, scheme: []const u8, buffer: []u8) anyerror![]const u8 = null,
     /// Keyboard input for the focused app; `prompt` asks the OS to show its grant prompt.
     send_key_chord_fn: ?*const fn (context: ?*anyopaque, chord: KeyChord) anyerror!void = null,
     keyboard_input_access_fn: ?*const fn (context: ?*anyopaque, prompt: bool) anyerror!KeyboardInputAccess = null,
@@ -3697,6 +3716,16 @@ pub const PlatformServices = struct {
     pub fn revealPath(self: PlatformServices, path: []const u8) anyerror!void {
         const reveal_fn = self.reveal_path_fn orelse return error.UnsupportedService;
         return reveal_fn(self.context, path);
+    }
+
+    pub fn openPath(self: PlatformServices, path: []const u8, app: ?[]const u8) anyerror!void {
+        const open_fn = self.open_path_fn orelse return error.UnsupportedService;
+        return open_fn(self.context, path, app);
+    }
+
+    pub fn defaultApp(self: PlatformServices, scheme: []const u8, buffer: []u8) anyerror![]const u8 {
+        const default_fn = self.default_app_fn orelse return error.UnsupportedService;
+        return default_fn(self.context, scheme, buffer);
     }
 
     pub fn addRecentDocument(self: PlatformServices, path: []const u8) anyerror!void {
