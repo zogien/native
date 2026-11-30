@@ -9862,6 +9862,7 @@ pub fn Effects(comptime Msg: type) type {
 
         fn isNativeHostRequestName(name: []const u8) bool {
             return @import("desktop_files.zig").isName(name) or std.mem.startsWith(u8, name, "core.store.") or
+                std.mem.eql(u8, name, @import("single_instance.zig").reply_name) or
                 std.mem.eql(u8, name, "native-sdk.launch-at-login.status") or
                 std.mem.eql(u8, name, "native-sdk.launch-at-login.set") or
                 std.mem.eql(u8, name, "native-sdk.time.formatLocal") or
@@ -10041,6 +10042,18 @@ pub fn Effects(comptime Msg: type) type {
         }
 
         fn performNativeHostRequest(self: *Self, name: []const u8, key: u64, payload: []const u8) void {
+            const instance = @import("single_instance.zig");
+            if (std.mem.eql(u8, name, instance.reply_name)) {
+                // HostRecord fields are sorted by name: accepted, reason, token.
+                if (payload.len == 0 or payload[0] > 1) return self.feedInvalidNativeRequest(key);
+                var at: usize = 1;
+                const reason = takeNativeRequestBytes(payload, &at) orelse return self.feedInvalidNativeRequest(key);
+                const token = takeNativeRequestBytes(payload, &at) orelse return self.feedInvalidNativeRequest(key);
+                if (at != payload.len) return self.feedInvalidNativeRequest(key);
+                const err_name = instance.launchReply(token, payload[0] == 1, reason);
+                self.feedHostResult(key, err_name == null, err_name orelse "") catch {};
+                return;
+            }
             if (@import("desktop_files.zig").isName(name)) {
                 self.performDesktopCapability(self.findActiveSlot(key) orelse return);
                 return;

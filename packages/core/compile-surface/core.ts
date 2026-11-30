@@ -704,7 +704,7 @@ export const Cmd = {
 
   host: hostCmd,
 
-  request(name: string, payload: Uint8Array, route: { readonly key?: string; readonly ok: string; readonly err: string }): CmdData {
+  request(name: string, payload: Uint8Array | HostRecord, route: { readonly key?: string; readonly ok: string; readonly err: string }): CmdData {
     return {
       op: "request",
       name,
@@ -712,7 +712,7 @@ export const Cmd = {
       okKind: route.ok,
       errKind: route.err,
       typedService: false,
-      payload: payload,
+      payload: payload instanceof Uint8Array ? payload : hostRecordBytes(payload),
     };
   },
 

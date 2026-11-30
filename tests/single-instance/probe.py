@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import stat
@@ -284,26 +285,119 @@ def exercise(binary, work, bundle_id):
         print(f"unopened source returned exit 4 after {elapsed:.2f}s", flush=True)
 
 
+def build_probe(work, *, slow=False, repo=REPO):
+    cli = repo / "zig-out/bin/native"
+    name = "slow-stop" if slow else "launch-probe"
+    template = ["--template", "zig-core"] if slow else []
+    subprocess.run([cli, "init", name, *template, "--framework", repo], cwd=work, check=True)
+    app = work / name
+    manifest = app / "app.json"
+    config = json.loads(manifest.read_text())
+    config["single_instance"] = True
+    if slow:
+        # The generated native shell also runs in the GTK-only Linux smoke job.
+        (app / "src/main.zig").write_bytes(Path(__file__).with_name("slow-stop.zig").read_bytes())
+    else:
+        config["permissions"].append("filesystem")
+        (app / "src/core.ts").write_bytes(Path(__file__).with_name("core.ts").read_bytes())
+        (app / "src/app.native").write_text("<column><text>Launch probe</text></column>\n")
+    manifest.write_text(json.dumps(config))
+    subprocess.run([cli, "build"], cwd=app, check=True)
+    return app / "zig-out/bin" / name, config["id"]
+
+
+def exercise_closing(binary, work, delay=3000, expected=None):
+    log = work / "stopping.bin"
+    started = work / "started.bin"
+    log.unlink(missing_ok=True)
+    started.unlink(missing_ok=True)
+    env = dict(os.environ, NATIVE_SDK_DATA_DIR=str(work / "closing-profile"), LAUNCH_PROBE_LOG=str(log))
+    with primary(binary, work, dict(env, STOP_DELAY_MS=str(delay))) as owner:
+        wait_for(lambda: log.exists() and log.read_bytes() == b"stopping", owner)
+        start = time.monotonic()
+        with primary(binary, work, dict(env, LAUNCH_PROBE_LOG=str(started)), "relaunch", "two words") as later:
+            if expected is None:
+                wait_for(started.exists, later)
+                record = os.fsencode(work.resolve()) + b"\0relaunch\0two words"
+                assert started.read_bytes() == record and owner.wait(timeout=1) == 0
+                print(f"stop hook ({delay}ms) -> new primary {later.pid} at +{time.monotonic()-start:.3f}s: {record!r}",
+                      flush=True)
+            else:
+                assert later.wait(timeout=12) == expected and not started.exists()
+                print(f"stop hook ({delay}ms) -> exit {expected} at +{time.monotonic()-start:.3f}s", flush=True)
+
+
+def exercise_fast_close(binary, work, attempts=12):
+    successes = 0
+    results = []
+    for index in range(attempts):
+        case = work / f"fast-close-{index}"
+        case.mkdir()
+        record = case / "received"
+        startup = case / "startup-arg"
+        env = dict(os.environ, NATIVE_SDK_DATA_DIR=str(case / "profile"), LAUNCH_CONFIRM_LOG=str(record))
+        with primary(binary, case, env) as owner:
+            wait_for(record.exists, owner)
+            replacement_env = dict(env, LAUNCH_CONFIRM_LOG=str(case / "ready"), LAUNCH_STARTUP_LOG=str(startup))
+            with primary(binary, case, replacement_env, "close") as later:
+                assert owner.wait(timeout=12) == 0
+                token, cwd, arg = record.read_bytes().split(b"\0")
+                assert re.fullmatch(b"[0-9a-f]{16}", token) and (cwd, arg) == (os.fsencode(case.resolve()), b"close")
+                wait_for(lambda: later.poll() is not None or (startup.exists() and startup.read_bytes() == b"close"),
+                         later, timeout=12)
+                if later.poll() is None and startup.read_bytes() == b"close":
+                    successes += 1
+                else:
+                    results.append((index, later.poll()))
+    print(f"fast confirm shutdown: {successes}/{attempts} takeovers with startup argv[1]='close'; failures={results}",
+          flush=True)
+    assert successes == attempts, results
+
+
+def exercise_confirm(binary, work):
+    log = work / "confirm.bin"
+    env = dict(os.environ, NATIVE_SDK_DATA_DIR=str(work / "confirm-profile"), LAUNCH_CONFIRM_LOG=str(log))
+    with primary(binary, work, env) as owner:
+        wait_for(log.exists, owner)
+        tokens = set()
+        for action, code in (("a", 0), ("r", 8), ("t", 3)):
+            start = time.monotonic()
+            proc = subprocess.run([binary, action], cwd=work, env=env, capture_output=True, timeout=15)
+            exit_ns = time.time_ns()
+            elapsed = time.monotonic() - start
+            assert proc.returncode == code, (proc.returncode, proc.stderr)
+            token, cwd, arg = log.read_bytes().split(b"\0")
+            assert re.fullmatch(b"[0-9a-f]{16}", token) and token not in tokens
+            tokens.add(token)
+            assert (cwd, arg) == (os.fsencode(work.resolve()), action.encode())
+            processed_ns = log.stat().st_mtime_ns
+            if code == 0:
+                assert exit_ns - processed_ns >= 150_000_000
+            if code == 8:
+                assert b"document is locked" in proc.stderr
+            if code == 3:
+                assert 9.7 <= elapsed < 12
+                wait_for(lambda: log.read_bytes() == b"unknown_token", owner)
+            print(f"confirm {action}: processed_ns={processed_ns} exit_ns={exit_ns} elapsed={elapsed:.3f}s "
+                  f"exit={code} stderr={proc.stderr.decode().strip()!r}", flush=True)
+
+
 def main():
     subprocess.run(["zig", "build", "cli", "test-single-instance"], cwd=REPO, check=True)
     with tempfile.TemporaryDirectory(prefix="nsl-", dir="/tmp") as temp:
         work = Path(temp).resolve()
-        subprocess.run([CLI, "init", "launch-probe", "--framework", REPO], cwd=work, check=True)
-        app = work / "launch-probe"
-        manifest = app / "app.json"
-        config = json.loads(manifest.read_text())
-        config["single_instance"] = True
-        config["permissions"].append("filesystem")
-        manifest.write_text(json.dumps(config))
-        (app / "src/core.ts").write_bytes(Path(__file__).with_name("core.ts").read_bytes())
-        (app / "src/app.native").write_text("<column><text>Launch probe</text></column>\n")
-        subprocess.run([CLI, "build"], cwd=app, check=True)
+        binary, bundle_id = build_probe(work)
+        exercise_confirm(binary, work)
+        exercise_fast_close(binary, work)
         if sys.platform == "darwin":
-            exercise_exfat(app / "zig-out/bin/launch-probe", work)
-        exercise_lock_files(app / "zig-out/bin/launch-probe", work)
-        exercise(app / "zig-out/bin/launch-probe", work, config["id"])
-        exercise_routing(app / "zig-out/bin/launch-probe", work / "different-runtime", distinct_runtime=True)
-        exercise_routing(app / "zig-out/bin/launch-probe", work / "different-home", distinct_runtime=False)
+            exercise_exfat(binary, work)
+        exercise_lock_files(binary, work)
+        exercise(binary, work, bundle_id)
+        exercise_routing(binary, work / "different-runtime", distinct_runtime=True)
+        exercise_routing(binary, work / "different-home", distinct_runtime=False)
+        slow, _ = build_probe(work, slow=True)
+        exercise_closing(slow, work)
+        exercise_closing(slow, work, delay=11500, expected=9)
 
 
 if __name__ == "__main__":

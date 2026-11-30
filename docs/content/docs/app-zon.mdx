@@ -273,7 +273,7 @@ A native-only build carries the platform consequences with it: on Windows the ex
 - With a data directory override (`--native-data-dir` or `NATIVE_SDK_DATA_DIR`), the owner is per root. Launches with different roots run side by side. A later launch with the same root, under any spelling of it, hands its launch to the process that owns that root.
 - What counts is the data directory a launch actually uses. A root whose `data` folder is the default data directory (on Windows, a root at `%LOCALAPPDATA%\<bundle-id>`) shares the default owner. Any other root never shares an owner with a launch on the default directories.
 
-A later launch hands its working directory and arguments to the owner and exits without creating a window. Ownership ends with the owner's process, whether it exits normally or crashes, so the next launch becomes the owner without cleanup. Session replay and test executables never claim.
+When the owner is running, a later launch hands over its working directory and arguments and exits before creating a window. When the owner starts shutting down, it tells new and waiting launchers immediately. A launcher retries ownership until it can start normally with its own arguments or its original 10-second deadline expires. Ownership ends with the owner's process, whether it exits normally or crashes, so the next launch becomes the owner without cleanup. Session replay and test executables never claim.
 
 The owner's core receives each later launch on the built-in `native-sdk.app.launches` channel source and decides what to do with it, such as showing a window or opening the files it names:
 
@@ -290,6 +290,25 @@ case "launch":
 
 A launch is at most 4096 bytes. The runtime waits about 5 seconds (polled every 25 milliseconds). Each poll tries the current listener first, including the first poll at or after the deadline. On macOS, any instance can open this source to receive system file and URL opens, including when `single_instance` is disabled or the app falls back to standalone. System opens have an empty working directory even on cold start. On Windows and Linux, a process without ownership gets a failed `started` event with `SingleInstanceNotOwned`. Other hosts report `UnsupportedChannelSource`. On Windows, the later launch also grants the owner permission to take the foreground, so `Cmd.showWindow` can bring its window to the front.
 
+### Application confirmation
+
+Pass `utf8Bytes("confirm")` as the source payload to have the later process wait for an application decision. The first field of each record is then a single-use token of 16 lowercase hexadecimal bytes, followed by NUL and the usual working directory and arguments. The 4096-byte limit includes the prefix. A macOS system open has an empty token and an empty working directory, so its paths or URLs follow two NUL bytes.
+
+```ts
+Cmd.channelOpenSource(1, "native-sdk.app.launches", utf8Bytes("confirm"), { event: "launch", started: "launch_source" })
+
+// In the launch handler, after checking msg.state === "data":
+const end = msg.bytes[0] === 0 ? 0 : 16;
+const token = msg.bytes.slice(0, end);
+const launch = msg.bytes.slice(end + 1);
+if (token.length === 0) return handleSystemOpen(model, launch);
+return [model, Cmd.request("native-sdk.app.launchReply", {
+  token, accepted: true, reason: new Uint8Array(0),
+}, { ok: "replied", err: "reply_failed" })];
+```
+
+Reply promptly. For expensive work, accept the launch first, then start the work. The listener serves one launcher at a time. To decline, set `accepted: false` and supply a UTF-8 reason of up to 1024 bytes. The launcher prints the reason to stderr. The `ok` arm receives empty bytes. The `err` arm receives `unknown_token` for a missing, expired, consumed, or closing token, `invalid_request` for malformed input, or `unsupported` when the process has no single-instance ownership. Older launchers receive exit 4 on rejection or shutdown.
+
 A later launch's exit code reports what happened, and a failure also prints the reason to stderr:
 
 <table>
@@ -300,12 +319,14 @@ A later launch's exit code reports what happened, and a failure also prints the 
     </tr>
   </thead>
   <tbody>
-    <tr><td><code>0</code></td><td>The owner accepted the launch into its core's event queue.</td></tr>
+    <tr><td><code>0</code></td><td>The owner queued the launch in default mode, or the application explicitly accepted it in confirmation mode.</td></tr>
     <tr><td><code>3</code></td><td>The owner did not reply within 10 seconds.</td></tr>
     <tr><td><code>4</code></td><td>The owner is running, but its core did not open <code>native-sdk.app.launches</code> in time.</td></tr>
     <tr><td><code>5</code></td><td>The owner's launch queue was full.</td></tr>
-    <tr><td><code>6</code></td><td>The launch exceeds 4096 bytes; nothing was sent.</td></tr>
+    <tr><td><code>6</code></td><td>The launch record exceeds 4096 bytes, including any confirmation prefix.</td></tr>
     <tr><td><code>7</code></td><td>The owner could not be reached, or its endpoint is not owned by this user in this session.</td></tr>
+    <tr><td><code>8</code></td><td>The application rejected the launch. Its reason is printed to stderr.</td></tr>
+    <tr><td><code>9</code></td><td>The running instance was shutting down and ownership stayed unavailable for 10 seconds.</td></tr>
   </tbody>
 </table>
 
