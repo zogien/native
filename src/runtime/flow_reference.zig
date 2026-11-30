@@ -13,6 +13,7 @@ const runtime_automation_widget_dispatch = @import("automation_widget_dispatch.z
 const automation_commands = @import("automation_command_policy.zig");
 const launch_timing = @import("launch_timing.zig");
 const update_engine = @import("../updater/engine.zig");
+const single_instance = @import("single_instance.zig");
 const runtime_clock = @import("clock.zig");
 const runtime_state = @import("state.zig");
 const shell_layout = @import("shell_layout.zig");
@@ -174,6 +175,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             // shutdown event) — exactly once either way, gated by
             // `app_stop_delivered`.
             defer if (!self.app_stop_delivered) {
+                single_instance.beginClosing();
                 self.app_stop_delivered = true;
                 app.stop(self) catch |err| log(self, "app.stop.failed", @errorName(err), &.{trace.string("app", app.name)});
             };
@@ -529,6 +531,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     self.invalidateFor(.command, null);
                 },
                 .app_shutdown => {
+                    single_instance.beginClosing();
                     self.abandonDialogs();
                     try dispatchEvent(self, app, .{ .lifecycle = .stop });
                     if (self.options.extensions) |registry| try registry.stopAll(extensionContext(self));

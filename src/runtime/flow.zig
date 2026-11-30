@@ -12,6 +12,7 @@ const runtime_automation_snapshot = @import("automation_snapshot.zig");
 const runtime_automation_widget_dispatch = @import("automation_widget_dispatch.zig");
 const automation_commands = @import("automation_command_policy.zig");
 const launch_timing = @import("launch_timing.zig");
+const single_instance = @import("single_instance.zig");
 const runtime_clock = @import("clock.zig");
 const runtime_state = @import("state.zig");
 const shell_layout = @import("shell_layout.zig");
@@ -118,6 +119,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     0 => break,
                     1 => context.host_events.deinit(),
                     2 => {
+                        single_instance.beginClosing();
                         self.app_stop_delivered = true;
                         app.stop(self) catch |err| log(self, "app.stop.failed", @errorName(err), &.{trace.string("app", app.name)});
                     },
@@ -451,6 +453,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     emitFileDropEvent(self, drop) catch |err| log(self, "drop.files.emit_failed", @errorName(err), &.{trace.uint("window_id", drop.window_id)});
                 },
                 .lifecycle_stop => {
+                    single_instance.beginClosing();
                     self.abandonDialogs();
                     try dispatchEvent(self, app, .{ .lifecycle = .stop });
                 },

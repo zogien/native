@@ -44,7 +44,7 @@ pub const notify_timeout_ms: u64 = 10_000;
 /// What a later launch learned. Each member has its own exit code so a
 /// launching shell or script can tell the outcomes apart.
 pub const NotifyResult = enum {
-    /// The primary accepted the launch into its core's event queue.
+    /// The primary queued the launch, or its core explicitly accepted it.
     delivered,
     /// No reply arrived within `notify_timeout_ms`.
     not_responding,
@@ -57,6 +57,8 @@ pub const NotifyResult = enum {
     /// The primary's endpoint could not be reached, or it is not owned
     /// by this user in this login session.
     ipc_failed,
+    rejected,
+    closing,
 
     pub fn exitCode(self: NotifyResult) u8 {
         return switch (self) {
@@ -66,6 +68,8 @@ pub const NotifyResult = enum {
             .queue_full => 5,
             .too_large => 6,
             .ipc_failed => 7,
+            .rejected => 8,
+            .closing => 9,
         };
     }
 
@@ -76,6 +80,8 @@ pub const NotifyResult = enum {
             .not_listening => "the running instance is not listening for launches (its core never opened " ++ source_name ++ ")",
             .queue_full => "the running instance's launch queue is full",
             .too_large => std.fmt.comptimePrint("the launch arguments exceed the {d}-byte notification limit", .{max_launch_bytes}),
+            .rejected => "the application rejected the launch",
+            .closing => "the running instance is shutting down",
             .ipc_failed => "the running instance's endpoint could not be reached or verified",
         };
     }
@@ -174,12 +180,14 @@ pub fn owned() bool {
 /// the posting handle to the listener. A reopen replaces the previous
 /// handle; launches held while no handle was live deliver to the new one.
 pub fn attach(payload: []const u8, handle: effects.ChannelHandle) !void {
-    if (payload.len != 0) return error.InvalidChannelSourceArguments;
+    const confirm = std.mem.eql(u8, payload, "confirm");
+    if (payload.len != 0 and !confirm) return error.InvalidChannelSourceArguments;
     if (comptime !is_windows and !is_posix_desktop) return error.UnsupportedChannelSource;
     owner.lock();
     defer owner.unlock();
     if (builtin.os.tag != .macos and !owner.owned) return error.SingleInstanceNotOwned;
     owner.handle = handle;
+    owner.confirm = confirm;
 }
 
 /// Encodes one launch into a caller-owned buffer (see `max_launch_bytes`).
@@ -215,14 +223,17 @@ pub const LaunchWriter = struct {
     }
 };
 
-/// The primary's process-wide state. Guarded sections are a flag or one
-/// handle copy, so a spin lock suffices (0.16 has no blocking thread
-/// mutex outside `Io`).
+/// Serializes source changes, launch posts and replies. Polling sleeps
+/// take place outside the lock.
 const Owner = struct {
     mutex: std.atomic.Mutex = .unlocked,
     claim_started: bool = false,
     owned: bool = false,
     handle: ?effects.ChannelHandle = null,
+    closing: bool = false,
+    confirm: bool = false,
+    // The endpoint serves one client at a time. System opens never occupy this slot.
+    pending: ?Pending = null,
 
     fn lock(self: *Owner) void {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
@@ -242,44 +253,135 @@ const Reply = enum(u8) {
     queue_full = 2,
     too_large = 3,
     bad_request = 4,
+    closing = 5,
+    rejected = 6,
     _,
+};
 
-    fn result(self: Reply) NotifyResult {
-        return switch (self) {
-            .accepted => .delivered,
-            .not_listening => .not_listening,
-            .queue_full => .queue_full,
-            .too_large => .too_large,
-            .bad_request, _ => .ipc_failed,
-        };
+const max_reason_bytes = 1024;
+const Token = [16]u8;
+
+const Response = struct {
+    code: Reply,
+    reason: [max_reason_bytes]u8 = undefined,
+    reason_len: usize = 0,
+
+    fn encode(self: *const Response, out: *[reply_capacity]u8) []const u8 {
+        out[0] = @intFromEnum(self.code);
+        @memcpy(out[1..][0..self.reason_len], self.reason[0..self.reason_len]);
+        return out[0 .. 1 + self.reason_len];
     }
 };
 
-/// Where the endpoint hands a received launch: the core's channel in the
-/// primary, a recorder in tests.
+const Pending = struct {
+    token: Token,
+    deadline: u64,
+    response: ?Response = null,
+};
+
+pub fn beginClosing() void {
+    owner.lock();
+    defer owner.unlock();
+    owner.closing = true;
+}
+
+pub const reply_name = "native-sdk.app.launchReply";
+
+/// Null means the response was accepted for the waiting connection.
+pub fn launchReply(token: []const u8, accepted: bool, reason: []const u8) ?[]const u8 {
+    if (token.len != @sizeOf(Token) or reason.len > max_reason_bytes or !std.unicode.utf8ValidateSlice(reason)) return "invalid_request";
+    for (token) |ch| switch (ch) {
+        '0'...'9', 'a'...'f' => {},
+        else => return "invalid_request",
+    };
+    owner.lock();
+    defer owner.unlock();
+    if (!owner.owned) return "unsupported";
+    const pending = if (owner.pending) |*p| p else return "unknown_token";
+    if (owner.closing or pending.response != null or remainingMs(pending.deadline) == null or
+        !std.mem.eql(u8, &pending.token, token)) return "unknown_token";
+    pending.response = .{ .code = if (accepted) .accepted else .rejected };
+    if (!accepted) {
+        @memcpy(pending.response.?.reason[0..reason.len], reason);
+        pending.response.?.reason_len = reason.len;
+    }
+    return null;
+}
+
 const Sink = struct {
     context: *anyopaque,
-    deliver_fn: *const fn (context: *anyopaque, launch: []const u8) Reply,
+    deliver_fn: *const fn (*anyopaque, []const u8, u64) ?Response,
 
-    fn deliver(self: Sink, launch: []const u8) Reply {
-        return self.deliver_fn(self.context, launch);
+    fn deliver(self: Sink, launch: []const u8, deadline: u64) ?Response {
+        return self.deliver_fn(self.context, launch, deadline);
     }
 };
 
-/// Each poll tries the current listener before checking the monotonic deadline.
-fn deliverToCore(io: std.Io, launch: []const u8, deadline: u64) Reply {
-    if (launch.len > max_launch_bytes) return .too_large;
+/// Try the current listener before checking the hold deadline. A null
+/// response expires the connection without acknowledging it.
+fn deliverToCore(io: std.Io, launch: []const u8, hold_deadline: u64, reply_deadline: ?u64) ?Response {
     while (true) {
-        if (currentHandle()) |handle| switch (handle.post(launch)) {
-            .accepted => return .accepted,
-            .dropped_full => return .queue_full,
-            .dropped_oversized => return .too_large,
-            // The core closed the channel (or tore down): wait for a
-            // reopen within the same hold.
-            .closed => forgetHandle(handle),
-        };
-        if (clock.monotonicMs() >= deadline) return .not_listening;
-        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(25), .awake) catch return .not_listening;
+        owner.lock();
+        const result = postLaunch(io, launch, reply_deadline);
+        const waiting = result == .accepted and reply_deadline != null and owner.pending != null;
+        owner.unlock();
+        if (waiting) return waitForReply(io);
+        if (result) |code| return .{ .code = code };
+        if (remainingMs(hold_deadline) == null) return .{ .code = .not_listening };
+        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch return .{ .code = .not_listening };
+    }
+}
+
+// Called under the owner lock so closing, changing channels, and publishing
+// a record with its token are ordered with respect to each other.
+fn postLaunch(io: std.Io, launch: []const u8, reply_deadline: ?u64) ?Reply {
+    if (owner.closing) return .closing;
+    if (launch.len > max_launch_bytes) return .too_large;
+    const handle = owner.handle orelse return null;
+    var record: [max_launch_bytes]u8 = undefined;
+    var token: Token = undefined;
+    const bytes = if (owner.confirm) prefixed: {
+        const prefix_len: usize = if (reply_deadline != null) token.len + 1 else 1;
+        if (prefix_len + launch.len > record.len) return .too_large;
+        if (reply_deadline != null) {
+            var random: [8]u8 = undefined;
+            io.randomSecure(&random) catch return .bad_request;
+            token = std.fmt.bytesToHex(random, .lower);
+            record[0..token.len].* = token;
+        }
+        record[prefix_len - 1] = 0;
+        @memcpy(record[prefix_len..][0..launch.len], launch);
+        break :prefixed record[0 .. prefix_len + launch.len];
+    } else launch;
+    return switch (handle.post(bytes)) {
+        .accepted => blk: {
+            if (owner.confirm) if (reply_deadline) |deadline| {
+                owner.pending = .{ .token = token, .deadline = deadline };
+            };
+            break :blk .accepted;
+        },
+        .dropped_full => .queue_full,
+        .dropped_oversized => .too_large,
+        .closed => blk: {
+            owner.handle = null;
+            break :blk null;
+        },
+    };
+}
+
+fn waitForReply(io: std.Io) ?Response {
+    while (true) {
+        owner.lock();
+        const pending = &owner.pending.?;
+        const remaining = remainingMs(pending.deadline);
+        if (pending.response != null or owner.closing or remaining == null) {
+            const response = pending.response orelse if (owner.closing) Response{ .code = .closing } else null;
+            owner.pending = null;
+            owner.unlock();
+            return response;
+        }
+        owner.unlock();
+        std.Io.sleep(io, .fromMilliseconds(@intCast(@min(25, remaining.?))), .awake) catch {};
     }
 }
 
@@ -289,22 +391,36 @@ pub fn deliverSystemOpen(fields: [*]const u8, len: usize, received_ms: u64) call
     defer threaded.deinit();
     const drops = postOpenFields(threaded.io(), fields[0..len], received_ms + hold_ms);
     if (drops.not_listening != 0) std.log.warn("dropped {d} system open item(s): core was not listening on " ++ source_name ++ " at timeout", .{drops.not_listening});
+    if (drops.closing != 0) std.log.warn("dropped {d} system open item(s): app is shutting down", .{drops.closing});
     if (drops.queue_full != 0) std.log.warn("dropped {d} system open item(s): launch queue full", .{drops.queue_full});
     if (drops.too_large != 0) std.log.warn("dropped {d} system open item(s): field exceeds the {d}-byte record limit", .{ drops.too_large, max_launch_bytes });
 }
 
 const OpenDrops = struct {
+    closing: usize = 0,
     not_listening: usize = 0,
     queue_full: usize = 0,
     too_large: usize = 0,
 
     fn post(self: *OpenDrops, io: std.Io, record: []const u8, count: usize, deadline: u64) void {
         if (count == 0) return;
-        switch (deliverToCore(io, record, deadline)) {
+        switch (deliverToCore(io, record, deadline, null).?.code) {
             .accepted => {},
+            .closing => self.closing += count,
             .not_listening => self.not_listening += count,
             .queue_full => self.queue_full += count,
-            else => unreachable, // only complete, bounded records reach the channel
+            .too_large => {
+                // A confirm-mode system record needs one extra byte. Split a
+                // full batch at its last field, or drop the one oversized item.
+                if (count == 1) {
+                    self.too_large += 1;
+                } else {
+                    const last = std.mem.lastIndexOfScalar(u8, record, 0).?;
+                    self.post(io, record[0..last], count - 1, deadline);
+                    self.post(io, record[last..], 1, deadline);
+                }
+            },
+            else => unreachable,
         }
     }
 };
@@ -354,16 +470,35 @@ const CoreSink = struct {
         return .{ .context = self, .deliver_fn = deliver };
     }
 
-    fn deliver(context: *anyopaque, launch: []const u8) Reply {
+    fn deliver(context: *anyopaque, launch: []const u8, deadline: u64) ?Response {
         const self: *CoreSink = @ptrCast(@alignCast(context));
-        return deliverToCore(self.io, launch, clock.monotonicMs() + hold_ms);
+        return deliverToCore(self.io, launch, @min(clock.monotonicMs() + hold_ms, deadline), deadline);
     }
 };
 
 /// Leads every request so a stray client cannot pass for a launch.
-const request_magic = "NSL1";
+const request_magic = "NSL2";
+const legacy_magic = "NSL1";
 const request_capacity = request_magic.len + max_launch_bytes;
-const reply_capacity = 64;
+// A process cwd is absolute (or empty on lookup failure). 0xff cannot lead
+// that field. A tagged monotonic deadline keeps time spent in the backlog
+// inside the launcher's budget. Omit it for near-limit launches: they fit
+// the old endpoint buffer, and already exceed the confirm-mode record limit.
+const deadline_tag = 0xff;
+const deadline_header_len = 1 + @sizeOf(u64);
+
+fn encodeRequest(out: *[request_capacity]u8, legacy: bool, launch: []const u8, deadline: u64) []u8 {
+    out[0..4].* = if (legacy) legacy_magic.* else request_magic.*;
+    var at: usize = 4;
+    if (!legacy and launch.len + deadline_header_len <= max_launch_bytes) {
+        out[at] = deadline_tag;
+        std.mem.writeInt(u64, out[at + 1 ..][0..8], deadline, .little);
+        at += deadline_header_len;
+    }
+    @memcpy(out[at..][0..launch.len], launch);
+    return out[0 .. at + launch.len];
+}
+const reply_capacity = 1 + max_reason_bytes;
 
 fn remainingMs(deadline: u64) ?u64 {
     const now = clock.monotonicMs();
@@ -524,7 +659,9 @@ const Posix = struct {
         defer if (!held_for_process) lock.close(io);
         var launch_buffer: [max_launch_bytes]u8 = undefined;
         var launch: ?[]const u8 = null;
-        while (true) {
+        var attempt: Handoff = .{};
+        var closing_socket: ?SocketIdentity = null;
+        while (remainingMs(deadline) != null) {
             // A contender may have seen the empty inode before the owner's first write.
             const digest = try lockDigest(lock, uid);
             if (try lock.tryLock(io, .exclusive)) {
@@ -540,16 +677,26 @@ const Posix = struct {
                 owner.unlock();
                 return .primary;
             }
-            if (remainingMs(deadline) == null) return .{ .secondary = .not_responding };
             if (launch == null) launch = encodeCurrentLaunch(io, gpa, args, &launch_buffer) orelse return .{ .secondary = .too_large };
             if (publishedEndpoint(io, lock, digest, uid) catch null) |addr| {
-                switch (notifyOwner(&addr, launch.?, deadline)) {
-                    .result => |result| return .{ .secondary = result },
-                    .vanished => {},
+                const socket = socketIdentity(io, &addr);
+                if (closing_socket == null or (socket != null and !std.meta.eql(closing_socket.?, socket.?))) {
+                    attempt.closing = false;
+                    const outcome = notifyOwner(&addr, launch.?, deadline, attempt.legacy);
+                    if (attempt.observe(outcome)) |result| return .{ .secondary = result };
+                    if (attempt.closing) closing_socket = socket;
                 }
             }
-            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+            std.Io.sleep(io, .fromMilliseconds(if (attempt.closing) 25 else 10), .awake) catch {};
         }
+        return .{ .secondary = attempt.timeout() };
+    }
+
+    const SocketIdentity = struct { inode: std.Io.File.INode, changed: std.Io.Timestamp };
+
+    fn socketIdentity(io: std.Io, addr: *const Address) ?SocketIdentity {
+        const stat = std.Io.Dir.cwd().statFile(io, std.mem.sliceTo(&addr.path, 0), .{ .follow_symlinks = false }) catch return null;
+        return .{ .inode = stat.inode, .changed = stat.ctime };
     }
 
     fn newSocket(nonblocking: bool) !c_int {
@@ -646,7 +793,7 @@ const Posix = struct {
         }
     }
 
-    fn notifyOwner(addr: *const Address, launch: []const u8, deadline: u64) NotifyOutcome {
+    fn notifyOwner(addr: *const Address, launch: []const u8, deadline: u64, legacy: bool) NotifyOutcome {
         const failed: NotifyOutcome = .{ .result = .ipc_failed };
         const fd = newSocket(true) catch return failed;
         defer _ = c.close(fd);
@@ -664,13 +811,18 @@ const Posix = struct {
             else => return failed,
         }
         if (!trustedPeer(fd, c.geteuid())) return failed;
-        writeAll(fd, request_magic, deadline) catch |err| return .{ .result = ioFailure(err) };
-        writeAll(fd, launch, deadline) catch |err| return .{ .result = ioFailure(err) };
+        var request: [request_capacity]u8 = undefined;
+        writeAll(fd, encodeRequest(&request, legacy, launch, deadline), deadline) catch |err| return .{ .result = ioFailure(err) };
         if (c.shutdown(fd, c.SHUT.WR) != 0) return failed;
-        var byte: [1]u8 = undefined;
-        const n = readSome(fd, &byte, deadline) catch |err| return .{ .result = ioFailure(err) };
-        if (n != 1) return failed;
-        return .{ .result = @as(Reply, @enumFromInt(byte[0])).result() };
+        var reply: [reply_capacity + 1]u8 = undefined;
+        var n: usize = 0;
+        while (n < reply.len) {
+            const count = readSome(fd, reply[n..], deadline) catch |err| return .{ .result = ioFailure(err) };
+            if (count == 0) break;
+            n += count;
+        }
+        if (n == 0 and remainingMs(deadline) == null) return .{ .result = .not_responding };
+        return decodeResponse(reply[0..n]);
     }
 
     fn listenMain(server: c_int) void {
@@ -687,20 +839,21 @@ const Posix = struct {
             if (builtin.os.tag == .macos) closeOnExec(fd) catch continue;
             if (!trustedPeer(fd, c.geteuid())) continue;
             const deadline = clock.monotonicMs() + notify_timeout_ms;
-            const reply = readRequest(fd, core.sink(), deadline) catch continue;
-            writeAll(fd, &.{@intFromEnum(reply)}, deadline) catch continue;
+            const reply = (readRequest(fd, core.sink(), deadline) catch continue) orelse continue;
+            var out: [reply_capacity]u8 = undefined;
+            writeAll(fd, reply.encode(&out), deadline) catch continue;
         }
     }
 
-    fn readRequest(fd: c_int, sink: Sink, deadline: u64) TransferError!Reply {
+    fn readRequest(fd: c_int, sink: Sink, deadline: u64) TransferError!?Response {
         var request: [request_capacity + 1]u8 = undefined;
         var n: usize = 0;
         while (n < request.len) {
             const read = try readSome(fd, request[n..], deadline);
-            if (read == 0) return answer(request[0..n], sink);
+            if (read == 0) return answer(request[0..n], sink, deadline);
             n += read;
         }
-        return .too_large;
+        return .{ .code = .too_large };
     }
 };
 
@@ -717,7 +870,12 @@ fn claimWindows(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, scop
     var launch_buffer: [max_launch_bytes]u8 = undefined;
     var launch: ?[]const u8 = null;
     const deadline = clock.monotonicMs() + notify_timeout_ms;
-    while (true) {
+    var attempt: Handoff = .{};
+    var closing_process: ?win.HANDLE = null;
+    defer if (closing_process) |process| {
+        _ = win.CloseHandle(process);
+    };
+    while (remainingMs(deadline) != null) {
         switch (createEndpoint(name, &security.attributes)) {
             .owned => |pipe| {
                 owner.lock();
@@ -736,18 +894,23 @@ fn claimWindows(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, scop
             .taken => {},
             .failed => return .{ .standalone = "the instance endpoint could not be created" },
         }
+        if (closing_process) |process| {
+            // Keep trying FIRST_PIPE_INSTANCE. If another waiting launcher
+            // wins it, notify that new process once the old one is gone.
+            if (win.WaitForSingleObject(process, 25) == win.WAIT_TIMEOUT) continue;
+            _ = win.CloseHandle(process);
+            closing_process = null;
+            attempt.closing = false;
+        }
         const bytes = launch orelse encoded: {
             const encoded = encodeCurrentLaunch(io, gpa, args, &launch_buffer) orelse return .{ .secondary = .too_large };
             launch = encoded;
             break :encoded encoded;
         };
-        switch (notify(name, bytes, deadline)) {
-            .result => |result| return .{ .secondary = result },
-            // The owner exited between our create and connect: try to
-            // own the app ourselves.
-            .vanished => if (remainingMs(deadline) == null) return .{ .secondary = .not_responding },
-        }
+        if (attempt.observe(notify(name, bytes, deadline, attempt.legacy, &closing_process))) |result| return .{ .secondary = result };
+        if (attempt.closing) std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
     }
+    return .{ .secondary = attempt.timeout() };
 }
 
 fn encodeCurrentLaunch(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, buffer: []u8) ?[]const u8 {
@@ -815,25 +978,37 @@ fn serveNext(pipe: win.HANDLE, sink: Sink) void {
     defer _ = win.DisconnectNamedPipe(pipe);
     var request: [request_capacity]u8 = undefined;
     var read: win.DWORD = 0;
-    const reply: Reply = if (win.ReadFile(pipe, &request, request.len, &read, null) != 0)
-        answer(request[0..read], sink)
+    const deadline = clock.monotonicMs() + notify_timeout_ms;
+    const reply: Response = if (win.ReadFile(pipe, &request, request.len, &read, null) != 0)
+        answer(request[0..read], sink, deadline) orelse return
     else if (lastError() == win.ERROR_MORE_DATA) oversized: {
         drainMessage(pipe);
-        break :oversized .too_large;
+        break :oversized .{ .code = .too_large };
     } else return;
-    const out = [1]u8{@intFromEnum(reply)};
+    var buffer: [reply_capacity]u8 = undefined;
+    const out = reply.encode(&buffer);
     var written: win.DWORD = 0;
-    if (win.WriteFile(pipe, &out, out.len, &written, null) == 0) return;
+    if (win.WriteFile(pipe, out.ptr, @intCast(out.len), &written, null) == 0) return;
     // Disconnecting discards unread data: wait until the client has the
     // reply.
     _ = win.FlushFileBuffers(pipe);
 }
 
-fn answer(request: []const u8, sink: Sink) Reply {
-    if (!std.mem.startsWith(u8, request, request_magic)) return .bad_request;
-    const launch = request[request_magic.len..];
-    if (launch.len > max_launch_bytes) return .too_large;
-    return sink.deliver(launch);
+fn answer(request: []const u8, sink: Sink, deadline: u64) ?Response {
+    const legacy = std.mem.startsWith(u8, request, legacy_magic);
+    if (!legacy and !std.mem.startsWith(u8, request, request_magic)) return .{ .code = .bad_request };
+    var launch = request[request_magic.len..];
+    if (launch.len > max_launch_bytes) return .{ .code = .too_large };
+    var expires = deadline;
+    if (!legacy and launch.len != 0 and launch[0] == deadline_tag) {
+        if (launch.len < deadline_header_len) return .{ .code = .bad_request };
+        expires = @min(deadline, std.mem.readInt(u64, launch[1..9], .little));
+        if (remainingMs(expires) == null) return null;
+        launch = launch[deadline_header_len..];
+    }
+    const reply = sink.deliver(launch, expires) orelse return null;
+    if (legacy and (reply.code == .closing or reply.code == .rejected)) return .{ .code = .not_listening };
+    return reply;
 }
 
 fn drainMessage(pipe: win.HANDLE) void {
@@ -846,13 +1021,62 @@ fn drainMessage(pipe: win.HANDLE) void {
 }
 
 const NotifyOutcome = union(enum) {
+    bad_request,
     result: NotifyResult,
     /// No endpoint exists under the name.
     vanished,
 };
 
+// A legacy listener rejects NSL2 before delivery. Only that explicit reply
+// permits a retry with NSL1: losing an ACK must never duplicate the launch.
+const Handoff = struct {
+    legacy: bool = false,
+    closing: bool = false,
+
+    fn observe(self: *Handoff, outcome: NotifyOutcome) ?NotifyResult {
+        switch (outcome) {
+            .bad_request => {
+                if (self.legacy) return .ipc_failed;
+                self.legacy = true;
+            },
+            .vanished => self.legacy = false,
+            .result => |result| switch (result) {
+                .closing => self.closing = true,
+                .not_responding => return self.timeout(),
+                else => return result,
+            },
+        }
+        return null;
+    }
+
+    fn timeout(self: Handoff) NotifyResult {
+        return if (self.closing) .closing else .not_responding;
+    }
+};
+
+fn decodeResponse(bytes: []const u8) NotifyOutcome {
+    if (bytes.len == 0 or bytes.len > reply_capacity) return .{ .result = .ipc_failed };
+    const code: Reply = @enumFromInt(bytes[0]);
+    if (code != .rejected and bytes.len != 1) return .{ .result = .ipc_failed };
+    if (code == .bad_request) return .bad_request;
+    return .{ .result = switch (code) {
+        .accepted => .delivered,
+        .not_listening => .not_listening,
+        .queue_full => .queue_full,
+        .too_large => .too_large,
+        .closing => .closing,
+        .rejected => rejected: {
+            const reason = bytes[1..];
+            if (!std.unicode.utf8ValidateSlice(reason)) break :rejected .ipc_failed;
+            if (reason.len != 0) std.debug.print("{s}\n", .{reason});
+            break :rejected .rejected;
+        },
+        else => .ipc_failed,
+    } };
+}
+
 /// Hands one launch to the endpoint's owner and waits for its reply.
-fn notify(name: [*:0]const u16, launch: []const u8, deadline: u64) NotifyOutcome {
+fn notify(name: [*:0]const u16, launch: []const u8, deadline: u64, legacy: bool, closing_process: ?*?win.HANDLE) NotifyOutcome {
     if (comptime !is_windows) unreachable;
     const pipe = connect: while (true) {
         const candidate = win.CreateFileW(name, win.GENERIC_READ | win.GENERIC_WRITE, 0, null, win.OPEN_EXISTING, win.FILE_FLAG_OVERLAPPED, null);
@@ -868,30 +1092,32 @@ fn notify(name: [*:0]const u16, launch: []const u8, deadline: u64) NotifyOutcome
         }
     };
     defer _ = win.CloseHandle(pipe);
-    return .{ .result = transact(pipe, launch, deadline) };
+    return transact(pipe, launch, deadline, legacy, closing_process);
 }
 
-fn transact(pipe: win.HANDLE, launch: []const u8, deadline: u64) NotifyResult {
+fn transact(pipe: win.HANDLE, launch: []const u8, deadline: u64, legacy: bool, closing_process: ?*?win.HANDLE) NotifyOutcome {
     // A name squatted by another user, or by another session, gets nothing.
-    if (!trustedEndpoint(pipe)) return .ipc_failed;
+    if (!trustedEndpoint(pipe)) return .{ .result = .ipc_failed };
     var server_pid: win.DWORD = 0;
-    if (win.GetNamedPipeServerProcessId(pipe, &server_pid) == 0) return .ipc_failed;
+    if (win.GetNamedPipeServerProcessId(pipe, &server_pid) == 0) return .{ .result = .ipc_failed };
     // Lets the primary's window come to the front when its core shows
     // or focuses it; without this Windows only flashes the taskbar.
     _ = win.AllowSetForegroundWindow(server_pid);
     var mode: win.DWORD = win.PIPE_READMODE_MESSAGE;
-    if (win.SetNamedPipeHandleState(pipe, &mode, null, null) == 0) return .ipc_failed;
+    if (win.SetNamedPipeHandleState(pipe, &mode, null, null) == 0) return .{ .result = .ipc_failed };
 
     var request: [request_capacity]u8 = undefined;
-    @memcpy(request[0..request_magic.len], request_magic);
-    @memcpy(request[request_magic.len..][0..launch.len], launch);
-    const event = win.CreateEventW(null, 1, 0, null) orelse return .ipc_failed;
+    const bytes = encodeRequest(&request, legacy, launch, deadline);
+    const event = win.CreateEventW(null, 1, 0, null) orelse return .{ .result = .ipc_failed };
     defer _ = win.CloseHandle(event);
-    _ = transfer(pipe, event, .write, request[0 .. request_magic.len + launch.len], deadline) catch |err| return ioFailure(err);
-    var reply: [1]u8 = undefined;
-    const read = transfer(pipe, event, .read, &reply, deadline) catch |err| return ioFailure(err);
-    if (read != reply.len) return .ipc_failed;
-    return @as(Reply, @enumFromInt(reply[0])).result();
+    _ = transfer(pipe, event, .write, bytes, deadline) catch |err| return .{ .result = ioFailure(err) };
+    var reply: [reply_capacity]u8 = undefined;
+    const read = transfer(pipe, event, .read, &reply, deadline) catch |err| return .{ .result = if (remainingMs(deadline) == null) .not_responding else ioFailure(err) };
+    const outcome = decodeResponse(reply[0..read]);
+    if (outcome == .result and outcome.result == .closing) {
+        if (closing_process) |process| process.* = win.OpenProcess(win.SYNCHRONIZE, 0, server_pid);
+    }
+    return outcome;
 }
 
 fn ioFailure(err: TransferError) NotifyResult {
@@ -1138,6 +1364,8 @@ const win = struct {
     extern "kernel32" fn DisconnectNamedPipe(hNamedPipe: HANDLE) callconv(.winapi) BOOL;
     extern "kernel32" fn WaitNamedPipeW(lpNamedPipeName: [*:0]const u16, nTimeOut: DWORD) callconv(.winapi) BOOL;
     extern "kernel32" fn SetNamedPipeHandleState(hNamedPipe: HANDLE, lpMode: ?*DWORD, lpMaxCollectionCount: ?*DWORD, lpCollectDataTimeout: ?*DWORD) callconv(.winapi) BOOL;
+    const SYNCHRONIZE: DWORD = 0x00100000;
+    extern "kernel32" fn OpenProcess(access: DWORD, inherit: BOOL, pid: DWORD) callconv(.winapi) ?HANDLE;
     extern "kernel32" fn GetNamedPipeServerProcessId(Pipe: HANDLE, ServerProcessId: *DWORD) callconv(.winapi) BOOL;
     extern "kernel32" fn GetNamedPipeServerSessionId(Pipe: HANDLE, ServerSessionId: *DWORD) callconv(.winapi) BOOL;
     extern "kernel32" fn CreateFileW(
@@ -1228,7 +1456,7 @@ test "only the first claim in a process claims; later calls are no-ops" {
     try testing.expect(!owned());
 }
 
-test "the source requires empty arguments" {
+test "the source rejects unknown arguments" {
     try testing.expectError(error.InvalidChannelSourceArguments, attach("x", .{}));
 }
 
@@ -1247,10 +1475,10 @@ test "a launch held with no live channel reports the core is not listening" {
     owner.lock();
     owner.handle = .{};
     owner.unlock();
-    try testing.expectEqual(Reply.not_listening, deliverToCore(testing.io, "C:\\work", 0));
+    try testing.expectEqual(Reply.not_listening, deliverToCore(testing.io, "C:\\work", 0, null).?.code);
     // The dead handle answered `.closed` and was forgotten.
     try testing.expect(currentHandle() == null);
-    try testing.expectEqual(Reply.too_large, deliverToCore(testing.io, &([_]u8{'a'} ** (max_launch_bytes + 1)), 0));
+    try testing.expectEqual(Reply.too_large, deliverToCore(testing.io, &([_]u8{'a'} ** (max_launch_bytes + 1)), 0, null).?.code);
 }
 
 test "system opens split at whole fields, with one empty cwd per record" {
@@ -1323,6 +1551,86 @@ test "system opens try the listener before checking the polling deadline" {
     const exact = "\x00" ++ ("x" ** (max_launch_bytes - 1));
     try testing.expectEqual(OpenDrops{ .not_listening = 3 }, postOpenFields(testing.io, exact ++ pair, 0));
     try testing.expect(fx.takeMsg() == null);
+}
+
+test "confirmation tokens expire on reply, timeout, and closing" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    fx.executor = .fake;
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) });
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .owned = true, .confirm = true, .handle = handle };
+    const token = "0123456789abcdef";
+    try testing.expectEqualStrings("unknown_token", launchReply(token, true, "").?);
+    try testing.expectEqualStrings("invalid_request", launchReply("ABCDEF0123456789", true, "").?);
+    try testing.expectEqualStrings("invalid_request", launchReply(token, false, "x" ** 1025).?);
+    try testing.expectEqualStrings("invalid_request", launchReply(token, false, "\xff").?);
+
+    const deadline = clock.monotonicMs() + notify_timeout_ms;
+    for ([_]bool{ true, false }) |accept| {
+        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, "/cwd\x00arg", deadline).?);
+        const fields = fx.takeMsg().?.event.bytes;
+        try testing.expectEqualStrings("\x00/cwd\x00arg", fields[16..]);
+        const actual = fields[0..16].*;
+        try testing.expect(launchReply(&actual, accept, "locked") == null);
+        try testing.expectEqualStrings("unknown_token", launchReply(&actual, true, "").?);
+        const reply = waitForReply(testing.io).?;
+        try testing.expectEqual(if (accept) Reply.accepted else Reply.rejected, reply.code);
+        try testing.expectEqualStrings(if (accept) "" else "locked", reply.reason[0..reply.reason_len]);
+        try testing.expectEqualStrings("unknown_token", launchReply(&actual, true, "").?);
+    }
+
+    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, "/cwd", 0).?);
+    const expired = fx.takeMsg().?.event.bytes[0..16].*;
+    try testing.expectEqualStrings("unknown_token", launchReply(&expired, true, "").?);
+    try testing.expect(waitForReply(testing.io) == null);
+    try testing.expect(owner.pending == null);
+
+    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, "/cwd", deadline).?);
+    const closing_token = fx.takeMsg().?.event.bytes[0..16].*;
+    beginClosing();
+    try testing.expectEqualStrings("unknown_token", launchReply(&closing_token, false, "").?);
+    try testing.expectEqual(Reply.closing, waitForReply(testing.io).?.code);
+    try testing.expectEqual(Reply.closing, deliverToCore(testing.io, "/new", deadline, deadline).?.code);
+    try testing.expectEqual(OpenDrops{ .closing = 1 }, postOpenFields(testing.io, "\x00/new", deadline));
+    try testing.expect(fx.takeMsg() == null);
+    owner.owned = false;
+    try testing.expectEqualStrings("unsupported", launchReply(token, true, "").?);
+}
+
+test "the new frame keeps the client deadline across a busy listener and fits legacy endpoints" {
+    var request: [request_capacity]u8 = undefined;
+    var recorder: Recorder = .{ .answer = .accepted };
+    const expired = encodeRequest(&request, false, "/expired", 0);
+    try testing.expect(answer(expired, recorder.sink(), clock.monotonicMs() + notify_timeout_ms) == null);
+    try testing.expectEqual(@as(usize, 0), recorder.launch_len);
+
+    const deadline = clock.monotonicMs() + notify_timeout_ms;
+    const launch = "/" ++ "x" ** (max_launch_bytes - 1);
+    for ([_]usize{ 1, max_launch_bytes - deadline_header_len, max_launch_bytes }) |n| {
+        for ([_]bool{ false, true }) |legacy| {
+            const frame = encodeRequest(&request, legacy, launch[0..n], deadline);
+            try testing.expect(frame.len <= request_capacity);
+            try testing.expectEqual(Reply.accepted, answer(frame, recorder.sink(), deadline).?.code);
+            try testing.expectEqualStrings(launch[0..n], recorder.launch[0..recorder.launch_len]);
+        }
+    }
+}
+
+test "legacy clients receive one byte even for closing and application rejections" {
+    var recorder: Recorder = .{ .answer = .accepted };
+    var buffer: [reply_capacity]u8 = undefined;
+    for ([_]Reply{ .accepted, .closing, .rejected }) |code| {
+        recorder.answer = code;
+        const old = answer(legacy_magic ++ "/cwd", recorder.sink(), 0).?;
+        const new = answer(request_magic ++ "/cwd", recorder.sink(), 0).?;
+        const legacy_code: Reply = if (code == .accepted) .accepted else .not_listening;
+        try testing.expectEqualSlices(u8, &.{@intFromEnum(legacy_code)}, old.encode(&buffer));
+        try testing.expectEqual(code, new.code);
+        if (code == .rejected) try testing.expectEqualStrings("locked", new.encode(&buffer)[1..]);
+    }
 }
 
 test "the endpoint name separates bundle ids, users, and sessions" {
@@ -1472,11 +1780,16 @@ const Recorder = struct {
         return .{ .context = self, .deliver_fn = deliver };
     }
 
-    fn deliver(context: *anyopaque, launch: []const u8) Reply {
+    fn deliver(context: *anyopaque, launch: []const u8, _: u64) ?Response {
         const self: *Recorder = @ptrCast(@alignCast(context));
         @memcpy(self.launch[0..launch.len], launch);
         self.launch_len = launch.len;
-        return self.answer;
+        var response: Response = .{ .code = self.answer };
+        if (self.answer == .rejected) {
+            response.reason[0..6].* = "locked".*;
+            response.reason_len = 6;
+        }
+        return response;
     }
 };
 
@@ -1511,11 +1824,13 @@ test "a later launch reaches the owner and carries the owner's answer back" {
         .{ .accepted, .delivered },
         .{ .not_listening, .not_listening },
         .{ .queue_full, .queue_full },
+        .{ .rejected, .rejected },
+        .{ .closing, .closing },
     };
     for (answers) |pair| {
         var recorder: Recorder = .{ .answer = pair[0] };
         const server = try std.Thread.spawn(.{}, serveNext, .{ created.owned, recorder.sink() });
-        const outcome = notify(name, "C:\\work\x00--open\x00notes.txt", clock.monotonicMs() + 5_000);
+        const outcome = notify(name, "C:\\work\x00--open\x00notes.txt", clock.monotonicMs() + 5_000, false, null);
         server.join();
         try testing.expectEqual(NotifyOutcome{ .result = pair[1] }, outcome);
         try testing.expectEqualStrings("C:\\work\x00--open\x00notes.txt", recorder.launch[0..recorder.launch_len]);
@@ -1526,7 +1841,7 @@ test "a launch with no owner finds no endpoint, and a silent owner times out" {
     if (comptime !is_windows) return error.SkipZigTest;
     var name_buffer: [pipe_name_capacity:0]u16 = undefined;
     const name = testPipeName(&name_buffer, "silent");
-    try testing.expectEqual(NotifyOutcome.vanished, notify(name, "C:\\work", clock.monotonicMs() + 1_000));
+    try testing.expectEqual(NotifyOutcome.vanished, notify(name, "C:\\work", clock.monotonicMs() + 1_000, false, null));
 
     var security: Security = undefined;
     try initTestSecurity(&security);
@@ -1534,7 +1849,7 @@ test "a launch with no owner finds no endpoint, and a silent owner times out" {
     const created = createEndpoint(name, &security.attributes);
     try testing.expect(created == .owned);
     defer _ = win.CloseHandle(created.owned);
-    try testing.expectEqual(NotifyOutcome{ .result = .not_responding }, notify(name, "C:\\work", clock.monotonicMs() + 200));
+    try testing.expectEqual(NotifyOutcome{ .result = .not_responding }, notify(name, "C:\\work", clock.monotonicMs() + 200, false, null));
 }
 
 test "an endpoint with the launcher's descriptor passes the handle-only owner check" {
@@ -1664,7 +1979,7 @@ test "POSIX verifies both socket peers and reads a bounded EOF-delimited frame" 
         var recorder: Recorder = .{ .answer = .accepted };
         const sender = try std.Thread.spawn(.{}, sendTestFrame, .{ pair[0], case[0] });
         defer sender.join();
-        try testing.expectEqual(case[1], try Posix.readRequest(pair[1], recorder.sink(), clock.monotonicMs() + 5_000));
+        try testing.expectEqual(case[1], (try Posix.readRequest(pair[1], recorder.sink(), clock.monotonicMs() + 5_000)).?.code);
         if (case[1] == .accepted) try testing.expectEqualStrings(case[0][request_magic.len..], recorder.launch[0..recorder.launch_len]);
     }
 }
