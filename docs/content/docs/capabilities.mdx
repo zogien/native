@@ -69,6 +69,20 @@ Web content itself is declare-to-use: an app ships the embedded web layer only w
       <td>macOS, Linux, and Windows model cores and system WebView; macOS Chromium</td>
     </tr>
     <tr>
+      <td>Open a local file or folder with another app</td>
+      <td><code>Cmd.openPath(path, &#123; app? &#125;, route)</code> / <code>runtime.openPath(path, app)</code></td>
+      <td>None. Effects/runtime API; requires the <code>filesystem</code> manifest permission.</td>
+      <td>None. No bridge surface.</td>
+      <td>Windows and Linux system-engine model cores; macOS reports unsupported. See <a href="#open-paths-with-other-apps">Open paths with other apps</a>.</td>
+    </tr>
+    <tr>
+      <td>Default app for a URL scheme</td>
+      <td><code>Cmd.defaultApp(scheme, route)</code> / <code>runtime.defaultApp(scheme, buffer)</code></td>
+      <td>None. Effects/runtime API.</td>
+      <td>None. No bridge surface.</td>
+      <td>Windows and Linux system-engine model cores; macOS reports unsupported</td>
+    </tr>
+    <tr>
       <td>Recent documents</td>
       <td><code>runtime.addRecentDocument(path)</code> / <code>runtime.clearRecentDocuments()</code></td>
       <td><code>native-sdk.os.addRecentDocument</code> / <code>native-sdk.os.clearRecentDocuments</code></td>
@@ -161,6 +175,27 @@ The cache lives under the platform caches directory (the `app_dirs` `.cache` con
 Hosts with `audio_spectrum` analyze the audio the app itself is producing and deliver `.spectrum` events through the active playback's ordinary `on_event` Msg: 32 band magnitudes with log-spaced center frequencies covering roughly 50 Hz–16 kHz, each band a byte mapping linearly in decibels from the −60 dBFS analysis floor (0) to full scale (255) — divide by 255 for a 0..1 level, and equal visual steps read as equal dB steps, the way hardware analyzers do. Per band the host reports the peak FFT-bin magnitude inside the bucket. Events arrive at a steady ~25 Hz (40 ms cadence) only while audio is audibly playing: pause and stop starve the stream, and a buffering stall goes quiet with the speakers, so everything a UI derives from the bands stops updating. Silence while playing is a row of floor bytes, still delivered — the cadence follows the transport, the magnitudes tell the truth. The bands also describe a display, so a host that knows the app has no visible window stops delivering them while the glass is away — macOS while every window is occluded (minimized, fully covered, hidden), Windows while every window is minimized or hidden by its `close_policy` — and resumes within one report of reveal; playback and the position ticks continue untouched, and an occluded stretch produces no spectrum events in the journal. Linux keeps emitting regardless: no visibility signal holds across compositors, and a gate that might never clear would freeze visible bars.
 
 The mechanisms are host-native and in-box: macOS taps the app's single AVPlayer with an MTAudioProcessingTap and folds a vDSP FFT into the bands (the tap sits pre-effects, so the bands describe the decoded track, not the app's volume fader); Windows captures the app's OWN audio session through process-scoped WASAPI loopback — never system-wide, so other apps' audio can never pollute the bands — and runs an in-box FFT; Linux installs GStreamer's `spectrum` element as the playbin's audio-filter and folds its linear bands into the documented log buckets. A host that cannot analyze (macOS Chromium, Windows before 10 2004, a GStreamer install without gst-plugins-good, iOS, Android) reports `audio_spectrum` unsupported and never sends the events — apps should show a resting state, not fake motion. For record/replay, the bands are recorded at the effect boundary: every `.spectrum` event journals verbatim at the effect boundary like a position tick, so replay repaints identical bars, and the null platform ships a deterministic fake generator so tests stay hermetic.
+
+## Open paths with other apps
+
+`Cmd.openPath(path, { app? }, route)` opens an absolute local file or folder the way a double-click does: with the application the OS associates with it. Pass `app` to open it with that application instead, whatever the association says; the association itself never changes. `Cmd.defaultApp(scheme, route)` answers the app id the OS uses for a URL scheme, which for `https` is the user's default browser. Together they open a file in the browser even when the user associates `.html` files with an editor:
+
+```ts
+case "preview":
+  return [model, Cmd.defaultApp(asciiBytes("https"), { ok: "browser_found", err: "preview_failed" })];
+case "browser_found":
+  return [model, Cmd.openPath(model.reportPath, { app: msg.id }, { ok: "preview_opened", err: "preview_failed" })];
+```
+
+The file opens at its original path, so references relative to it, such as a stylesheet beside it, resolve.
+
+- App ids are opaque and platform-specific: a ProgId on Windows (`MSEdgeHTM`), a desktop-file id on Linux (`firefox_firefox.desktop`). Get them from `Cmd.defaultApp`; the SDK never builds a command line from one.
+- `openPath` needs the `filesystem` manifest permission, because opening by association runs executables; `native check` reports NS1076 without it. Paths must be fully qualified: a drive or UNC path on Windows, `/`-rooted elsewhere.
+- Ok carries empty bytes once the OS accepted the request. Err carries `invalid_request`, `rejected` (no `filesystem` grant), `not_found`, `no_application` (nothing is associated with the path, or no app handles the scheme), `application_not_found`, `access_denied`, `unsupported`, or `failed`.
+- A file nothing is associated with fails with `no_application` rather than showing the system's "Open with" picker, so the app decides what happens next. The exception is a Flatpak or Snap sandbox on Linux: there the desktop portal opens files by association and may ask the user to pick an app, and `Cmd.defaultApp` and explicit app ids see only the applications inside the sandbox.
+- Windows follows the shell's associations, including the current user's choices in Default apps. Linux follows GIO's default handlers and launches through the display's launch context, so the opened window can take focus. macOS and the Chromium engine answer `unsupported` for now.
+- Like `Cmd.openExternalUrl`, the request runs on the UI thread and returns once the OS accepted it; a failure inside the opened app after that point is the app's to report.
+- Session replay launches nothing: the results come from the journal.
 
 ## Support discovery
 

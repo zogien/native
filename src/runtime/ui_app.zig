@@ -1714,6 +1714,8 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                 .context = runtime,
                 .open_external_url_fn = effectsOpenExternalUrl,
                 .reveal_path_fn = effectsRevealPath,
+                .open_path_fn = effectsOpenPath,
+                .default_app_fn = effectsDefaultApp,
                 .format_local_time_fn = effectsFormatLocalTime,
                 .execute_capability_fn = effectsExecuteCapability,
                 .start_capability_fn = effectsStartCapability,
@@ -7232,6 +7234,16 @@ fn effectsOpenExternalUrl(context: *anyopaque, url: []const u8) anyerror!void {
 fn effectsRevealPath(context: *anyopaque, path: []const u8) anyerror!void {
     const runtime: *Runtime = @ptrCast(@alignCast(context));
     return runtime.revealPath(path);
+}
+
+fn effectsOpenPath(context: *anyopaque, path: []const u8, app: ?[]const u8) anyerror!void {
+    const runtime: *Runtime = @ptrCast(@alignCast(context));
+    return runtime.openPath(path, app);
+}
+
+fn effectsDefaultApp(context: *anyopaque, scheme: []const u8, buffer: []u8) anyerror![]const u8 {
+    const runtime: *Runtime = @ptrCast(@alignCast(context));
+    return runtime.defaultApp(scheme, buffer);
 }
 
 fn effectsFormatLocalTime(context: *anyopaque, timestamp_ms: i64, style: platform.LocalTimeStyle, buffer: []u8) anyerror![]const u8 {

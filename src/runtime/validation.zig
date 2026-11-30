@@ -20,6 +20,71 @@ pub fn validateRevealPath(path: []const u8) !void {
     }
 }
 
+/// A path to open with another application must be fully qualified: the
+/// OS resolves it outside this process, where the app's working directory
+/// means nothing. On Windows that is a drive path (`C:\...`) or a UNC
+/// path (`\\server\share\...`); elsewhere it starts with `/`.
+pub fn validateOpenPath(path: []const u8) !void {
+    if (path.len == 0) return error.InvalidOpenPath;
+    if (path.len > platform.max_open_path_bytes) return error.OpenPathTooLarge;
+    if (std.mem.indexOfScalar(u8, path, 0) != null or !isFullyQualifiedPath(path)) return error.InvalidOpenPath;
+}
+
+pub fn validateAppId(app: []const u8) !void {
+    if (app.len == 0 or app.len > platform.max_app_id_bytes or std.mem.indexOfScalar(u8, app, 0) != null) return error.InvalidAppId;
+}
+
+/// RFC 3986 scheme syntax, without the trailing colon.
+pub fn validateUrlScheme(scheme: []const u8) !void {
+    if (scheme.len == 0 or scheme.len > platform.max_url_scheme_bytes or !std.ascii.isAlphabetic(scheme[0])) return error.InvalidUrlScheme;
+    for (scheme[1..]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '+' and ch != '-' and ch != '.') return error.InvalidUrlScheme;
+    }
+}
+
+fn isFullyQualifiedPath(path: []const u8) bool {
+    if (@import("builtin").os.tag != .windows) return path[0] == '/';
+    const separator = struct {
+        fn is(ch: u8) bool {
+            return ch == '\\' or ch == '/';
+        }
+    }.is;
+    if (path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and separator(path[2])) return true;
+    return path.len >= 3 and separator(path[0]) and separator(path[1]) and !separator(path[2]);
+}
+
+test "open paths must be fully qualified for the host platform" {
+    try std.testing.expectError(error.InvalidOpenPath, validateOpenPath(""));
+    try std.testing.expectError(error.InvalidOpenPath, validateOpenPath("relative/report.html"));
+    try std.testing.expectError(error.InvalidOpenPath, validateOpenPath("/tmp/re\x00port.html"));
+    var long: [platform.max_open_path_bytes + 1]u8 = @splat('a');
+    long[0] = '/';
+    try std.testing.expectError(error.OpenPathTooLarge, validateOpenPath(&long));
+    if (@import("builtin").os.tag == .windows) {
+        try validateOpenPath("C:\\Users\\me\\report.html");
+        try validateOpenPath("\\\\server\\share\\report.html");
+        // Rooted on the current drive is not fully qualified.
+        try std.testing.expectError(error.InvalidOpenPath, validateOpenPath("\\Users\\me\\report.html"));
+        try std.testing.expectError(error.InvalidOpenPath, validateOpenPath("C:report.html"));
+    } else {
+        try validateOpenPath("/Users/me/report.html");
+        try std.testing.expectError(error.InvalidOpenPath, validateOpenPath("C:\\report.html"));
+    }
+}
+
+test "url schemes and app ids are bounded and well formed" {
+    try validateUrlScheme("https");
+    try validateUrlScheme("x-github-client");
+    try validateUrlScheme("web+app.v2");
+    try std.testing.expectError(error.InvalidUrlScheme, validateUrlScheme(""));
+    try std.testing.expectError(error.InvalidUrlScheme, validateUrlScheme("https:"));
+    try std.testing.expectError(error.InvalidUrlScheme, validateUrlScheme("2fa"));
+    try std.testing.expectError(error.InvalidUrlScheme, validateUrlScheme("a" ** (platform.max_url_scheme_bytes + 1)));
+    try validateAppId("MSEdgeHTM");
+    try std.testing.expectError(error.InvalidAppId, validateAppId(""));
+    try std.testing.expectError(error.InvalidAppId, validateAppId("bad\x00id"));
+}
+
 pub fn validateRecentDocumentPath(path: []const u8) !void {
     if (path.len == 0) return error.InvalidRecentDocumentPath;
     if (path.len > platform.max_recent_document_path_bytes) return error.RecentDocumentPathTooLarge;

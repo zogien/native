@@ -880,6 +880,10 @@ export declare const Cmd: {
     showNotification(spec: NotificationSpec): Cmd<never>;
     openExternalUrl(url: Uint8Array): Cmd<never>;
     revealPath(path: Uint8Array): Cmd<never>;
+    openPath<M extends Msgish>(path: Uint8Array, options: {
+        readonly app?: Uint8Array;
+    }, route: RequestRoute<M>): Cmd<M>;
+    defaultApp<M extends Msgish>(scheme: Uint8Array, route: RequestRoute<M>): Cmd<M>;
     keyboard: {
         sendChord<M extends Msgish>(chord: KeyChord, route: RequestRoute<M>): Cmd<M>;
         accessStatus<M extends Msgish>(options: {

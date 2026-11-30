@@ -95,6 +95,13 @@ import { type ImageIdentity } from "./internal/image_identity.ts";
 //                                browser; denied/invalid URLs fail closed
 //   Cmd.revealPath(path)          reveal a path in the system file manager;
 //                                invalid/unavailable requests fail closed
+//   Cmd.openPath(path, { app? }, { key?, ok, err })
+//                                open a local file or folder by its
+//                                association, or with an app id; needs the
+//                                `filesystem` permission
+//   Cmd.defaultApp(scheme, { key?, ok, err })
+//                                the app id the OS uses for a URL scheme
+//                                (`https`: the default browser)
 //   Cmd.credentials.set(key, secret, route)
 //   Cmd.credentials.get(key, route)
 //   Cmd.credentials.delete(key, route)
@@ -2013,6 +2020,28 @@ export const Cmd = {
   /// Fire-and-forget; invalid or unavailable requests fail closed.
   revealPath(path: Uint8Array): Cmd<never> {
     return { op: "host_bytes", name: "native-sdk.os.revealPath", payload: path };
+  },
+
+  /// Open an absolute local path (a file or a folder) with the application
+  /// the OS associates with it, or with `options.app`: an app id from
+  /// `Cmd.defaultApp`, which overrides the file's association without
+  /// changing it. Requires the `filesystem` permission; opening by
+  /// association runs executables. Ok carries empty bytes once the OS
+  /// accepted the request; err carries `invalid_request`, `rejected` (no
+  /// `filesystem` grant), `not_found`, `no_application` (nothing is
+  /// associated with the path), `application_not_found`, `access_denied`,
+  /// `unsupported`, or `failed`.
+  openPath<M extends Msgish>(path: Uint8Array, options: { readonly app?: Uint8Array }, route: RequestRoute<M>): Cmd<M> {
+    return Cmd.request("native-sdk.os.openPath", { app: options.app ?? new Uint8Array(0), path }, route);
+  },
+
+  /// The app id of the application the OS uses for URLs with `scheme`
+  /// (such as `https` for the default browser), for `Cmd.openPath`. The id
+  /// is opaque and platform-specific: a ProgId on Windows, a desktop-file
+  /// id on Linux. Ok carries the id bytes; err carries `no_application`,
+  /// `invalid_request`, `unsupported`, or `failed`.
+  defaultApp<M extends Msgish>(scheme: Uint8Array, route: RequestRoute<M>): Cmd<M> {
+    return Cmd.request("native-sdk.os.defaultApp", scheme, route);
   },
 
   /// Keyboard input for whichever app has focus; requires the `keyboard_input` permission.

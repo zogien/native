@@ -71,6 +71,8 @@ const HostMsg = union(enum) {
     credential_prefixed_request,
     open_external_url,
     reveal_path,
+    open_path,
+    default_app,
     send_chord,
     keyboard_access,
     replace,
@@ -153,6 +155,18 @@ fn hostUpdate(model: *HostModel, msg: HostMsg, fx: *HostEffects) void {
         }),
         .open_external_url => fx.hostSend("native-sdk.os.openUrl", "https://example.com/docs"),
         .reveal_path => fx.hostSend("native-sdk.os.revealPath", "/tmp/native-sdk.log"),
+        .open_path => fx.hostRequest(.{
+            .key = ask_key,
+            .name = "native-sdk.os.openPath",
+            .payload = test_payload,
+            .on_result = HostEffects.hostMsg(.host_result),
+        }),
+        .default_app => fx.hostRequest(.{
+            .key = ask_key,
+            .name = "native-sdk.os.defaultApp",
+            .payload = test_payload,
+            .on_result = HostEffects.hostMsg(.host_result),
+        }),
         .send_chord => fx.sendKeyChord(.{
             .key = ask_key,
             .chord = platform.KeyChord.init("enter", .{ .command = true, .control = true, .option = true, .shift = true }).?,
@@ -377,6 +391,106 @@ test "native system commands use runtime validation and platform services" {
     });
     try h.wake();
     try std.testing.expectEqualStrings("2024-01-01 21:04:05", h.app_state.model.bytesPrefix());
+}
+
+/// The `{ app, path }` record `Cmd.openPath` lowers to: a u32 length and
+/// the bytes of each field, in key order.
+fn openPathPayload(buffer: []u8, app: []const u8, path: []const u8) []const u8 {
+    std.mem.writeInt(u32, buffer[0..4], @intCast(app.len), .little);
+    @memcpy(buffer[4..][0..app.len], app);
+    const at = 4 + app.len;
+    std.mem.writeInt(u32, buffer[at..][0..4], @intCast(path.len), .little);
+    @memcpy(buffer[at + 4 ..][0..path.len], path);
+    return buffer[0 .. at + 4 + path.len];
+}
+
+const sample_open_path = if (@import("builtin").os.tag == .windows) "C:\\reports\\report.html" else "/tmp/reports/report.html";
+
+/// Issue `msg` through the app's update with `payload`, then drain its result.
+fn requestThroughUpdate(h: *Harness, msg: HostMsg, payload: []const u8) !void {
+    test_payload = payload;
+    try h.app_state.dispatch(&h.harness.runtime, 1, msg);
+    try h.wake();
+}
+
+test "openPath requests open through the platform only with the filesystem permission" {
+    var h = try Harness.create();
+    defer h.destroy();
+    var buffer: [256]u8 = undefined;
+
+    try requestThroughUpdate(&h, .open_path, openPathPayload(&buffer, "", sample_open_path));
+    try std.testing.expectEqual(@as(u32, 1), h.app_state.model.err_count);
+    try std.testing.expectEqualStrings("rejected", h.app_state.model.bytesPrefix());
+    try std.testing.expectEqual(@as(usize, 0), h.harness.null_platform.open_path_count);
+
+    const filesystem = [_][]const u8{security.permission_filesystem};
+    h.harness.runtime.options.security.permissions = &filesystem;
+    try requestThroughUpdate(&h, .open_path, openPathPayload(&buffer, "", sample_open_path));
+    try std.testing.expectEqual(@as(u32, 1), h.app_state.model.ok_count);
+    try std.testing.expectEqual(@as(usize, 0), h.app_state.model.bytes_len);
+    try std.testing.expectEqualStrings(sample_open_path, h.harness.null_platform.lastOpenedPath());
+    try std.testing.expect(h.harness.null_platform.lastOpenedApp() == null);
+
+    try requestThroughUpdate(&h, .open_path, openPathPayload(&buffer, "MSEdgeHTM", sample_open_path));
+    try std.testing.expectEqual(@as(u32, 2), h.app_state.model.ok_count);
+    try std.testing.expectEqualStrings("MSEdgeHTM", h.harness.null_platform.lastOpenedApp().?);
+    try std.testing.expectEqual(@as(usize, 2), h.harness.null_platform.open_path_count);
+}
+
+test "openPath requests route invalid input and platform failures to err" {
+    var h = try Harness.create();
+    defer h.destroy();
+    const filesystem = [_][]const u8{security.permission_filesystem};
+    h.harness.runtime.options.security.permissions = &filesystem;
+    var buffer: [256]u8 = undefined;
+
+    const truncated = openPathPayload(&buffer, "", sample_open_path);
+    try requestThroughUpdate(&h, .open_path, truncated[0 .. truncated.len - 1]);
+    try std.testing.expectEqualStrings("invalid_request", h.app_state.model.bytesPrefix());
+    try requestThroughUpdate(&h, .open_path, openPathPayload(&buffer, "", "report.html"));
+    try std.testing.expectEqualStrings("invalid_request", h.app_state.model.bytesPrefix());
+
+    const failures = [_]struct { err: anyerror, reason: []const u8 }{
+        .{ .err = error.FileNotFound, .reason = "not_found" },
+        .{ .err = error.NoApplication, .reason = "no_application" },
+        .{ .err = error.ApplicationNotFound, .reason = "application_not_found" },
+        .{ .err = error.AccessDenied, .reason = "access_denied" },
+        .{ .err = error.OpenPathFailed, .reason = "failed" },
+    };
+    for (failures) |failure| {
+        h.harness.null_platform.open_path_failure = failure.err;
+        try requestThroughUpdate(&h, .open_path, openPathPayload(&buffer, "", sample_open_path));
+        try std.testing.expectEqualStrings(failure.reason, h.app_state.model.bytesPrefix());
+    }
+    try std.testing.expectEqual(@as(u32, 2 + failures.len), h.app_state.model.err_count);
+    try std.testing.expectEqual(@as(usize, 0), h.harness.null_platform.open_path_count);
+
+    h.harness.null_platform.open_path_failure = null;
+    h.harness.runtime.options.platform.services.open_path_fn = null;
+    try requestThroughUpdate(&h, .open_path, openPathPayload(&buffer, "", sample_open_path));
+    try std.testing.expectEqualStrings("unsupported", h.app_state.model.bytesPrefix());
+}
+
+test "defaultApp requests answer the platform's app id for a scheme" {
+    var h = try Harness.create();
+    defer h.destroy();
+
+    try requestThroughUpdate(&h, .default_app, "https");
+    try std.testing.expectEqual(@as(u32, 1), h.app_state.model.err_count);
+    try std.testing.expectEqualStrings("no_application", h.app_state.model.bytesPrefix());
+
+    h.harness.null_platform.default_app_id = "MSEdgeHTM";
+    try requestThroughUpdate(&h, .default_app, "https");
+    try std.testing.expectEqual(@as(u32, 1), h.app_state.model.ok_count);
+    try std.testing.expectEqualStrings("MSEdgeHTM", h.app_state.model.bytesPrefix());
+
+    try requestThroughUpdate(&h, .default_app, "https:");
+    try std.testing.expectEqual(@as(u32, 2), h.app_state.model.err_count);
+    try std.testing.expectEqualStrings("invalid_request", h.app_state.model.bytesPrefix());
+
+    h.harness.runtime.options.platform.services.default_app_fn = null;
+    try requestThroughUpdate(&h, .default_app, "https");
+    try std.testing.expectEqualStrings("unsupported", h.app_state.model.bytesPrefix());
 }
 
 test "folder picker requests open an asynchronous dialog and answer on its wake" {

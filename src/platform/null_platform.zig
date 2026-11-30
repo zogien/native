@@ -592,6 +592,17 @@ pub const NullPlatform = struct {
     external_url_len: usize = 0,
     revealed_path: [max_reveal_path_bytes]u8 = undefined,
     revealed_path_len: usize = 0,
+    opened_path: [types.max_open_path_bytes]u8 = undefined,
+    opened_path_len: usize = 0,
+    opened_app: [types.max_app_id_bytes]u8 = undefined,
+    /// Null when the last open went by association.
+    opened_app_len: ?usize = null,
+    open_path_count: usize = 0,
+    /// When set, `openPath` fails with this error instead of recording.
+    open_path_failure: ?anyerror = null,
+    /// The app id `defaultApp` answers for every scheme; empty answers
+    /// `error.NoApplication`.
+    default_app_id: []const u8 = "",
     recent_document_path: [max_recent_document_path_bytes]u8 = undefined,
     recent_document_path_len: usize = 0,
     recent_documents_cleared_count: usize = 0,
@@ -1063,6 +1074,8 @@ pub const NullPlatform = struct {
                 .remove_tray_fn = removeTray,
                 .open_external_url_fn = openExternalUrl,
                 .reveal_path_fn = revealPath,
+                .open_path_fn = openPath,
+                .default_app_fn = defaultApp,
                 .send_key_chord_fn = if (self.keyboard_input) sendKeyChord else null,
                 .keyboard_input_access_fn = if (self.keyboard_input) keyboardInputAccess else null,
                 .add_recent_document_fn = addRecentDocument,
@@ -2240,6 +2253,21 @@ pub const NullPlatform = struct {
         self.revealed_path = undefined;
         self.revealed_path_len = 0;
         self.revealed_path_len = (try copyInto(&self.revealed_path, path)).len;
+    }
+
+    fn openPath(context: ?*anyopaque, path: []const u8, app: ?[]const u8) anyerror!void {
+        const self: *NullPlatform = @ptrCast(@alignCast(context.?));
+        if (self.open_path_failure) |failure| return failure;
+        self.opened_path_len = (try copyInto(&self.opened_path, path)).len;
+        self.opened_app_len = if (app) |id| (try copyInto(&self.opened_app, id)).len else null;
+        self.open_path_count += 1;
+    }
+
+    fn defaultApp(context: ?*anyopaque, scheme: []const u8, buffer: []u8) anyerror![]const u8 {
+        const self: *NullPlatform = @ptrCast(@alignCast(context.?));
+        _ = scheme;
+        if (self.default_app_id.len == 0) return error.NoApplication;
+        return copyInto(buffer, self.default_app_id);
     }
 
     fn sendKeyChord(context: ?*anyopaque, chord: types.KeyChord) anyerror!void {
@@ -3593,6 +3621,16 @@ pub const NullPlatform = struct {
 
     pub fn lastRevealedPath(self: *const NullPlatform) []const u8 {
         return self.revealed_path[0..self.revealed_path_len];
+    }
+
+    pub fn lastOpenedPath(self: *const NullPlatform) []const u8 {
+        return self.opened_path[0..self.opened_path_len];
+    }
+
+    /// The app id of the last open, or null when it went by association.
+    pub fn lastOpenedApp(self: *const NullPlatform) ?[]const u8 {
+        const len = self.opened_app_len orelse return null;
+        return self.opened_app[0..len];
     }
 
     pub fn lastRecentDocumentPath(self: *const NullPlatform) []const u8 {

@@ -261,6 +261,11 @@ jobs:
       # cache's settle points, maximized opens through every show path,
       # and the off-screen restore policies.
       - run: zig build test-windows-window-placement
+      # Opening paths with other apps in the same host, with nothing
+      # launched: default-app queries, missing paths, files no app is
+      # associated with (no "How do you want to open this?" prompt) and
+      # unregistered classes.
+      - run: zig build test-windows-open-path
       # The loop, session-end and toast harnesses again for the MSVC ABI in
       # Debug, the build an MSVC app's `native dev` runs. Only that ABI
       # compiles the UCRT and MSVC STL inline functions into the host under
@@ -482,6 +487,11 @@ jobs:
         run: |
           export GTK_A11Y=none NATIVE_SDK_TEST_REQUIRE_WM=1
           xvfb-run -a --server-args="-screen 0 1280x800x24" sh -c 'openbox --sm-disable & sleep 2; zig build test-linux-window-placement'
+      # Opening paths with other apps against the same host (see
+      # src/platform/linux/open_path_test.c): default-app queries, missing
+      # paths and unknown app ids, with nothing launched.
+      - name: Linux open-path harness
+        run: zig build test-linux-open-path
       # Durable receipt that gtk_host.c needs nothing newer than GLib
       # 2.72, GTK 4.10's own GLib floor: no stock image
       # pairs an old glib with GTK >= 4.10 (only backport distros do),

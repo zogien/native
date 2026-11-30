@@ -3357,6 +3357,22 @@ export class SubsetChecker {
         this.report("NS1075", "`Cmd.keyboard.*` and `native-sdk.keyboard.*` requests require the `keyboard_input` permission in app.zon.", node);
       }
 
+      if (
+        !this.permissions.has("filesystem") &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        this.cmdNames.has(node.expression.expression.text) &&
+        this.isSdkReference(node.expression.expression) &&
+        (node.expression.name.text === "openPath" ||
+          (node.expression.name.text === "request" &&
+            node.arguments[0] !== undefined &&
+            ts.isStringLiteralLike(node.arguments[0]) &&
+            node.arguments[0].text === "native-sdk.os.openPath"))
+      ) {
+        this.report("NS1076", "`Cmd.openPath` and `native-sdk.os.openPath` requests require the `filesystem` permission in app.zon.", node);
+      }
+
       // NS1073 — the core credential wire names belong to the typed factory.
       // Raw Cmd.request payloads are app-controlled bytes and cannot state
       // the credential record contract safely at the authoring boundary.

@@ -5325,6 +5325,109 @@ int native_sdk_gtk_reveal_path(native_sdk_gtk_host_t *host, const char *path, si
     return 1;
 }
 
+/* An installed application by its desktop-file id, as
+ * native_sdk_gtk_default_app reports it. GDesktopAppInfo would look the id
+ * up directly, but its header ships in gio-unix-2.0, which GTK's cflags do
+ * not carry. */
+static GAppInfo *native_sdk_app_info_for_id(const char *id) {
+    GList *apps = g_app_info_get_all();
+    GAppInfo *found = NULL;
+    for (GList *item = apps; item && !found; item = item->next) {
+        const char *info_id = g_app_info_get_id(G_APP_INFO(item->data));
+        if (info_id && strcmp(info_id, id) == 0) found = g_object_ref(G_APP_INFO(item->data));
+    }
+    g_list_free_full(apps, g_object_unref);
+    return found;
+}
+
+/* Open a file or folder by its association, or with the application
+ * `app` names (a desktop-file id). The launch context carries the startup
+ * or activation token, so the opened window can take focus. Inside a
+ * Flatpak or Snap sandbox GIO hands a launch by association to the
+ * OpenURI portal, which may ask the user to pick an app; that is the only
+ * way a sandboxed process reaches the host's applications. Returns 1 when
+ * the launch started, -1 when the path does not exist, -2 when no handler
+ * applies, -3 when access is denied, -4 for other failures, and 0 for an
+ * invalid call. */
+int native_sdk_gtk_open_path(native_sdk_gtk_host_t *host, const char *path, size_t path_len, const char *app, size_t app_len) {
+    if (!host || !path || path_len == 0 || (!app && app_len > 0)) return 0;
+    char *path_copy = native_sdk_strndup(path, path_len);
+    if (!path_copy) return -4;
+    if (!g_file_test(path_copy, G_FILE_TEST_EXISTS)) {
+        free(path_copy);
+        return -1;
+    }
+    GFile *file = g_file_new_for_path(path_copy);
+    free(path_copy);
+    char *uri = g_file_get_uri(file);
+    g_object_unref(file);
+    if (!uri) return -4;
+    GAppInfo *info = NULL;
+    if (app_len > 0) {
+        char *app_copy = native_sdk_strndup(app, app_len);
+        if (app_copy) info = native_sdk_app_info_for_id(app_copy);
+        free(app_copy);
+        if (!info) {
+            g_free(uri);
+            return -2;
+        }
+    }
+    GdkDisplay *display = gdk_display_get_default();
+    GdkAppLaunchContext *launch_context = display ? gdk_display_get_app_launch_context(display) : NULL;
+    GAppLaunchContext *context = launch_context ? G_APP_LAUNCH_CONTEXT(launch_context) : NULL;
+    GError *error = NULL;
+    gboolean launched;
+    if (info) {
+        GList uris = { .data = uri, .next = NULL, .prev = NULL };
+        launched = g_app_info_launch_uris(info, &uris, context, &error);
+        g_object_unref(info);
+    } else {
+        launched = g_app_info_launch_default_for_uri(uri, context, &error);
+    }
+    g_free(uri);
+    if (launch_context) g_object_unref(launch_context);
+    if (launched) return 1;
+    int result = -4;
+    if (error && error->domain == G_IO_ERROR) {
+        if (error->code == G_IO_ERROR_NOT_SUPPORTED) result = -2;
+        else if (error->code == G_IO_ERROR_NOT_FOUND) result = -1;
+        else if (error->code == G_IO_ERROR_PERMISSION_DENIED) result = -3;
+    }
+    if (error) {
+        g_warning("failed to open path: %s", error->message);
+        g_error_free(error);
+    }
+    return result;
+}
+
+/* The desktop-file id of the application registered for URLs with
+ * `scheme` (for https, the default browser). Returns 1 with the id in
+ * `buffer`, -1 when none is registered, -2 for other failures, and 0 for
+ * an invalid call. */
+int native_sdk_gtk_default_app(native_sdk_gtk_host_t *host, const char *scheme, size_t scheme_len, char *buffer, size_t buffer_len, size_t *out_len) {
+    if (!host || !scheme || scheme_len == 0 || !buffer || !out_len) return 0;
+    *out_len = 0;
+    char *scheme_copy = native_sdk_strndup(scheme, scheme_len);
+    if (!scheme_copy) return -2;
+    GAppInfo *info = g_app_info_get_default_for_uri_scheme(scheme_copy);
+    free(scheme_copy);
+    if (!info) return -1;
+    const char *id = g_app_info_get_id(info);
+    int result = -1;
+    if (id && id[0]) {
+        size_t len = strlen(id);
+        if (len > buffer_len) {
+            result = -2;
+        } else {
+            memcpy(buffer, id, len);
+            *out_len = len;
+            result = 1;
+        }
+    }
+    g_object_unref(info);
+    return result;
+}
+
 /* A notification click. A click on the notification itself brings the
  * app forward, as it does on every desktop; an action button only
  * dispatches. A window the app hid stays hidden: the app decides through

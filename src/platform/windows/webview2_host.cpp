@@ -9643,6 +9643,124 @@ int native_sdk_windows_reveal_path(Host *host, const char *path, size_t path_len
     return reinterpret_cast<intptr_t>(result) > 32 ? 1 : 0;
 }
 
+// AssocQueryStringW from shlwapi, loaded on demand as advapi32 is for
+// credentials, so the host links nothing new. Writes the answer to `out`.
+static HRESULT assocQueryString(DWORD flags, int what, const wchar_t *assoc, std::wstring &out) {
+    out.clear();
+    HMODULE shlwapi = LoadLibraryW(L"shlwapi.dll");
+    if (!shlwapi) return HRESULT_FROM_WIN32(GetLastError());
+    using AssocQueryStringFn = HRESULT(WINAPI *)(DWORD, int, LPCWSTR, LPCWSTR, LPWSTR, DWORD *);
+    auto query = reinterpret_cast<AssocQueryStringFn>(GetProcAddress(shlwapi, "AssocQueryStringW"));
+    if (!query) {
+        FreeLibrary(shlwapi);
+        return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    }
+    constexpr DWORD assocf_notruncate = 0x00000020;
+    wchar_t value[512];
+    DWORD count = 512;
+    HRESULT hr = query(flags | assocf_notruncate, what, assoc, nullptr, value, &count);
+    FreeLibrary(shlwapi);
+    if (hr == S_OK) out.assign(value);
+    return hr;
+}
+
+// The extension of the last path component, with its dot; empty when the
+// file name has none.
+static std::wstring fileExtension(const std::wstring &path) {
+    const size_t name = path.find_last_of(L"\\/");
+    const size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos || (name != std::wstring::npos && dot < name)) return std::wstring();
+    return path.substr(dot);
+}
+
+// Whether the shell has an application for `key`, a file extension or a
+// class. The "Unknown" class does not count: through it ShellExecuteEx
+// shows the "How do you want to open this?" picker even with
+// SEE_MASK_FLAG_NO_UI. The ProgId resolves for every handler a
+// double-click uses (classic and packaged apps, executables, shortcuts,
+// scripts) and fails only where the shell would fall back to Unknown; a
+// friendly app name or a command line does not exist for all of them.
+static bool shellHasApplication(const std::wstring &key) {
+    if (key.empty()) return false;
+    constexpr DWORD assocf_init_ignoreunknown = 0x00000400;
+    constexpr int assocstr_progid = 20;
+    std::wstring progid;
+    return assocQueryString(assocf_init_ignoreunknown, assocstr_progid, key.c_str(), progid) == S_OK && !progid.empty();
+}
+
+// Open a file or folder by its association, or with the class `app` names
+// (a ProgId, as native_sdk_windows_default_app returns it). An explicit
+// class overrides the file's own association, which stays untouched; the
+// shell expands that class's command line, so nothing is parsed here.
+// Returns 1 when the shell accepted the request, -1 when the path does not
+// exist, -2 when no handler applies (no association, or a class without a
+// usable command), -3 when access is denied, -4 for other failures, and 0
+// for an invalid call.
+int native_sdk_windows_open_path(Host *host, const char *path, size_t path_len, const char *app, size_t app_len) {
+    (void)host;
+    if (!path || path_len == 0 || (!app && app_len > 0)) return 0;
+    std::wstring target = widen(slice(path, path_len));
+    // An explicit class hands the path to that application without the
+    // shell looking at the file, so check that it exists first.
+    const DWORD attributes = GetFileAttributesW(target.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        return GetLastError() == ERROR_ACCESS_DENIED ? -3 : -1;
+    }
+    std::wstring app_class = app_len > 0 ? widen(slice(app, app_len)) : std::wstring();
+    // A folder always opens in Explorer; a file needs a real handler for
+    // its extension, or the class must name one.
+    if (app_len > 0) {
+        if (!shellHasApplication(app_class)) return -2;
+    } else if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if (!shellHasApplication(fileExtension(target))) return -2;
+    }
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    // No UI: a missing handler comes back as an error for the app to
+    // report, not as the shell's "How do you want to open this?" prompt.
+    info.fMask = SEE_MASK_FLAG_NO_UI | (app_len > 0 ? SEE_MASK_CLASSNAME : 0);
+    // The class's default verb, as a double-click in Explorer uses.
+    info.lpVerb = nullptr;
+    info.lpFile = target.c_str();
+    info.lpClass = app_len > 0 ? app_class.c_str() : nullptr;
+    info.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&info)) return 1;
+    switch (GetLastError()) {
+    case ERROR_NO_ASSOCIATION:
+    // The path exists, so a missing file here is the handler's program.
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+        return -2;
+    case ERROR_ACCESS_DENIED:
+        return -3;
+    default:
+        return -4;
+    }
+}
+
+// The ProgId the shell uses for URLs with `scheme` (for https, the default
+// browser). AssocQueryString reads the current user's choice from Default
+// apps, which HKCR alone does not reflect. Returns 1 with the UTF-8 id in
+// `buffer`, -1 when no handler is registered, -2 for other failures, and 0
+// for an invalid call.
+int native_sdk_windows_default_app(Host *host, const char *scheme, size_t scheme_len, char *buffer, size_t buffer_len, size_t *out_len) {
+    (void)host;
+    if (!scheme || scheme_len == 0 || !buffer || !out_len) return 0;
+    *out_len = 0;
+    constexpr DWORD assocf_is_protocol = 0x00001000;
+    constexpr int assocstr_progid = 20;
+    std::wstring progid;
+    HRESULT hr = assocQueryString(assocf_is_protocol, assocstr_progid, widen(slice(scheme, scheme_len)).c_str(), progid);
+    if (hr == HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION)) return -1;
+    if (hr != S_OK) return -2;
+    std::string id = narrow(progid);
+    if (id.empty()) return -1;
+    if (id.size() > buffer_len) return -2;
+    memcpy(buffer, id.data(), id.size());
+    *out_len = id.size();
+    return 1;
+}
+
 int native_sdk_windows_add_recent_document(Host *host, const char *path, size_t path_len) {
     (void)host;
     if (!path || path_len == 0) return 0;

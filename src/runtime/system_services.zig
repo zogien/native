@@ -62,6 +62,30 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
             try self.options.platform.services.revealPath(path);
         }
 
+        /// Open a local file or folder with the application the OS
+        /// associates with it, or with `app` (an id from `defaultApp`).
+        /// Opening by association runs executables, so this requires the
+        /// `filesystem` permission.
+        pub fn openPath(self: *Runtime, path: []const u8, app: ?[]const u8) anyerror!void {
+            try validation.validateOpenPath(path);
+            if (app) |id| try validation.validateAppId(id);
+            if (self.options.platform.services.open_path_fn == null) return error.UnsupportedService;
+            if (!authorization.hasPermission(self.authorization_policy, self.options.security.permissions, security.permission_filesystem)) {
+                return error.PermissionDenied;
+            }
+            try self.options.platform.services.openPath(path, app);
+        }
+
+        /// The app id of the application the OS uses for URLs with
+        /// `scheme`; for `https`, the default browser. Reading it needs no
+        /// permission: it names an application, not user data.
+        pub fn defaultApp(self: *Runtime, scheme: []const u8, buffer: []u8) anyerror![]const u8 {
+            try validation.validateUrlScheme(scheme);
+            const id = try self.options.platform.services.defaultApp(scheme, buffer);
+            if (id.len == 0 or id.len > buffer.len) return error.NoApplication;
+            return id;
+        }
+
         pub fn addRecentDocument(self: *Runtime, path: []const u8) anyerror!void {
             try admission.recent(self.system_admission_policy, path);
             try self.options.platform.services.addRecentDocument(path);
