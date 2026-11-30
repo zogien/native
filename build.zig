@@ -3063,8 +3063,29 @@ pub fn build(b: *std.Build) void {
 
     const build_webview_system = b.addSystemCommand(&.{ "zig", "build", b.fmt("-Dplatform={s}", .{platform_arg}), "-Dweb-engine=system" });
     build_webview_system.setCwd(b.path("examples/webview"));
-    const webview_system_link_step = b.step("test-webview-system-link", "Build the WebView example with the system engine");
+    const webview_system_link_step = b.step("test-webview-system-link", "Build the system WebView example and test the native desktop image codec");
     webview_system_link_step.dependOn(&build_webview_system.step);
+    switch (target.result.os.tag) {
+        .macos, .linux, .windows => |os| {
+            const mod = module(b, target, optimize, "src/image_decoder_tests.zig");
+            mod.addImport("native_sdk", desktop_mod);
+            const tests = filteredTestArtifact(b, mod, "desktop-image-decode-tests", &.{"concurrent image decode"});
+            var sdk: std.Build.Dependency = .{ .builder = b };
+            @import("build/app.zig").linkPlatform(b, &sdk, target, mod, tests, switch (os) {
+                .macos => .macos,
+                .linux => .linux,
+                .windows => .windows,
+                else => unreachable,
+            }, .system, false, "", false);
+            const run = b.addRunArtifact(tests);
+            b.step("test-platform-image-decode", "Compare concurrent decodes through the native desktop codec").dependOn(&run.step);
+            // All three native desktop CI jobs exercise the system host here.
+            if (os == b.graph.host.result.os.tag and target.result.cpu.arch == b.graph.host.result.cpu.arch)
+                webview_system_link_step.dependOn(&run.step);
+        },
+        else => {},
+    }
+
 
     const build_browser_system = b.addSystemCommand(&.{ "zig", "build", b.fmt("-Dplatform={s}", .{platform_arg}), "-Dweb-engine=system" });
     build_browser_system.setCwd(b.path("examples/browser"));
