@@ -12,6 +12,11 @@ const Probe = struct {
     log: []const u8,
     delay: i64,
 
+    fn scene(_: *anyopaque) !sdk.ShellConfig {
+        // The probe only needs a native window and the host event loop.
+        return .{ .windows = &.{.{ .label = "main" }} };
+    }
+
     fn start(context: *anyopaque, runtime: *sdk.Runtime) !void {
         const self: *Probe = @ptrCast(@alignCast(context));
         self.fx.bindServices(&runtime.options.platform.services);
@@ -57,6 +62,7 @@ pub fn main(init: std.process.Init) !void {
     try runner.runWithOptions(.{
         .name = "slow-stop",
         .context = &probe,
+        .scene_fn = Probe.scene,
         .start_fn = Probe.start,
         .event_fn = Probe.event,
         .stop_fn = Probe.stop,

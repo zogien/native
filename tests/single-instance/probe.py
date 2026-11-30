@@ -295,8 +295,7 @@ def build_probe(work, *, slow=False, repo=REPO):
     config = json.loads(manifest.read_text())
     config["single_instance"] = True
     if slow:
-        config.pop("shell")
-        config["capabilities"] = ["webview"]
+        # The generated native shell also runs in the GTK-only Linux smoke job.
         (app / "src/main.zig").write_bytes(Path(__file__).with_name("slow-stop.zig").read_bytes())
     else:
         config["permissions"].append("filesystem")
@@ -326,6 +325,33 @@ def exercise_closing(binary, work, delay=3000, expected=None):
             else:
                 assert later.wait(timeout=12) == expected and not started.exists()
                 print(f"stop hook ({delay}ms) -> exit {expected} at +{time.monotonic()-start:.3f}s", flush=True)
+
+
+def exercise_fast_close(binary, work, attempts=12):
+    successes = 0
+    results = []
+    for index in range(attempts):
+        case = work / f"fast-close-{index}"
+        case.mkdir()
+        record = case / "received"
+        startup = case / "startup-arg"
+        env = dict(os.environ, NATIVE_SDK_DATA_DIR=str(case / "profile"), LAUNCH_CONFIRM_LOG=str(record))
+        with primary(binary, case, env) as owner:
+            wait_for(record.exists, owner)
+            replacement_env = dict(env, LAUNCH_CONFIRM_LOG=str(case / "ready"), LAUNCH_STARTUP_LOG=str(startup))
+            with primary(binary, case, replacement_env, "close") as later:
+                assert owner.wait(timeout=12) == 0
+                token, cwd, arg = record.read_bytes().split(b"\0")
+                assert re.fullmatch(b"[0-9a-f]{16}", token) and (cwd, arg) == (os.fsencode(case.resolve()), b"close")
+                wait_for(lambda: later.poll() is not None or (startup.exists() and startup.read_bytes() == b"close"),
+                         later, timeout=12)
+                if later.poll() is None and startup.read_bytes() == b"close":
+                    successes += 1
+                else:
+                    results.append((index, later.poll()))
+    print(f"fast confirm shutdown: {successes}/{attempts} takeovers with startup argv[1]='close'; failures={results}",
+          flush=True)
+    assert successes == attempts, results
 
 
 def exercise_confirm(binary, work):
@@ -362,6 +388,7 @@ def main():
         work = Path(temp).resolve()
         binary, bundle_id = build_probe(work)
         exercise_confirm(binary, work)
+        exercise_fast_close(binary, work)
         if sys.platform == "darwin":
             exercise_exfat(binary, work)
         exercise_lock_files(binary, work)

@@ -234,6 +234,10 @@ const Owner = struct {
     confirm: bool = false,
     // The endpoint serves one client at a time. System opens never occupy this slot.
     pending: ?Pending = null,
+    // Only the serial IPC listener registers here, before it posts to the core.
+    // Registration lasts through the transport write, even after token consumption.
+    active_reply: ?struct { io: std.Io, deadline: u64 } = null,
+    reply_finished: std.Io.Event = .unset,
 
     fn lock(self: *Owner) void {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
@@ -281,8 +285,22 @@ const Pending = struct {
 
 pub fn beginClosing() void {
     owner.lock();
-    defer owner.unlock();
     owner.closing = true;
+    const active = owner.active_reply;
+    owner.unlock();
+
+    // The host may exit immediately after its stop hook. Give the listener
+    // time to send the answer on this connection before the OS tears it down.
+    // Closing prevents a later connection from extending the wait.
+    if (active) |reply| {
+        while (remainingMs(reply.deadline)) |ms| {
+            owner.reply_finished.waitTimeout(reply.io, .{ .duration = .{
+                .raw = .fromMilliseconds(@intCast(ms)),
+                .clock = .awake,
+            } }) catch continue;
+            break;
+        }
+    }
 }
 
 pub const reply_name = "native-sdk.app.launchReply";
@@ -472,7 +490,18 @@ const CoreSink = struct {
 
     fn deliver(context: *anyopaque, launch: []const u8, deadline: u64) ?Response {
         const self: *CoreSink = @ptrCast(@alignCast(context));
+        owner.lock();
+        if (!owner.closing) owner.active_reply = .{ .io = self.io, .deadline = deadline };
+        owner.unlock();
         return deliverToCore(self.io, launch, @min(clock.monotonicMs() + hold_ms, deadline), deadline);
+    }
+
+    fn finish(self: *CoreSink) void {
+        owner.lock();
+        defer owner.unlock();
+        if (owner.active_reply == null) return;
+        owner.active_reply = null;
+        if (owner.closing) owner.reply_finished.set(self.io);
     }
 };
 
@@ -835,6 +864,7 @@ const Posix = struct {
                 std.Io.sleep(core.io, .fromMilliseconds(25), .awake) catch {};
                 continue;
             }
+            defer core.finish();
             defer _ = c.close(fd);
             if (builtin.os.tag == .macos) closeOnExec(fd) catch continue;
             if (!trustedPeer(fd, c.geteuid())) continue;
@@ -932,7 +962,10 @@ fn listenerMain(pipe: win.HANDLE) void {
     defer threaded.deinit();
     var core_sink: CoreSink = .{ .io = threaded.io() };
     const sink = core_sink.sink();
-    while (true) serveNext(pipe, sink);
+    while (true) {
+        serveNext(pipe, sink);
+        core_sink.finish();
+    }
 }
 
 const CreateResult = union(enum) {
