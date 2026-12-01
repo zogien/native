@@ -804,6 +804,22 @@ test "real executor loads a local file through decode and registration" {
     const registered = h.harness.runtime.registeredCanvasImage(image_id).?;
     try std.testing.expectEqual(@as(usize, 4), registered.width);
     try std.testing.expectEqual(@as(usize, 3), registered.height);
+
+    const runtime = &h.harness.runtime;
+    const live_key = runtime.registeredCanvasImages()[0].content_fingerprint;
+    try std.testing.expect(live_key != 0);
+    _ = try runtime.registerCanvasImageBytes(image_id + 1, encoded);
+    try std.testing.expectEqual(live_key, runtime.registeredCanvasImages()[1].content_fingerprint);
+
+    // Deliver the same encoded file through the journal replay path.
+    try std.testing.expect(runtime.unregisterCanvasImage(image_id));
+    h.app_state.effects.executor = .fake;
+    try h.app_state.dispatch(runtime, 1, .start);
+    try h.app_state.effects.feedImageResult(image_id, .loaded, 4, 3, 0, encoded);
+    try h.drainWakes();
+    const replayed = runtime.registeredCanvasImages()[1];
+    try std.testing.expectEqual(image_id, replayed.id);
+    try std.testing.expectEqual(live_key, replayed.content_fingerprint);
 }
 
 // A real source task with a controllable codec. Hold workers inside decode
@@ -870,6 +886,10 @@ test "real image loads decode on workers and drain every occupied slot exactly o
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     } else return error.TestTimedOut;
     try std.testing.expectEqual(effects_mod.max_effects, WorkerCodec.calls.load(.acquire));
+    for (fx.slots[0..effects_mod.max_effects]) |*slot| {
+        const decoded = try slot.image_decoded;
+        try std.testing.expect(decoded.content_fingerprint != 0);
+    }
     var seen = [_]bool{false} ** effects_mod.max_effects;
     for (0..effects_mod.max_effects) |_| {
         const result = (fx.takeMsg() orelse return error.MissingImageResult).result;
