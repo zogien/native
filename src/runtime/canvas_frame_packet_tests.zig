@@ -870,6 +870,7 @@ test "runtime re-registration and unregister drive the image upload side-channel
     const present = struct {
         fn frame(h: anytype, gpu: []canvas.CanvasGpuCommand, json_buffer: []u8, px: []u8, sc: []u8, frame_index: u64) !CanvasPresentationResult {
             return h.runtime.presentNextCanvasFrame(1, "canvas", .{
+                .full_repaint = true,
                 .frame_index = frame_index,
                 .timestamp_ns = frame_index * 1_000,
                 .surface_size = geometry.SizeF.init(8, 8),
@@ -888,15 +889,29 @@ test "runtime re-registration and unregister drive the image upload side-channel
     // Register: the next frame's upload action pushes the bytes.
     const red = [_]u8{ 255, 0, 0, 255 };
     try harness.runtime.registerCanvasImage(9, 1, 1, &red);
-    _ = try present.frame(harness, &gpu_commands, &packet_json_buffer, &pixels, &scratch, 41);
+    const first = try present.frame(harness, &gpu_commands, &packet_json_buffer, &pixels, &scratch, 41);
+    const red_key = first.frame.image_plan.images[0].fingerprint;
     try std.testing.expectEqual(@as(usize, 1), harness.null_platform.gpu_surface_image_upload_count);
     try std.testing.expectEqualDeep([4]u8{ 255, 0, 0, 255 }, harness.null_platform.gpuSurfaceImage(9).?.sample_rgba);
+
+    // The registered key stays authoritative until the next registration.
+    // Change one byte behind the registry's back to detect a plan-time scan.
+    harness.runtime.canvas_image_pixels[0][0] -= 1;
+    const next = try present.frame(harness, &gpu_commands, &packet_json_buffer, &pixels, &scratch, 42);
+    try std.testing.expectEqual(red_key, next.frame.image_plan.images[0].fingerprint);
+    try std.testing.expectEqual(@as(usize, 1), next.frame.image_cache_plan.retainCount());
+
+    try harness.runtime.registerCanvasImage(9, 1, 1, &red);
+    const same = try present.frame(harness, &gpu_commands, &packet_json_buffer, &pixels, &scratch, 43);
+    try std.testing.expectEqual(red_key, same.frame.image_plan.images[0].fingerprint);
+    try std.testing.expectEqual(@as(usize, 1), same.frame.image_cache_plan.retainCount());
+    try std.testing.expectEqual(@as(usize, 1), harness.null_platform.gpu_surface_image_upload_count);
 
     // Re-register with new pixels (the LRU-churn shape): the content
     // fingerprint changes, so the next frame re-uploads.
     const blue = [_]u8{ 0, 0, 255, 255 };
     try harness.runtime.registerCanvasImage(9, 1, 1, &blue);
-    _ = try present.frame(harness, &gpu_commands, &packet_json_buffer, &pixels, &scratch, 42);
+    _ = try present.frame(harness, &gpu_commands, &packet_json_buffer, &pixels, &scratch, 44);
     try std.testing.expectEqual(@as(usize, 2), harness.null_platform.gpu_surface_image_upload_count);
     try std.testing.expectEqualDeep([4]u8{ 0, 0, 255, 255 }, harness.null_platform.gpuSurfaceImage(9).?.sample_rgba);
 
@@ -908,7 +923,7 @@ test "runtime re-registration and unregister drive the image upload side-channel
     try std.testing.expectEqual(@as(usize, 1), harness.null_platform.gpu_surface_image_remove_count);
     try std.testing.expect(harness.null_platform.gpuSurfaceImage(9) == null);
     try harness.runtime.registerCanvasImage(9, 1, 1, &blue);
-    const restored = try present.frame(harness, &gpu_commands, &packet_json_buffer, &pixels, &scratch, 43);
+    const restored = try present.frame(harness, &gpu_commands, &packet_json_buffer, &pixels, &scratch, 45);
     try std.testing.expectEqual(CanvasPresentationMode.gpu_packet, restored.mode);
     try std.testing.expectEqual(@as(usize, 3), harness.null_platform.gpu_surface_image_upload_count);
     try std.testing.expectEqualDeep([4]u8{ 0, 0, 255, 255 }, harness.null_platform.gpuSurfaceImage(9).?.sample_rgba);
@@ -918,7 +933,7 @@ test "runtime re-registration and unregister drive the image upload side-channel
     try std.testing.expect(harness.runtime.unregisterCanvasImage(9));
     try std.testing.expectEqual(@as(usize, 2), harness.null_platform.gpu_surface_image_remove_count);
     try std.testing.expect(harness.null_platform.gpuSurfaceImage(9) == null);
-    const after = try present.frame(harness, &gpu_commands, &packet_json_buffer, &pixels, &scratch, 44);
+    const after = try present.frame(harness, &gpu_commands, &packet_json_buffer, &pixels, &scratch, 46);
     try std.testing.expectEqual(CanvasPresentationMode.gpu_packet, after.mode);
     try std.testing.expectEqual(@as(usize, 3), harness.null_platform.gpu_surface_image_upload_count);
 

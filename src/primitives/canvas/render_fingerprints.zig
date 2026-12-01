@@ -53,11 +53,8 @@ pub fn renderImageFingerprintForResource(image_id: ImageId, image: ?ReferenceIma
     var hash = renderImageFingerprint(image_id);
     hash = resourceHashUsize(hash, value.width);
     hash = resourceHashUsize(hash, value.height);
-    // A precomputed content fingerprint stands in for the pixel bytes:
-    // media-surface textures stamp one at adoption so the planner never
-    // re-hashes a full video frame per plan. Any content change changes
-    // the stamp, so upload/retain/evict keying is untouched; resources
-    // without one (every registered canvas image) hash bytes as always.
+    // Registered canvas images and adopted media textures already carry a
+    // content fingerprint. Caller-supplied resources may request a pixel hash.
     if (value.content_fingerprint != 0) {
         return resourceHashU64(hash, value.content_fingerprint);
     }

@@ -93,6 +93,26 @@ test "canvas image registry validates ids, dimensions, and capacity" {
     try std.testing.expectEqual(canvas_limits.max_registered_canvas_images, harness.runtime.registeredCanvasImageCount());
 }
 
+test "registered image fingerprints depend on dimensions and RGBA8 content" {
+    const harness = try startedGpuHarness(std.testing.allocator);
+    defer harness.destroy(std.testing.allocator);
+    var app_state: RegistryApp = .{};
+    try harness.start(app_state.app());
+    const runtime = &harness.runtime;
+
+    var pixels = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 255 };
+    try runtime.registerCanvasImage(1, 2, 1, &pixels);
+    const original = runtime.registeredCanvasImages()[0].content_fingerprint;
+    try std.testing.expect(original != 0);
+    try runtime.registerCanvasImage(2, 2, 1, &pixels);
+    try std.testing.expectEqual(original, runtime.registeredCanvasImages()[1].content_fingerprint);
+    try runtime.registerCanvasImage(1, 1, 2, &pixels);
+    try std.testing.expect(original != runtime.registeredCanvasImages()[0].content_fingerprint);
+    pixels[0] -= 1;
+    try runtime.registerCanvasImage(1, 2, 1, &pixels);
+    try std.testing.expect(original != runtime.registeredCanvasImages()[0].content_fingerprint);
+}
+
 test "registered images draw through the reference renderer screenshot" {
     const harness = try startedGpuHarness(std.testing.allocator);
     defer harness.destroy(std.testing.allocator);
@@ -516,6 +536,10 @@ test "unregister compacts by pointer swap: surviving pixels stay intact and vaca
     for (colors, 1..) |color, id| {
         try harness.runtime.registerCanvasImage(id, 1, 1, &color);
     }
+    var fingerprints: [colors.len]u64 = undefined;
+    for (harness.runtime.registeredCanvasImages()) |image| {
+        fingerprints[@intCast(image.id - 1)] = image.content_fingerprint;
+    }
     try std.testing.expectEqual(start_allocations + 4, counting.allocations);
 
     // Removing a middle id compacts the last entry into its slot; every
@@ -523,6 +547,9 @@ test "unregister compacts by pointer swap: surviving pixels stay intact and vaca
     try std.testing.expect(harness.runtime.unregisterCanvasImage(2));
     try std.testing.expectEqual(@as(usize, 3), harness.runtime.registeredCanvasImageCount());
     try std.testing.expect(registeredPixelsById(&harness.runtime, 2) == null);
+    for (harness.runtime.registeredCanvasImages()) |image| {
+        try std.testing.expectEqual(fingerprints[@intCast(image.id - 1)], image.content_fingerprint);
+    }
     try std.testing.expectEqualSlices(u8, &colors[0], registeredPixelsById(&harness.runtime, 1).?);
     try std.testing.expectEqualSlices(u8, &colors[2], registeredPixelsById(&harness.runtime, 3).?);
     try std.testing.expectEqualSlices(u8, &colors[3], registeredPixelsById(&harness.runtime, 4).?);

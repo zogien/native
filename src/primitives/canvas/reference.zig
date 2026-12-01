@@ -90,12 +90,9 @@ pub const ReferenceImage = struct {
     width: usize,
     height: usize,
     pixels: []const u8,
-    /// Precomputed content fingerprint for the GPU cache planner
-    /// (`renderImageFingerprintForResource` uses it when nonzero instead
-    /// of hashing `pixels` at plan time). Media-surface textures set it
-    /// at adoption so a 60 fps producer never pays a full-buffer hash
-    /// per planned frame; 0 — every registered canvas image — keeps the
-    /// classic hash-the-bytes keying byte-identically.
+    /// Content fingerprint for the GPU planner and reference scale cache.
+    /// Registered canvas images carry it from registration and media-surface
+    /// textures from adoption. Zero requests a hash of the supplied pixels.
     content_fingerprint: u64 = 0,
     /// PRESENTATION-ONLY resource: composited by live GPU/packet hosts,
     /// invisible to the deterministic reference renderer (see the

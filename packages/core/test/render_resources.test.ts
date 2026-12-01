@@ -33,6 +33,35 @@ test("image stamped resources omit pixel reads and capacity failures retain all 
     if (capacity > 0) assert.equal(out.getBigUint64(100, true), hash([text("image_texture"), request.slice(48, 56), request.slice(184, 208)]));
   }
 });
+test("one window-policy call plans a full gallery of fingerprinted images", () => {
+  const count = 16, stride = 48;
+  const refs = 32 + count * stride;
+  const request = new Uint8Array(refs + count * stride);
+  const input = new DataView(request.buffer);
+  request.set([64, 1, 0, 5]);
+  input.setUint32(4, count, true); // draws
+  input.setUint32(8, count, true); // output capacity
+  input.setUint32(12, count, true); // resources
+  input.setUint32(16, request.length, true);
+  for (let i = 0; i < count; i++) {
+    const draw = 32 + i * stride, resource = refs + i * stride, id = BigInt(i + 1);
+    input.setUint32(draw, i, true);
+    input.setBigUint64(draw + 16, id, true);
+    input.setBigUint64(resource, id, true);
+    input.setBigUint64(resource + 8, 442n, true);
+    input.setBigUint64(resource + 16, 590n, true);
+    input.setBigUint64(resource + 24, 0x123456789abcdef0n + id, true);
+    input.setUint32(resource + 32, 442 * 590 * 4, true);
+  }
+  const result = new DataView(policy(request).buffer);
+  assert.equal(result.getUint32(0, true), count);
+  assert.equal(result.getUint32(4, true), 0); // complete without a pixel window
+  for (let i = 0; i < count; i++) {
+    const resource = refs + i * stride;
+    assert.equal(result.getBigUint64(32 + i * 80 + 68, true),
+      hash([text("image_texture"), request.slice(resource, resource + 32)]));
+  }
+});
 function commandPacket(mode: number, capacity = 1): Uint8Array {
   const bytes = new Uint8Array(196), w = new DataView(bytes.buffer); bytes.set([64, 1, mode, 5]); w.setUint32(4, 1, true); w.setUint32(8, capacity, true); w.setUint32(16, bytes.length, true);
   w.setUint32(36, 14, true); w.setBigUint64(40, 0xffffffffffffffffn, true); w.setUint32(48, 1, true); w.setBigUint64(56, 0xf123456789abcdefn, true);

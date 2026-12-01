@@ -20,8 +20,8 @@
 //! actions at present time; `removeGpuSurfaceImage` at unregister) —
 //! packets carry only id + fingerprint references, so registered images
 //! never inflate packet JSON past its transport bound. Re-registering an
-//! id replaces its pixels: the content fingerprint changes, so caches
-//! re-upload without any explicit invalidation call.
+//! id with different dimensions or pixels changes its content fingerprint
+//! and triggers a re-upload.
 //!
 //! Capacities follow `canvas_limits`: `max_registered_canvas_images`
 //! slots of the runtime-frozen image budget (the 1 MiB default through
@@ -48,7 +48,20 @@ pub const CanvasImageEntry = struct {
     width: usize = 0,
     height: usize = 0,
     byte_len: usize = 0,
+    content_fingerprint: u64 = 0,
 };
+
+/// Hash the decoded geometry and pixels once, independent of image id.
+pub fn canvasImageContentFingerprint(width: usize, height: usize, rgba8: []const u8) u64 {
+    var hasher = std.hash.Wyhash.init(0x63616e766173); // "canvas"
+    var dimensions: [16]u8 = undefined;
+    std.mem.writeInt(u64, dimensions[0..8], width, .little);
+    std.mem.writeInt(u64, dimensions[8..16], height, .little);
+    hasher.update(&dimensions);
+    hasher.update(rgba8);
+    const value = hasher.final();
+    return if (value == 0) 1 else value;
+}
 
 /// Geometry of the pixels committed to a registry slot.
 pub const RegisteredCanvasImage = effects_mod.RegisteredImage;
@@ -79,8 +92,9 @@ pub fn RuntimeCanvasImages(comptime Runtime: type) type {
         /// `width * height * 4` bytes. The runtime copies the pixels, so
         /// the caller's buffer is free when this returns. Every
         /// gpu_surface view repaints with the new image on its next
-        /// frame; replacing an id changes the content fingerprint, so
-        /// GPU-side caches re-upload without explicit invalidation.
+        /// frame. Registration fingerprints the dimensions and RGBA8 bytes
+        /// (image loads do this on the decode worker). Identical content
+        /// retains its GPU texture when registered again under the same id.
         /// Errors: `error.InvalidImageId` (id 0 is the "no image"
         /// sentinel), `error.InvalidImageDimensions` (zero/overflowing
         /// dimensions or a pixel slice that is not exactly
@@ -92,6 +106,13 @@ pub fn RuntimeCanvasImages(comptime Runtime: type) type {
         /// not be allocated; the registry is unchanged and the same
         /// registration can be retried once memory recovers).
         pub fn registerCanvasImage(self: *Runtime, id: canvas.ImageId, width: usize, height: usize, rgba8: []const u8) anyerror!void {
+            return registerPixels(self, id, .{ .width = width, .height = height, .rgba8 = rgba8 });
+        }
+
+        fn registerPixels(self: *Runtime, id: canvas.ImageId, image: platform.DecodedImage) anyerror!void {
+            const width = image.width;
+            const height = image.height;
+            const rgba8 = image.rgba8;
             const index = if (self.image_registry_policy) |policy| compiled: {
                 var scratch: [max_registered_canvas_images]registry_policy.Record = undefined;
                 const program = registry_policy.plan(policy, .register, registry_policy.imageRecords(self, &scratch), max_registered_canvas_images, .{ .id = id, .width = width, .height = height, .length = rgba8.len, .budget = self.max_image_pixel_bytes });
@@ -142,6 +163,10 @@ pub fn RuntimeCanvasImages(comptime Runtime: type) type {
                 .width = width,
                 .height = height,
                 .byte_len = byte_len,
+                .content_fingerprint = if (image.content_fingerprint != 0)
+                    image.content_fingerprint
+                else
+                    canvasImageContentFingerprint(width, height, rgba8),
             };
             if (index == self.canvas_image_count) self.canvas_image_count += 1;
             // No pixel push here: GPU packet hosts receive the bytes
@@ -208,7 +233,7 @@ pub fn RuntimeCanvasImages(comptime Runtime: type) type {
 
         fn storeDecoded(self: *Runtime, id: canvas.ImageId, decoded: platform.DecodedImage) !RegisteredCanvasImage {
             if (decoded.rgba8.len > self.max_image_pixel_bytes) return error.ImageTooLarge;
-            try registerCanvasImage(self, id, decoded.width, decoded.height, decoded.rgba8);
+            try registerPixels(self, id, decoded);
             return .{ .width = decoded.width, .height = decoded.height };
         }
 
@@ -272,6 +297,7 @@ pub fn RuntimeCanvasImages(comptime Runtime: type) type {
                     .width = entry.width,
                     .height = entry.height,
                     .pixels = self.canvas_image_pixels[index][0..entry.byte_len],
+                    .content_fingerprint = entry.content_fingerprint,
                 };
             }
             const media = runtime_media_surface.RuntimeMediaSurfaces(Runtime).adoptedMediaSurfaceTextures(
