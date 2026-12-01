@@ -267,6 +267,9 @@ pub fn setCredentialService(self: anytype, service: types.MobileCredentialServic
 /// beside the audio store so the platform-services bridge can reach it
 /// for the runtime's lifetime.
 pub const MobileImage = struct {
+    // A clear/rebind must wait for callbacks using the old C context.
+    // Decoders share the read lock for the lifetime of the upcall.
+    lock: std.Io.RwLock = .init,
     service: types.MobileImageService = .{},
     context: ?*anyopaque = null,
 };
@@ -291,6 +294,9 @@ fn MobileImageBridge(comptime Host: type) type {
 
         fn decodeImage(context: ?*anyopaque, bytes: []const u8, buffer: []u8, max_pixels: usize) anyerror!platform.DecodedImage {
             const image = &hostFromContext(context).image;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            image.lock.lockSharedUncancelable(io);
+            defer image.lock.unlockShared(io);
             const decode_fn = image.service.decode orelse return error.UnsupportedService;
             var width: usize = 0;
             var height: usize = 0;
@@ -323,7 +329,11 @@ pub fn setImageService(self: anytype, service: types.MobileImageService, context
     const Host = std.meta.Child(@TypeOf(self));
     const Bridge = MobileImageBridge(Host);
     const complete = service.complete();
-    self.image = .{ .service = service, .context = if (complete) context else null };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    self.image.lock.lockUncancelable(io);
+    defer self.image.lock.unlock(io);
+    self.image.service = service;
+    self.image.context = if (complete) context else null;
     const services = &self.embedded.runtime.options.platform.services;
     services.decode_image_fn = if (complete) Bridge.decodeImage else null;
 }

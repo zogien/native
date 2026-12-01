@@ -434,7 +434,7 @@ test "a full registry fails the load with registry_full, never silence" {
 
     test_path = "assets/one-too-many.png";
     try h.app_state.dispatch(&h.harness.runtime, 1, .start);
-    try h.app_state.effects.feedImageBytes(image_id, encoded);
+    try h.app_state.effects.feedImageBytes(image_id, "corrupt even when the table is full");
     try h.drainWakes();
     try std.testing.expectEqual(effects_mod.EffectImageOutcome.registry_full, h.app_state.model.last.?.outcome);
 }
@@ -709,6 +709,30 @@ test "an update that reloads the same id from its own terminal parks instead of 
     try std.testing.expectEqual(@as(usize, 0), h.app_state.model.rejected_count);
 }
 
+test "an image result callback can reuse the retired slot before the drain returns" {
+    var h = try Harness.create();
+    defer h.destroy();
+    const fx = &h.app_state.effects;
+    fx.executor = .fake;
+    fx.bindImages(h.harness.runtime.canvasImageRegistryBinding());
+
+    const Reload = struct {
+        var channel: *ImageEffects = undefined;
+        fn result(value: effects_mod.EffectImageResult) ImageMsg {
+            channel.loadImage(.{ .id = value.id, .path = "next.png", .on_result = ImageEffects.imageMsg(.result) });
+            return .{ .result = value };
+        }
+    };
+    Reload.channel = fx;
+    var buffer: [2048]u8 = undefined;
+    const png = encodePngFixture(&buffer, 3, 2);
+    fx.loadImage(.{ .id = image_id, .path = "first.png", .on_result = Reload.result });
+    try fx.feedImageBytes(image_id, png);
+    try std.testing.expectEqual(effects_mod.EffectImageOutcome.loaded, fx.takeMsg().?.result.outcome);
+    try fx.feedImageBytes(image_id, png);
+    try std.testing.expectEqual(effects_mod.EffectImageOutcome.loaded, fx.takeMsg().?.result.outcome);
+}
+
 test "an unrelated dispatch reloading the id inside the undelivered window rejects; the window ends at delivery" {
     var h = try Harness.create();
     defer h.destroy();
@@ -780,6 +804,107 @@ test "real executor loads a local file through decode and registration" {
     const registered = h.harness.runtime.registeredCanvasImage(image_id).?;
     try std.testing.expectEqual(@as(usize, 4), registered.width);
     try std.testing.expectEqual(@as(usize, 3), registered.height);
+}
+
+// A real source task with a controllable codec. Hold workers inside decode
+// until the loop checks their thread ids or cancels the occupancy.
+const WorkerCodec = struct {
+    var calls = std.atomic.Value(usize).init(0);
+    var on_loop = std.atomic.Value(bool).init(false);
+    var hold = std.atomic.Value(bool).init(false);
+    var loop_thread: std.Thread.Id = undefined;
+
+    fn install(h: *Harness) void {
+        calls.store(0, .monotonic);
+        on_loop.store(false, .monotonic);
+        hold.store(true, .release);
+        loop_thread = std.Thread.getCurrentId();
+        h.harness.runtime.options.platform.services.decode_image_fn = decode;
+    }
+
+    fn decode(_: ?*anyopaque, bytes: []const u8, scratch: []u8, max_pixels: usize) anyerror!@import("../platform/root.zig").DecodedImage {
+        const is_loop = std.Thread.getCurrentId() == loop_thread;
+        if (is_loop) on_loop.store(true, .release);
+        _ = calls.fetchAdd(1, .release);
+        // A regression to loop-thread decode must fail without deadlocking.
+        while (!is_loop and hold.load(.acquire)) std.Thread.yield() catch {};
+        try std.testing.expectEqualStrings("fixture", bytes);
+        try std.testing.expectEqual(canvas_limits.max_registered_canvas_image_pixel_bytes / 4, max_pixels);
+        try std.testing.expectEqual(max_pixels * 5, scratch.len);
+        scratch[0..4].* = .{ 19, 41, 255, 255 };
+        return .{ .width = 1, .height = 1, .rgba8 = scratch[0..4] };
+    }
+
+    fn waitForCall() !void {
+        for (0..2000) |_| {
+            if (calls.load(.acquire) > 0) return;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestTimedOut;
+    }
+};
+
+test "real image loads decode on workers and drain every occupied slot exactly once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "source", .data = "fixture" });
+    var h = try Harness.create();
+    defer h.destroy();
+    WorkerCodec.install(&h);
+    defer WorkerCodec.hold.store(false, .release);
+    const fx = &h.app_state.effects;
+    var path_buffer: [256]u8 = undefined;
+    test_path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/source", .{tmp.sub_path[0..]});
+    test_id = 1;
+    try h.app_state.dispatch(&h.harness.runtime, 1, .start);
+    for (1..effects_mod.max_effects) |i| {
+        fx.loadImage(.{ .id = i + 1, .path = test_path, .on_result = ImageEffects.imageMsg(.result) });
+    }
+    try WorkerCodec.waitForCall();
+    WorkerCodec.hold.store(false, .release);
+
+    // Wait for publication without draining. All decodes must already be
+    // complete before the first terminal is taken.
+    for (0..10000) |_| {
+        if (fx.queue_count.load(.acquire) == effects_mod.max_effects) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+    try std.testing.expectEqual(effects_mod.max_effects, WorkerCodec.calls.load(.acquire));
+    var seen = [_]bool{false} ** effects_mod.max_effects;
+    for (0..effects_mod.max_effects) |_| {
+        const result = (fx.takeMsg() orelse return error.MissingImageResult).result;
+        try std.testing.expectEqual(effects_mod.EffectImageOutcome.loaded, result.outcome);
+        try std.testing.expect(result.id >= 1 and result.id <= seen.len);
+        const index: usize = @intCast(result.id - 1);
+        try std.testing.expect(!seen[index]);
+        seen[index] = true;
+        try std.testing.expect(h.harness.runtime.registeredCanvasImage(result.id) != null);
+    }
+    try std.testing.expectEqual(effects_mod.max_effects, WorkerCodec.calls.load(.acquire));
+    try std.testing.expect(!WorkerCodec.on_loop.load(.acquire));
+    try std.testing.expect(fx.takeMsg() == null);
+}
+
+test "cancelling during decode discards pixels and releases worker scratch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "source", .data = "fixture" });
+    var h = try Harness.create();
+    defer h.destroy();
+    WorkerCodec.install(&h);
+    defer WorkerCodec.hold.store(false, .release);
+    const fx = &h.app_state.effects;
+    var path_buffer: [256]u8 = undefined;
+    test_path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/source", .{tmp.sub_path[0..]});
+    try h.app_state.dispatch(&h.harness.runtime, 1, .start);
+    try WorkerCodec.waitForCall();
+    fx.cancel(image_id);
+    WorkerCodec.hold.store(false, .release);
+    try waitForResult(&h, 1);
+    try std.testing.expectEqual(effects_mod.EffectImageOutcome.cancelled, h.app_state.model.last.?.outcome);
+    try std.testing.expect(h.harness.runtime.registeredCanvasImage(image_id) == null);
+    try std.testing.expect(fx.slots[0].image_scratch == null);
+    try std.testing.expect(!WorkerCodec.on_loop.load(.acquire));
 }
 
 test "real executor reports a missing local file with no url as not_found" {

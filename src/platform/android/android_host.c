@@ -53,8 +53,7 @@
 #define NATIVE_SDK_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, NATIVE_SDK_LOG_TAG, __VA_ARGS__)
 
 // Immutable per-registration state for credential worker callbacks. Unlike
-// presentation/audio/image upcalls, credential calls run off the activity
-// thread and teardown may deliberately detach a blocked worker. The runtime
+// image-load workers, blocked credential workers may outlive teardown. The runtime
 // therefore reports whether this context must be preserved process-lived.
 typedef struct native_sdk_credential_context {
     JavaVM *vm;
@@ -96,6 +95,7 @@ static struct {
     // Image decode upcall target, registered by nativeSetImageService: the
     // activity owns the platform codec (BitmapFactory on the Java side),
     // and the embed image service callback below calls back into it.
+    JavaVM *image_vm;
     jobject image_activity; // global ref while the image service is registered
     jmethodID image_decode_method;
 } host_state = {0};
@@ -638,16 +638,20 @@ JNIEXPORT void JNICALL Java_dev_native_1sdk_host_NativeSdkActivity_nativeSetAudi
 
 // ----------------------------------------------------------- credentials
 
-static JNIEnv *host_credential_env(native_sdk_credential_context_t *credential, int *attached) {
+static JNIEnv *host_thread_env(JavaVM *vm, int *attached) {
     *attached = 0;
-    if (!credential || !credential->vm || !credential->activity) return NULL;
+    if (!vm) return NULL;
     JNIEnv *env = NULL;
-    jint state = (*credential->vm)->GetEnv(credential->vm, (void **)&env, JNI_VERSION_1_6);
+    jint state = (*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6);
     if (state == JNI_OK) return env;
     if (state != JNI_EDETACHED ||
-        (*credential->vm)->AttachCurrentThread(credential->vm, &env, NULL) != JNI_OK) return NULL;
+        (*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return NULL;
     *attached = 1;
     return env;
+}
+
+static JNIEnv *host_credential_env(native_sdk_credential_context_t *credential, int *attached) {
+    return host_thread_env(credential && credential->activity ? credential->vm : NULL, attached);
 }
 
 static void host_credential_done(native_sdk_credential_context_t *credential, int attached) {
@@ -790,10 +794,8 @@ JNIEXPORT void JNICALL Java_dev_native_1sdk_host_NativeSdkActivity_nativeSetCred
 //
 // The embed image-decode service, bridged to the activity's Java-side
 // codec (android.graphics.BitmapFactory — see the image section in
-// NativeSdkActivity.java). The decode callback runs INSIDE runtime
-// dispatch on the main thread (a synchronous fx.registerImageBytes call),
-// so the upcall resolves the JNIEnv through the stored JavaVM exactly
-// like the text-measure and audio upcalls. The runtime's decode scratch
+// NativeSdkActivity.java). The calling thread may be a load worker or
+// the runtime loop. Attach workers for the duration of the JNI call. The
 // buffer crosses as a direct ByteBuffer so the Java side writes pixels
 // straight into it — no second pixel copy on the JNI seam.
 
@@ -806,36 +808,37 @@ static int host_image_decode(void *context, const uint8_t *bytes, uintptr_t byte
     if (out_width) *out_width = 0;
     if (out_height) *out_height = 0;
     if (!bytes || bytes_len == 0 || !pixels) return 0;
-    if (!host_state.vm || !host_state.image_activity || !host_state.image_decode_method) return 0;
-    JNIEnv *env = NULL;
-    if ((*host_state.vm)->GetEnv(host_state.vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK || !env) return 0;
+    if (!host_state.image_vm || !host_state.image_activity || !host_state.image_decode_method) return 0;
+    int attached;
+    JNIEnv *env = host_thread_env(host_state.image_vm, &attached);
+    if (!env) return 0;
+    jint result = 0;
     jbyteArray encoded = (*env)->NewByteArray(env, (jsize)bytes_len);
-    if (!encoded) return 0;
+    jobject buffer = NULL;
+    jlongArray dims = NULL;
+    if (!encoded) goto done;
     (*env)->SetByteArrayRegion(env, encoded, 0, (jsize)bytes_len, (const jbyte *)bytes);
-    jobject buffer = (*env)->NewDirectByteBuffer(env, pixels, (jlong)pixels_len);
-    if (!buffer) {
-        (*env)->DeleteLocalRef(env, encoded);
-        return 0;
-    }
-    jlongArray dims = (*env)->NewLongArray(env, 2);
-    if (!dims) {
-        (*env)->DeleteLocalRef(env, buffer);
-        (*env)->DeleteLocalRef(env, encoded);
-        return 0;
-    }
-    jint result = (*env)->CallIntMethod(env, host_state.image_activity, host_state.image_decode_method, encoded, buffer, (jlong)max_pixels, dims);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-        result = 0;
-    } else if (result == 1) {
+    if ((*env)->ExceptionCheck(env)) goto done;
+    buffer = (*env)->NewDirectByteBuffer(env, pixels, (jlong)pixels_len);
+    if (!buffer) goto done;
+    dims = (*env)->NewLongArray(env, 2);
+    if (!dims) goto done;
+    result = (*env)->CallIntMethod(env, host_state.image_activity, host_state.image_decode_method, encoded, buffer, (jlong)max_pixels, dims);
+    if (!(*env)->ExceptionCheck(env) && result == 1) {
         jlong values[2] = {0, 0};
         (*env)->GetLongArrayRegion(env, dims, 0, 2, values);
         if (out_width) *out_width = (uintptr_t)values[0];
         if (out_height) *out_height = (uintptr_t)values[1];
     }
-    (*env)->DeleteLocalRef(env, dims);
-    (*env)->DeleteLocalRef(env, buffer);
-    (*env)->DeleteLocalRef(env, encoded);
+done:
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        result = 0;
+    }
+    if (dims) (*env)->DeleteLocalRef(env, dims);
+    if (buffer) (*env)->DeleteLocalRef(env, buffer);
+    if (encoded) (*env)->DeleteLocalRef(env, encoded);
+    if (attached) (*host_state.image_vm)->DetachCurrentThread(host_state.image_vm);
     return (int)result;
 }
 
@@ -843,8 +846,12 @@ static int host_image_decode(void *context, const uint8_t *bytes, uintptr_t byte
 // Called before nativeStart, like the audio service, so a boot-effect
 // fx.registerImageBytes already decodes.
 JNIEXPORT void JNICALL Java_dev_native_1sdk_host_NativeSdkActivity_nativeSetImageService(JNIEnv *env, jobject self, jlong app) {
-    if ((*env)->GetJavaVM(env, &host_state.vm) != JNI_OK) return;
-    if (host_state.image_activity) (*env)->DeleteGlobalRef(env, host_state.image_activity);
+    if (host_state.image_activity) {
+        native_sdk_app_set_image_service((void *)app, NULL, NULL);
+        (*env)->DeleteGlobalRef(env, host_state.image_activity);
+    }
+    host_state.image_activity = NULL;
+    if ((*env)->GetJavaVM(env, &host_state.image_vm) != JNI_OK) return;
     host_state.image_activity = (*env)->NewGlobalRef(env, self);
     jclass cls = (*env)->GetObjectClass(env, self);
     host_state.image_decode_method = (*env)->GetMethodID(env, cls, "imageDecode", "([BLjava/nio/ByteBuffer;J[J)I");

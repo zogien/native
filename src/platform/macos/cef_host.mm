@@ -3430,7 +3430,7 @@ void native_sdk_appkit_register_bundled_fonts(void) {}
 
 /* Mirror of the AppKit host's decoder: ImageIO raster codecs plus NSImage's
  * system SVG rasterizer, with no host state, so both engines decode
- * identically. See appkit_host.h for the pixel-format and return-value
+ * identically, including concurrent calls from load workers. See appkit_host.h for the pixel-format and return-value
  * contract. */
 int native_sdk_appkit_decode_image(const uint8_t *bytes, size_t bytes_len, uint8_t *pixels, size_t pixels_len, size_t max_pixels, size_t *out_width, size_t *out_height) {
     if (out_width) *out_width = 0;

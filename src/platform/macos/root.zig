@@ -1355,6 +1355,11 @@ fn decodeImage(context: ?*anyopaque, bytes: []const u8, buffer: []u8, max_pixels
     };
 }
 
+/// Used by the host-linked codec test.
+pub fn testConcurrentImageDecode() !void {
+    try @import("../image_decode_test.zig").compareWorkers(decodeImage);
+}
+
 test "mac image decoder keeps ImageIO thumbnail rounding inside the pixel cap" {
     // The Objective-C probe is compiled and linked only for macOS test
     // artifacts (build.zig's target-gated image_fit_test.m source). Keep

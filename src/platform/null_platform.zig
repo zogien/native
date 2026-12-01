@@ -2925,7 +2925,7 @@ pub const NullPlatform = struct {
     fn decodeImage(context: ?*anyopaque, bytes: []const u8, buffer: []u8, max_pixels: usize) anyerror!types.DecodedImage {
         const self: *NullPlatform = @ptrCast(@alignCast(context.?));
         if (!self.image_decode) return error.UnsupportedService;
-        self.image_decode_count += 1;
+        _ = @atomicRmw(usize, &self.image_decode_count, .Add, 1, .monotonic);
         const decoded = canvas.png.decodeRgba8Fitted(bytes, buffer, max_pixels, types.max_decoded_image_dimension) catch |err| return switch (err) {
             error.PngPixelBufferTooSmall => error.ImageTooLarge,
             else => error.ImageDecodeFailed,

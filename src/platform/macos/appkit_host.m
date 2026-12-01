@@ -2942,6 +2942,7 @@ int native_sdk_appkit_measure_text_advances(uint64_t font_id, double size, const
     }
 }
 
+// Reentrant on any thread. All codec objects belong to this call.
 // Platform image decoder: CGImageSource (ImageIO) handles PNG, JPEG, and
 // every other raster codec the OS ships. AppKit's NSImage adds the system SVG
 // representation/rasterizer when ImageIO cannot create a CGImage directly —

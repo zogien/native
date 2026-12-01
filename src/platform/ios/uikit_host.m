@@ -89,10 +89,8 @@
 // host's `native_sdk_appkit_decode_image` byte for byte: CGImageSource
 // (ImageIO) decodes PNG, JPEG, and every other codec the OS ships into
 // straight-alpha RGBA8, so `fx.registerImageBytes` registers real pixels
-// (album covers, fetched avatars) instead of declining. Decoding is
-// synchronous inside the registration call and the runtime copies the
-// pixels into its bounded image registry once — frames then reference the
-// registered pixels by id, never re-decoding.
+// (album covers, fetched avatars). Runtime image loads call the same codec
+// on their worker. The loop copies the pixels into the image registry.
 
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
@@ -948,6 +946,7 @@ static int NativeSdkAudioServiceSetVolume(void *context, double volume) {
 
 // ---------------------------------------------------------------- image decode
 //
+// Concurrent loads each own their ImageIO objects and bitmap context.
 // The platform image decoder registered through
 // native_sdk_app_set_image_service: CGImageSource (ImageIO) handles PNG,
 // JPEG, and every other codec the OS ships — the toolkit bundles none.

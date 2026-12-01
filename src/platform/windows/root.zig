@@ -1006,6 +1006,11 @@ fn decodeImage(context: ?*anyopaque, bytes: []const u8, buffer: []u8, max_pixels
     };
 }
 
+/// Used by the host-linked codec test.
+pub fn testConcurrentImageDecode() !void {
+    try @import("../image_decode_test.zig").compareWorkers(decodeImage);
+}
+
 fn titlebarStyleInt(style: platform_mod.WindowTitlebarStyle) c_int {
     return switch (style) {
         .standard => 0,

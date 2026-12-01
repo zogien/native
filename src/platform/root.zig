@@ -225,6 +225,7 @@ pub const GpuSurfacePixels = types.GpuSurfacePixels;
 pub const GpuSurfacePacket = types.GpuSurfacePacket;
 pub const GpuSurfaceImagePixels = types.GpuSurfaceImagePixels;
 pub const GpuSurfaceFontData = types.GpuSurfaceFontData;
+pub const ImageDecoder = types.ImageDecoder;
 pub const DecodedImage = types.DecodedImage;
 pub const WidgetAccessibilityRole = types.WidgetAccessibilityRole;
 pub const WidgetAccessibilityActions = types.WidgetAccessibilityActions;
