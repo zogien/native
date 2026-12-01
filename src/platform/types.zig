@@ -4128,6 +4128,9 @@ pub const DecodedImage = struct {
     width: usize,
     height: usize,
     rgba8: []const u8,
+    /// Filled by the image-load worker after decode. Codecs leave this
+    /// zero so synchronous registration fingerprints the decoded pixels.
+    content_fingerprint: u64 = 0,
 };
 
 pub const Platform = struct {

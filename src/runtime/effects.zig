@@ -71,6 +71,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const canvas = @import("canvas");
 const canvas_limits = @import("canvas_limits.zig");
+const canvas_images = @import("canvas_images.zig");
 const platform = @import("../platform/root.zig");
 const runtime_clock = @import("clock.zig");
 const process_job = @import("process_job.zig");
@@ -17845,7 +17846,13 @@ pub fn Effects(comptime Msg: type) type {
         fn decodeImageLoad(slot: *Slot) void {
             const scratch = slot.image_scratch orelse return;
             if (slot.cancel_requested.load(.acquire)) return;
-            slot.image_decoded = slot.image_decoder.decode(slot.fetch_buffer.?[0..slot.body_len], scratch, slot.image_max_pixels);
+            var image = slot.image_decoder.decode(slot.fetch_buffer.?[0..slot.body_len], scratch, slot.image_max_pixels) catch |err| {
+                slot.image_decoded = err;
+                return;
+            };
+            if (slot.cancel_requested.load(.acquire)) return;
+            image.content_fingerprint = canvas_images.canvasImageContentFingerprint(image.width, image.height, image.rgba8);
+            slot.image_decoded = image;
         }
 
         /// The source cascade, the `playAudio` resolution order made
