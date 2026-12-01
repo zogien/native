@@ -883,6 +883,8 @@ fn runNull(app: native_sdk.App, options: RunOptions, init: std.process.Init) !vo
         fanout_sink = .{ .sinks = &fanout_sinks };
         runtime_trace_sink = fanout_sink.sink();
     }
+    // Declared before the runtime, so it closes after the runtime's last record.
+    defer if (log_setup != null) file_trace_sink.deinit();
     var filtered_trace_sink: FilteredTraceSink = .{ .child = runtime_trace_sink };
     runtime_trace_sink = filtered_trace_sink.sink();
     var shortcut_storage: ShortcutStorage = .{};
@@ -958,6 +960,8 @@ fn runMacos(app: native_sdk.App, options: RunOptions, init: std.process.Init) !v
         fanout_sink = .{ .sinks = &fanout_sinks };
         runtime_trace_sink = fanout_sink.sink();
     }
+    // Declared before the runtime, so it closes after the runtime's last record.
+    defer if (log_setup != null) file_trace_sink.deinit();
     var filtered_trace_sink: FilteredTraceSink = .{ .child = runtime_trace_sink };
     runtime_trace_sink = filtered_trace_sink.sink();
     var shortcut_storage: ShortcutStorage = .{};
@@ -1030,6 +1034,8 @@ fn runLinux(app: native_sdk.App, options: RunOptions, init: std.process.Init) !v
         fanout_sink = .{ .sinks = &fanout_sinks };
         runtime_trace_sink = fanout_sink.sink();
     }
+    // Declared before the runtime, so it closes after the runtime's last record.
+    defer if (log_setup != null) file_trace_sink.deinit();
     var filtered_trace_sink: FilteredTraceSink = .{ .child = runtime_trace_sink };
     runtime_trace_sink = filtered_trace_sink.sink();
     var shortcut_storage: ShortcutStorage = .{};
@@ -1113,6 +1119,8 @@ fn runWindows(app: native_sdk.App, options: RunOptions, init: std.process.Init) 
         fanout_sink = .{ .sinks = &fanout_sinks };
         runtime_trace_sink = fanout_sink.sink();
     }
+    // Declared before the runtime, so it closes after the runtime's last record.
+    defer if (log_setup != null) file_trace_sink.deinit();
     var filtered_trace_sink: FilteredTraceSink = .{ .child = runtime_trace_sink };
     runtime_trace_sink = filtered_trace_sink.sink();
     var shortcut_storage: ShortcutStorage = .{};

@@ -76,6 +76,8 @@ Trace records are routed through sinks. Native SDK provides three:
 var file_sink = native_sdk.debug.FileTraceSink.init(io, log_dir, log_file, .json_lines);
 ```
 
+The sink keeps the file open between records, so logging every event stays cheap. A log file deleted while the app runs is recreated by the next record; one moved away, to the Trash for example, keeps receiving records until the app restarts. Call `deinit` to close the file early; otherwise it stays open until the process exits.
+
 **FanoutTraceSink** -- broadcasts to multiple child sinks (e.g. stdout + file):
 
 ```zig
