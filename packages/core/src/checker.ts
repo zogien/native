@@ -513,8 +513,17 @@ export class SubsetChecker {
     this.checkStatusItemsHelper();
     this.checkWindowsHelper();
     this.checkWebPanesHelper();
+    const token = this.entryExportedFunction("webViewReloadToken");
+    if (token) {
+      const types = token.parameters.map(p => p.type && this.table.resolveTypeNode(p.type));
+      const result = token.type && this.table.resolveTypeNode(token.type);
+      if (!this.table.modelHelperDecls().some(h => h.decl === token) || types.length !== 3 ||
+          types[1]?.k !== "number" || types[2]?.k !== "bytes" || result?.k !== "number")
+        this.report("NS1033", "Declare webViewReloadToken(model: Model, windowId: number, label: Uint8Array): number.", token);
+    }
     this.checkLayoutTweensHelper();
     this.checkCanvasHelpers();
+    this.checkWebViewProcessGoneChannel();
     this.checkBootImageHelper();
     this.checkSliderStateHelper();
     this.checkViewUnbound();
@@ -1576,6 +1585,19 @@ export class SubsetChecker {
       this.report("NS1033", "`layoutTweens` must be a single-Model helper returning `readonly LayoutTween[]`; import the descriptor from `@native-sdk/core/events`.", decl.type ?? decl);
   }
 
+  private checkWebViewProcessGoneChannel(): void {
+    const decl = this.entryExportedFunction("webViewProcessGoneMsg");
+    if (!decl) return;
+    const input = decl.parameters[0]?.type;
+    const record = input && this.table.resolveTypeNode(input);
+    const result = decl.type && this.table.resolveTypeNode(decl.type);
+    if (decl.parameters.length !== 1 || record?.k !== "struct" || record.name !== "WebViewProcessGoneEvent" ||
+        this.table.structs.get(record.name)?.decl.getSourceFile().fileName !== path.join(path.dirname(sdkCoreModulePath), "events.ts") ||
+        result?.k !== "optional" || result.inner.k !== "union" || result.inner.name !== "Msg") {
+      this.report("NS1033", "Declare webViewProcessGoneMsg(event: WebViewProcessGoneEvent): Msg | null using the record from @native-sdk/core/events.", decl);
+    }
+  }
+
   private checkBootImageHelper(): void {
     const decl = this.entryExportedFunction("bootImageMsg");
     if (decl === null) return;
@@ -2162,7 +2184,7 @@ export class SubsetChecker {
   /// entry points, but the exports themselves live in the entry module.
   private static readonly entryOnlyExports = new Set([
     "update", "initialModel", "subscriptions", "migrate",
-    "commandMsg", "keyMsg", "frameMsg", "pinchMsg", "dropMsg", "appearanceMsg", "chromeMsg", "envMsgs", "themePack", "themeState", "tokenOverrides", "statusItem", "statusItems", "windows", "webPanes", "layoutTweens", "canvasIcons", "canvasChrome", "canvasChromeSuffix", "canvasAnimations", "canvasFrameMsg", "bootImageMsg", "sliderStateMsg",
+    "commandMsg", "keyMsg", "frameMsg", "pinchMsg", "dropMsg", "webViewProcessGoneMsg", "appearanceMsg", "chromeMsg", "envMsgs", "themePack", "themeState", "tokenOverrides", "statusItem", "statusItems", "windows", "webPanes", "webViewReloadToken", "layoutTweens", "canvasIcons", "canvasChrome", "canvasChromeSuffix", "canvasAnimations", "canvasFrameMsg", "bootImageMsg", "sliderStateMsg",
     "viewUnbound", "modelUnbound", "msgUnbound",
   ]);
 

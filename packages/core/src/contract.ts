@@ -465,6 +465,7 @@ class ContractEmitter {
     if (helperNames.includes("statusItem") && !model.includes("statusItem")) model.push("statusItem");
     if (helperNames.includes("statusItems") && !model.includes("statusItems")) model.push("statusItems");
     if (helperNames.includes("windows") && !model.includes("windows")) model.push("windows");
+    if (helperNames.includes("webViewReloadToken") && !model.includes("webViewReloadToken")) model.push("webViewReloadToken");
     if (helperNames.includes("webPanes") && !model.includes("webPanes")) model.push("webPanes");
     for (const name of ["canvasIcons", "canvasFrameMsg", "canvasChrome", "canvasChromeSuffix", "canvasAnimations", "bootImageMsg", "sliderStateMsg"]) {
       if (helperNames.includes(name) && !model.includes(name)) model.push(name);
@@ -618,6 +619,7 @@ class ContractEmitter {
     const hasFrame = this.entryExportedFunction("frameMsg") !== null;
     const hasKey = this.entryExportedFunction("keyMsg") !== null;
     const hasPinch = this.entryExportedFunction("pinchMsg") !== null;
+    const hasProcessGone = this.entryExportedFunction("webViewProcessGoneMsg") !== null;
     const hasDrop = this.entryExportedFunction("dropMsg") !== null;
     const envMsgs = this.envMsgEntries()
       .map((e) => `{"env": ${js(e.env)}, "msg": ${js(e.msg)}}`)
@@ -647,6 +649,7 @@ class ContractEmitter {
     if (hasKey) abiExports += ', "key_msg"';
     if (hasPinch) abiExports += ', "pinch_msg"';
     if (hasDrop) abiExports += ', "drop_msg"';
+    if (hasProcessGone) abiExports += ', "webview_process_gone_msg"';
 
     const typesJson =
       `{\n    "structs": [\n      ${structs}\n    ],\n` +
@@ -710,6 +713,7 @@ class ContractEmitter {
       `    "frame_msg": ${boolJson(hasFrame)},\n` +
       `    "key_msg": ${boolJson(hasKey)},\n` +
       `    "pinch_msg": ${boolJson(hasPinch)},\n` +
+      (hasProcessGone ? '    "webview_process_gone_msg": true,\n' : "") +
       `    "drop_msg": ${boolJson(hasDrop)},\n` +
       `    "appearance_msg": ${appearance},\n` +
       `    "chrome_msg": ${chrome},\n` +

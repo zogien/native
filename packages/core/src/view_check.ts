@@ -72,7 +72,7 @@ function locate(message: string, importRoot: string): string {
 /// checker's entry-only export set by test/view_check.test.ts.
 export const entryChannelExports: ReadonlySet<string> = new Set([
   "update", "initialModel", "subscriptions", "migrate",
-  "commandMsg", "keyMsg", "frameMsg", "pinchMsg", "dropMsg", "appearanceMsg", "chromeMsg", "envMsgs", "themePack", "themeState", "tokenOverrides", "statusItem", "statusItems", "windows", "webPanes", "layoutTweens", "canvasIcons", "canvasChrome", "canvasChromeSuffix", "canvasAnimations", "canvasFrameMsg", "bootImageMsg", "sliderStateMsg",
+  "commandMsg", "keyMsg", "frameMsg", "pinchMsg", "dropMsg", "webViewProcessGoneMsg", "appearanceMsg", "chromeMsg", "envMsgs", "themePack", "themeState", "tokenOverrides", "statusItem", "statusItems", "windows", "webPanes", "webViewReloadToken", "layoutTweens", "canvasIcons", "canvasChrome", "canvasChromeSuffix", "canvasAnimations", "canvasFrameMsg", "bootImageMsg", "sliderStateMsg",
   "viewUnbound", "modelUnbound", "msgUnbound",
 ]);
 

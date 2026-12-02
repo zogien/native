@@ -479,3 +479,12 @@ test("Model-first host frame channels stay outside the generic helper surface", 
   assert.ok(!slots.includes("Model.count") && !slots.includes("Msg.resize"));
   assert.ok(!slots.includes("helpers.query.amount") && !slots.includes("helpers.query.return"));
 });
+
+test("a process-gone channel is present in the contract even when it returns null", () => {
+  const doc = contractOf(smallCore + `
+import type { WebViewProcessGoneEvent } from "@native-sdk/core/events";
+export function webViewProcessGoneMsg(event: WebViewProcessGoneEvent): Msg | null { return null; }
+`);
+  assert.equal((doc.channels as Record<string, boolean>).webview_process_gone_msg, true);
+  assert.ok((doc.abi as {exports: string[]}).exports.includes("webview_process_gone_msg"));
+});

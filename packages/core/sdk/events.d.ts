@@ -369,6 +369,13 @@ export interface FileDropPoint {
     readonly x: number;
     readonly y: number;
 }
+export interface WebViewProcessGoneEvent {
+    windowId: number;
+    label: string;
+    process: string;
+    reason: string;
+    platformCode: number | null;
+}
 export interface FileDropEvent {
     readonly windowId: number;
     readonly viewLabel: string;

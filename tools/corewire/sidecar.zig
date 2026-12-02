@@ -216,6 +216,7 @@ pub const Channels = struct {
     key_msg: bool,
     pinch_msg: bool,
     drop_msg: bool,
+    webview_process_gone_msg: bool = false,
     appearance_msg: ?[]const u8,
     chrome_msg: ?[]const u8,
     env_msgs: []const EnvMsg,
@@ -314,6 +315,7 @@ pub const conditional_exports = [_][]const u8{
     "key_msg",
     "pinch_msg",
     "drop_msg",
+    "webview_process_gone_msg",
     // Native SDK's opt-in compiled-view extension, after function channels.
     "native_view",
     "native_window_view",

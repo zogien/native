@@ -1997,3 +1997,10 @@ export function layoutTweens(model: Model): readonly LayoutTween[] {
   const parameter = checkOnly(source.replace("layoutTweens(model: Model)", "layoutTweens(model: Model, extra: number)"));
   assert.ok(ruleIds(parameter).includes("NS1033"));
 });
+
+test("NS1033 teaches the process-gone event and reload token signatures", () => {
+  for (const hook of [
+    "export function webViewProcessGoneMsg(event: number): Msg | null { return null; }",
+    "export function webViewReloadToken(model: Model): number { return model.count; }",
+  ]) assert.ok(ruleIds(checkOnly(core + hook)).includes("NS1033"));
+});

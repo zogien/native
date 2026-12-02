@@ -115,6 +115,7 @@ class FacadeEmitter extends CodeWriter {
     if (c.frame_msg) values.push("frameMsg as nscfChanFrameMsg");
     if (c.key_msg) values.push("keyMsg as nscfChanKeyMsg");
     if (c.pinch_msg) values.push("pinchMsg as nscfChanPinchMsg");
+    if (c.webview_process_gone_msg) values.push("webViewProcessGoneMsg as nscfChanProcessGone");
     if (c.drop_msg) values.push("dropMsg as nscfChanDropMsg");
     for (const h of this.s.model_helpers) values.push(h.name + " as nscfH_" + h.name);
     this.raw("\nimport {\n"); for (const value of values) this.print("  {s},\n", [value]);
@@ -343,9 +344,10 @@ class FacadeEmitter extends CodeWriter {
     if (c.frame_msg) this.raw(this.s.abi.exports.includes("frame_msg_ns") ? text.frameEntryNs : text.frameEntry);
     if (c.key_msg) this.raw(text.keyEntry);
     if (c.pinch_msg) { this.needsPinchPhase = true; this.use("ascii_string"); this.raw(text.pinchEntry); this.needsMemberTrap = true; }
-    if (c.drop_msg) {
+    if (c.webview_process_gone_msg || c.drop_msg) {
       for (const id of ["read_f64", "read_u32", "read_bool", "read_bytes_body", "assert_consumed", "ascii_string"]) this.use(id);
-      this.raw(text.dropEntry);
+      if (c.webview_process_gone_msg) this.raw(text.webViewProcessGoneEntry);
+      if (c.drop_msg) this.raw(text.dropEntry);
     }
   }
   msgPayloadWriter(): void {

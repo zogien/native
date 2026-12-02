@@ -140,6 +140,7 @@ const signatures: Signature[] = [
   { suffix: "frame_msg_ns", name: "abi_frame_msg_ns", params: ["f64", "f64", "f64", "f64", "bytes", "bytes"] },
   { suffix: "key_msg", name: "abi_key_msg", params: ["bytes", "u8", "u8", "u8", "u8"] },
   { suffix: "pinch_msg", name: "abi_pinch_msg", params: ["f64", "bytes", "u32", "f64", "f64", "f64"] },
+  { suffix: "webview_process_gone_msg", name: "abi_webview_process_gone_msg", params: ["bytes"] },
   { suffix: "drop_msg", name: "abi_drop_msg", params: ["bytes"] },
   { suffix: "native_view", name: "native_view", params: [] },
   { suffix: "native_media_view", name: "native_media_view", params: ["bytes"] },
