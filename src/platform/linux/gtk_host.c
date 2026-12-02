@@ -179,6 +179,9 @@ typedef struct native_sdk_gtk_webview {
     int transparent;
     int bridge_enabled;
     WebKitUserContentManager *content_manager;
+    /* The URL the SDK last assigned (create or navigate): what a reload
+     * after a web process exit loads again. */
+    char *url;
 } native_sdk_gtk_webview_t;
 
 typedef struct native_sdk_gtk_native_view {
@@ -351,6 +354,11 @@ typedef struct native_sdk_gtk_window {
     char *asset_origin;
     char *bridge_origin;
     int spa_fallback;
+    /* The main WebView's last loaded source and its kind (0 inline HTML,
+     * 1 URL, 2 assets served from asset_origin/asset_entry), kept so a
+     * reload after a web process exit loads the same declaration. */
+    char *main_source;
+    int main_source_kind;
     /* The create-time origin, passed through: GTK 4 cannot place a
      * toplevel (the compositor owns positions), so frame events and the
      * placement cache carry back exactly what the window was created
@@ -659,10 +667,13 @@ static void native_sdk_clear_window_source(native_sdk_gtk_window_t *win) {
     free(win->asset_entry);
     free(win->asset_origin);
     free(win->bridge_origin);
+    free(win->main_source);
     win->asset_root = NULL;
     win->asset_entry = NULL;
     win->asset_origin = NULL;
     win->bridge_origin = NULL;
+    win->main_source = NULL;
+    win->main_source_kind = 0;
     win->spa_fallback = 0;
 }
 
@@ -1973,6 +1984,7 @@ static void native_sdk_clear_webview(native_sdk_gtk_window_t *win, native_sdk_gt
         gtk_overlay_remove_overlay(GTK_OVERLAY(win->stack_root), GTK_WIDGET(webview->web_view));
     }
     free(webview->label);
+    free(webview->url);
     memset(webview, 0, sizeof(*webview));
 }
 
@@ -3376,6 +3388,42 @@ static void native_sdk_watch_webview_pointer_focus(native_sdk_gtk_window_t *win,
  * frame/zoom/layer placement) ensure first, so webview-first apps behave
  * exactly as before while canvas-first apps never boot the out-of-process
  * WebKit stack (web + network helper processes) at all. */
+/* WebKitGTK never reloads after a crash, an exceeded memory limit or a
+ * termination by API (WebKitNavigationClient.cpp), and the view stays
+ * blank. Report the exit for the view; the runtime decides whether to
+ * reload it. */
+static void native_sdk_web_process_terminated(WebKitWebView *web_view, WebKitWebProcessTerminationReason reason, gpointer data) {
+    native_sdk_gtk_window_t *win = data;
+    if (!win || !win->host || win->host->did_shutdown) return;
+    const char *label = NULL;
+    if (win->web_view == web_view) {
+        label = "main";
+    } else {
+        for (int i = 0; i < win->webview_count; i++) {
+            if (win->webviews[i].web_view == web_view) {
+                label = win->webviews[i].label;
+                break;
+            }
+        }
+    }
+    if (!label) return;
+    int gone_reason = NATIVE_SDK_GTK_PROCESS_UNKNOWN;
+    switch (reason) {
+        case WEBKIT_WEB_PROCESS_CRASHED: gone_reason = NATIVE_SDK_GTK_PROCESS_CRASHED; break;
+        case WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT: gone_reason = NATIVE_SDK_GTK_PROCESS_OUT_OF_MEMORY; break;
+        case WEBKIT_WEB_PROCESS_TERMINATED_BY_API: gone_reason = NATIVE_SDK_GTK_PROCESS_KILLED; break;
+        default: break;
+    }
+    native_sdk_emit(win->host, (native_sdk_gtk_event_t){
+        .kind = NATIVE_SDK_GTK_EVENT_WEBVIEW_PROCESS_GONE,
+        .window_id = win->id,
+        .view_label = label,
+        .view_label_len = strlen(label),
+        .timestamp_ns = native_sdk_gpu_timestamp_ns(),
+        .process_gone_reason = gone_reason,
+    });
+}
+
 static WebKitWebView *native_sdk_ensure_main_webview(native_sdk_gtk_window_t *win) {
     if (!win) return NULL;
     if (win->web_view) return win->web_view;
@@ -3391,6 +3439,7 @@ static WebKitWebView *native_sdk_ensure_main_webview(native_sdk_gtk_window_t *wi
     native_sdk_register_zero_scheme(win->host, wv);
     native_sdk_setup_bridge(win);
     g_signal_connect(wv, "decide-policy", G_CALLBACK(on_decide_policy), win);
+    g_signal_connect(wv, "web-process-terminated", G_CALLBACK(native_sdk_web_process_terminated), win);
     native_sdk_watch_webview_pointer_focus(win, wv);
     if (win->window_drag_regions) native_sdk_install_webview_window_drag(win, wv);
 
@@ -4087,7 +4136,8 @@ void native_sdk_gtk_load_window_webview(native_sdk_gtk_host_t *host, uint64_t wi
         win->bridge_origin = native_sdk_strndup("zero://inline", strlen("zero://inline"));
         webkit_web_view_load_html(win->web_view, src, "zero://inline");
     }
-    free(src);
+    win->main_source = src;
+    win->main_source_kind = source_kind;
 #endif
 }
 
@@ -5155,8 +5205,9 @@ int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_i
     }
     native_sdk_reorder_overlays(win);
     g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_webview_decide_policy), win);
+    g_signal_connect(web_view, "web-process-terminated", G_CALLBACK(native_sdk_web_process_terminated), win);
+    webview->url = url_copy;
     webkit_web_view_load_uri(web_view, url_copy);
-    free(url_copy);
     return 1;
 #endif
 }
@@ -5219,10 +5270,49 @@ int native_sdk_gtk_navigate_webview(native_sdk_gtk_host_t *host, uint64_t window
         free(url_copy);
         return 0;
     }
+    free(webview->url);
+    webview->url = url_copy;
     webkit_web_view_load_uri(webview->web_view, url_copy);
     free(label_copy);
-    free(url_copy);
     return 1;
+#endif
+}
+
+int native_sdk_gtk_reload_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len) {
+#if !NATIVE_SDK_HAS_WEBKITGTK
+    (void)host;
+    (void)window_id;
+    (void)label;
+    (void)label_len;
+    return 0;
+#else
+    native_sdk_gtk_window_t *win = native_sdk_find_window(host, window_id);
+    if (!win || label_len == 0) return 0;
+    char *label_copy = native_sdk_strndup(label, label_len);
+    if (!label_copy) return 0;
+    int reloaded = 0;
+    if (strcmp(label_copy, "main") == 0) {
+        if (win->web_view && win->main_source) {
+            if (win->main_source_kind == 1) {
+                webkit_web_view_load_uri(win->web_view, win->main_source);
+            } else if (win->main_source_kind == 2 && win->asset_origin && win->asset_entry) {
+                char *uri = g_strdup_printf("%s/%s", win->asset_origin, win->asset_entry);
+                webkit_web_view_load_uri(win->web_view, uri);
+                g_free(uri);
+            } else {
+                webkit_web_view_load_html(win->web_view, win->main_source, "zero://inline");
+            }
+            reloaded = 1;
+        }
+    } else {
+        native_sdk_gtk_webview_t *webview = native_sdk_find_webview(win, label_copy);
+        if (webview && webview->web_view && webview->url) {
+            webkit_web_view_load_uri(webview->web_view, webview->url);
+            reloaded = 1;
+        }
+    }
+    free(label_copy);
+    return reloaded;
 #endif
 }
 
