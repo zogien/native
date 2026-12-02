@@ -132,7 +132,7 @@ System WebView stacks are implemented on macOS and Linux with layers, best-effor
 
 ## Engine process exits
 
-On macOS, WKWebView and Chromium report a renderer exit for each affected WebView. By default the runtime reloads the last source or URL assigned by the SDK. A second exit in the same view within 30 seconds of that attempt leaves it stopped. Other views have independent recovery intervals. The trace records the exit and the recovery decision.
+WKWebView and Chromium on macOS, WebView2 on Windows and WebKitGTK on Linux report an engine exit for each affected WebView. By default the runtime reloads the last source or URL assigned by the SDK. A second exit in the same view within 30 seconds of that attempt leaves it stopped. Other views have independent recovery intervals. The trace records the exit and the recovery decision.
 
 A TypeScript core can take over recovery by exporting this channel. Returning `null` leaves the view stopped.
 
@@ -145,8 +145,17 @@ export function webViewProcessGoneMsg(event: WebViewProcessGoneEvent): Msg | nul
 }
 ```
 
-The event identifies the view by `windowId` and `label`. Both macOS engines report `process` as `"content"`. WKWebView supplies `reason: "unknown"` and `platformCode: null`. Chromium supplies the termination reason and CEF's numeric error code.
+The event identifies the view by `windowId` and `label`. `process` is `"content"` when the page's renderer exited. It is `"browser"` when WebView2's browser process exited or failed to start; the other engines report only `"content"`.
+
+| Engine | `reason` | `platformCode` |
+| --- | --- | --- |
+| WKWebView | `"unknown"` | `null` |
+| Chromium (CEF) | Termination status | CEF's error code |
+| WebView2 | Failure reason | Process exit code; the HRESULT for `"launch_failed"` |
+| WebKitGTK | `"crashed"`, `"out_of_memory"` or `"killed"` | `null` |
+
+On Windows, every WebView in an app shares one WebView2 browser process. When it exits, each view reports its own event. Recovering a view starts a new browser process once the old one has released the profile folder. A WebView whose engine fails to start reports `"launch_failed"` and stays in place, so a reload can try again.
 
 To recover a pane, change its `webPanes(model)` descriptor's `reloadToken`. For a view outside that projection, including a window's main WebView, export `webViewReloadToken(model: Model, windowId: number, label: Uint8Array): number`. Return a nonnegative safe integer for each view. The first value establishes a baseline. Changing the value reloads that view's declared content.
 
-Zig `UiApp` takes over with `Options.on_webview_process_gone`. A raw `App` sets `handles_webview_process_gone = true` and handles `.webview_process_gone`. Use `runtime.reloadWindows(app)` for window sources or the navigation service for a named child. WebView2 and WebKitGTK support document-scoped bridge request IDs and do not yet emit process-exit events.
+Zig `UiApp` takes over with `Options.on_webview_process_gone`. A raw `App` sets `handles_webview_process_gone = true` and handles `.webview_process_gone`. Use `runtime.reloadWindows(app)` for window sources or the navigation service for a named child.
