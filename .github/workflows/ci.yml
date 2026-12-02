@@ -248,6 +248,11 @@ jobs:
       # that wakes the loop, frame requests coalesce, and wakes and app
       # timers keep arriving after the first window closes.
       - run: zig build test-windows-host-loop
+      # Engine process exits in the same host against a real WebView: a
+      # renderer crash and its reload, a browser exit and the relaunch that
+      # waits for the old browser to release the profile, and a failed
+      # launch that keeps the view for a later retry.
+      - run: zig build test-windows-webview-process
       # Session end against the same host, sent from a second process:
       # logoff and Restart Manager reach a tray-hidden window, run the
       # stop hook once, and unwind a dialog the app has open first.

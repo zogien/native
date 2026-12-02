@@ -48,6 +48,7 @@ const WindowsEventKind = enum(c_int) {
     /// A toast click: `command_name` carries the record token and
     /// `notification_activation` the click kind.
     notification_activation = 22,
+    webview_process_gone = 23,
 };
 
 const WindowsEvent = extern struct {
@@ -136,6 +137,13 @@ const WindowsEvent = extern struct {
     /// notification_activation: 0 for a click on the toast itself, 1 for
     /// its action button (`notification_records.Activation`).
     notification_activation: c_int,
+    /// webview_process_gone: `platform.WebViewProcess` and
+    /// `WebViewProcessGoneReason` values, and the exit code or HRESULT when
+    /// `has_process_code` is nonzero.
+    process_gone_process: c_int,
+    process_gone_reason: c_int,
+    has_process_code: c_int,
+    process_code: i64,
 };
 
 const WindowsCallback = *const fn (context: ?*anyopaque, event: *const WindowsEvent) callconv(.c) void;
@@ -200,6 +208,7 @@ extern fn native_sdk_windows_unregister_gpu_surface_font(host: *WindowsHost, id:
 extern fn native_sdk_windows_create_webview(host: *WindowsHost, window_id: u64, label: [*]const u8, label_len: usize, url: [*]const u8, url_len: usize, x: f64, y: f64, width: f64, height: f64, layer: c_int, transparent: c_int, bridge_enabled: c_int) c_int;
 extern fn native_sdk_windows_set_webview_frame(host: *WindowsHost, window_id: u64, label: [*]const u8, label_len: usize, x: f64, y: f64, width: f64, height: f64) c_int;
 extern fn native_sdk_windows_navigate_webview(host: *WindowsHost, window_id: u64, label: [*]const u8, label_len: usize, url: [*]const u8, url_len: usize) c_int;
+extern fn native_sdk_windows_reload_webview(host: *WindowsHost, window_id: u64, label: [*]const u8, label_len: usize) c_int;
 extern fn native_sdk_windows_set_webview_zoom(host: *WindowsHost, window_id: u64, label: [*]const u8, label_len: usize, zoom: f64) c_int;
 extern fn native_sdk_windows_set_webview_layer(host: *WindowsHost, window_id: u64, label: [*]const u8, label_len: usize, layer: c_int) c_int;
 extern fn native_sdk_windows_close_webview(host: *WindowsHost, window_id: u64, label: [*]const u8, label_len: usize) c_int;
@@ -513,6 +522,7 @@ pub const WindowsPlatform = struct {
                 .show_context_menu_fn = showContextMenu,
                 .create_webview_fn = createWebView,
                 .set_webview_frame_fn = setWebViewFrame,
+                .reload_webview_fn = reloadWebView,
                 .navigate_webview_fn = navigateWebView,
                 .set_webview_zoom_fn = setWebViewZoom,
                 .set_webview_layer_fn = setWebViewLayer,
@@ -726,6 +736,14 @@ fn windowsCallback(context: ?*anyopaque, event: *const WindowsEvent) callconv(.c
         .view_focused => state.emit(.{ .view_focused = .{
             .window_id = event.window_id,
             .label = event.view_label[0..event.view_label_len],
+        } }),
+        .webview_process_gone => state.emit(.{ .webview_process_gone = .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .process = @enumFromInt(event.process_gone_process),
+            .reason = @enumFromInt(event.process_gone_reason),
+            .platform_code = if (event.has_process_code != 0) event.process_code else null,
+            .timestamp_ns = event.timestamp_ns,
         } }),
         .shortcut => state.emit(.{ .shortcut = .{
             .id = event.shortcut_id[0..event.shortcut_id_len],
@@ -1579,6 +1597,12 @@ fn createWebView(context: ?*anyopaque, options: platform_mod.WebViewOptions) any
 fn setWebViewFrame(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8, frame: geometry.RectF) anyerror!void {
     const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
     if (native_sdk_windows_set_webview_frame(self.host, window_id, label.ptr, label.len, frame.x, frame.y, frame.width, frame.height) == 0) return error.WebViewNotFound;
+}
+
+fn reloadWebView(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8) anyerror!void {
+    const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
+    // A closed view has nothing to reload.
+    _ = native_sdk_windows_reload_webview(self.host, window_id, label.ptr, label.len);
 }
 
 fn navigateWebView(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8, url: []const u8) anyerror!void {

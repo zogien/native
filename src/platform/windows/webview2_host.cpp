@@ -179,7 +179,22 @@ enum EventKind {
     /* A toast click: command_name carries the toast's record token and
      * notification_activation the click kind (0 body, 1 action button). */
     kNotificationActivation = 22,
+    /* A WebView lost its engine process: view_label names the view, and
+     * the process_gone_* fields carry the platform.WebViewProcessGoneEvent
+     * payload. */
+    kWebViewProcessGone = 23,
 };
+
+/* Wire values shared with platform.WebViewProcess and
+ * platform.WebViewProcessGoneReason. */
+constexpr int kWebViewProcessContent = 0;
+constexpr int kWebViewProcessBrowser = 1;
+constexpr int kWebViewGoneCrashed = 0;
+constexpr int kWebViewGoneKilled = 1;
+constexpr int kWebViewGoneOutOfMemory = 2;
+constexpr int kWebViewGoneLaunchFailed = 3;
+constexpr int kWebViewGoneExited = 4;
+constexpr int kWebViewGoneUnknown = 5;
 
 constexpr uint32_t kShortcutModifierPrimary = 1u << 0;
 constexpr uint32_t kShortcutModifierCommand = 1u << 1;
@@ -330,6 +345,12 @@ struct WindowsEvent {
     /* kNotificationActivation: 0 for a click on the toast itself, 1 for
      * its action button. */
     int notification_activation;
+    /* kWebViewProcessGone: kWebViewProcess* and kWebViewGone* values, and
+     * the process exit code or HRESULT when has_process_code is nonzero. */
+    int process_gone_process;
+    int process_gone_reason;
+    int has_process_code;
+    int64_t process_code;
 };
 
 /* One context-menu entry crossing the C ABI (the same shape the macOS
@@ -537,7 +558,9 @@ struct DragRegionRect {
 
 struct ChildWebView {
     bool window_drag_script_ready = false;
-    uint64_t window_drag_generation = 0;
+    /* Changes with each WebView2 instance the view creates or relaunches.
+     * Callbacks capture it, so those from a replaced engine are ignored. */
+    uint64_t engine_generation = 0;
     uint64_t window_id = 1;
     HWND hwnd = nullptr;
     std::string label;
@@ -559,9 +582,28 @@ struct ChildWebView {
     bool bridge_enabled = false;
     bool window_drag_regions = false;
     bool frame_explicit = true;
+    /* Engine lifecycle. `creating` runs from createChildWebView until its
+     * controller arrives or creation fails. A view that is neither creating
+     * nor holding a controller has lost its engine: its browser process
+     * exited or creation failed. The HWND and the declarations above stay,
+     * so relaunchChildWebView can rebuild the view in place. */
+    bool creating = false;
+    /* Set once this view has been relaunched. Window-drag initialization
+     * failures stop the app only on a view's first creation. */
+    bool relaunched = false;
+    /* The current environment's browser process has exited and released
+     * the user data folder (ICoreWebView2Environment5::BrowserProcessExited).
+     * A replacement environment must not start before then. */
+    bool browser_released = false;
+    /* A reload or navigation arrived while the old browser process still
+     * held the user data folder; relaunch once it is released. */
+    bool relaunch_requested = false;
 #if NATIVE_SDK_HAS_WEBVIEW2
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
+    /* Held until the view is replaced or closed: the environment raises
+     * BrowserProcessExited only while someone keeps it alive. */
+    ComPtr<ICoreWebView2Environment> environment;
 #endif
 };
 
@@ -922,7 +964,11 @@ struct ShortcutMatch {
  * the callback queues one of these and the loop window delivers it on a
  * later turn (deliverWebViewEvents). */
 struct DeferredWebViewEvent {
-    enum class Kind { Bridge, Focus, Shortcut, OpenExternal };
+    /* ProcessGone reports an engine exit for one view; BrowserReleased
+     * records that the view's old browser process let go of the user data
+     * folder. Both name the view by key and engine generation, so a report
+     * about an engine the view has since replaced is dropped. */
+    enum class Kind { Bridge, Focus, Shortcut, OpenExternal, ProcessGone, BrowserReleased };
     Kind kind = Kind::Bridge;
     uint64_t window_id = 0;
     std::string view_key;
@@ -931,6 +977,12 @@ struct DeferredWebViewEvent {
     std::string origin;
     ShortcutMatch shortcut;
     std::wstring url;
+    uint64_t generation = 0;
+    int process = 0;
+    int reason = 0;
+    bool has_process_code = false;
+    int64_t process_code = 0;
+    uint64_t timestamp_ns = 0;
 };
 
 struct WindowIconPair {
@@ -940,7 +992,7 @@ struct WindowIconPair {
 
 struct Host {
     bool window_drag_initialization_failed = false;
-    uint64_t next_window_drag_generation = 1;
+    uint64_t next_engine_generation = 1;
     HINSTANCE instance = GetModuleHandleW(nullptr);
     std::string app_name;
     std::string window_title;
@@ -2174,8 +2226,40 @@ static void queueWebViewEvent(Host *host, DeferredWebViewEvent event) {
     host->webview_events_posted = target && PostMessageW(target, kDeliverWebViewEventsMessage, 0, 0);
 }
 
+static void loseChildWebViewEngine(ChildWebView &webview);
+static void relaunchChildWebView(Host *host, const std::string &key);
+
 static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
     switch (event.kind) {
+        case DeferredWebViewEvent::Kind::ProcessGone: {
+            /* An exit of an engine the view has since closed or replaced
+             * has nothing left to report. A browser exit closed the view's
+             * controller: drop it here, outside its callbacks, before the
+             * app hears of it and can ask for a reload. */
+            auto view = host->webviews.find(event.view_key);
+            if (view == host->webviews.end() || view->second.engine_generation != event.generation) return;
+            if (event.process == kWebViewProcessBrowser) loseChildWebViewEngine(view->second);
+            if (!host->callback) return;
+            WindowsEvent gone = {};
+            gone.kind = kWebViewProcessGone;
+            gone.window_id = event.window_id;
+            gone.view_label = event.label.c_str();
+            gone.view_label_len = event.label.size();
+            gone.timestamp_ns = event.timestamp_ns;
+            gone.process_gone_process = event.process;
+            gone.process_gone_reason = event.reason;
+            gone.has_process_code = event.has_process_code ? 1 : 0;
+            gone.process_code = event.process_code;
+            host->callback(host->callback_context, &gone);
+            return;
+        }
+        case DeferredWebViewEvent::Kind::BrowserReleased: {
+            auto view = host->webviews.find(event.view_key);
+            if (view == host->webviews.end() || view->second.engine_generation != event.generation) return;
+            view->second.browser_released = true;
+            if (view->second.relaunch_requested) relaunchChildWebView(host, event.view_key);
+            return;
+        }
         case DeferredWebViewEvent::Kind::Bridge: {
             /* Delivered even if the view closed after sending it: the
              * page sent the message while it was live, and a reply to a
@@ -5921,6 +6005,12 @@ template <> struct WebView2HandlerIid<ICoreWebView2WebResourceRequestedEventHand
 template <> struct WebView2HandlerIid<ICoreWebView2NavigationStartingEventHandler> {
     static const GUID &value() { return kNativeSdkIID_NavigationStartingHandler; }
 };
+template <> struct WebView2HandlerIid<ICoreWebView2ProcessFailedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2ProcessFailedEventHandler; }
+};
+template <> struct WebView2HandlerIid<ICoreWebView2BrowserProcessExitedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2BrowserProcessExitedEventHandler; }
+};
 
 /* Every handler interface above declares a two-argument Invoke; this
  * trait reads the argument types off the interface so the override below
@@ -6275,20 +6365,82 @@ static void cleanupPendingChildWebView(Host *host, const std::string &key) {
 
 static void failWindowDragInitialization(Host *host, const std::string &key, HRESULT result) {
     auto found = host->webviews.find(key);
-    if (found != host->webviews.end() && found->second.window_drag_regions) {
+    if (found != host->webviews.end() && found->second.window_drag_regions && !found->second.relaunched) {
         fprintf(stderr, "native-sdk: window-drag WebView initialization failed for %s (0x%08lx)\n",
             key.c_str(), static_cast<unsigned long>(result));
         host->window_drag_initialization_failed = true;
     }
 }
 
-static bool createChildWebView(Host *host, const std::string &key) {
-    auto factory = webView2Factory();
-    if (!factory) return false;
+/* The view's engine did not start: report launch_failed with the HRESULT
+ * and keep the view, so a reload can try again. A retry does not wait for
+ * BrowserProcessExited: a browser that never started, or one other views
+ * still use, never raises it. A failure caused by a browser that is still
+ * exiting can make the retry fail once more; the runtime's recovery
+ * interval bounds that. */
+static void failChildWebViewLaunch(Host *host, const std::string &key, HRESULT result) {
     auto found = host->webviews.find(key);
-    if (found == host->webviews.end() || !found->second.hwnd) return false;
+    if (found == host->webviews.end()) return;
+    ChildWebView &webview = found->second;
+    if (webview.controller) webview.controller->Close();
+    webview.controller.Reset();
+    webview.webview.Reset();
+    webview.environment.Reset();
+    webview.creating = false;
+    webview.window_drag_script_ready = false;
+    webview.browser_released = true;
+    DeferredWebViewEvent event;
+    event.kind = DeferredWebViewEvent::Kind::ProcessGone;
+    event.window_id = webview.window_id;
+    event.view_key = key;
+    event.label = webview.label;
+    event.generation = webview.engine_generation;
+    event.process = kWebViewProcessBrowser;
+    event.reason = kWebViewGoneLaunchFailed;
+    event.has_process_code = true;
+    event.process_code = static_cast<int64_t>(static_cast<uint32_t>(result));
+    event.timestamp_ns = gpuTimestampNs();
+    queueWebViewEvent(host, std::move(event));
+}
+
+/* Window-drag setup failed after the engine started. On a view's first
+ * creation this stops the app, as it always has. After a relaunch it is one
+ * more lost engine: report it like a failed launch and keep the view. */
+static void failWindowDragSetup(Host *host, const std::string &key, HRESULT result) {
+    auto found = host->webviews.find(key);
+    if (found != host->webviews.end() && found->second.relaunched) {
+        failChildWebViewLaunch(host, key, result);
+        return;
+    }
+    host->window_drag_initialization_failed = true;
+    cleanupPendingChildWebView(host, key);
+}
+
+static int webViewGoneReason(COREWEBVIEW2_PROCESS_FAILED_REASON reason) {
+    switch (reason) {
+        case COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED: return kWebViewGoneCrashed;
+        /* WebView2 ended the process itself, for a hang or on request. */
+        case COREWEBVIEW2_PROCESS_FAILED_REASON_UNRESPONSIVE:
+        case COREWEBVIEW2_PROCESS_FAILED_REASON_TERMINATED: return kWebViewGoneKilled;
+        case COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY: return kWebViewGoneOutOfMemory;
+        case COREWEBVIEW2_PROCESS_FAILED_REASON_LAUNCH_FAILED: return kWebViewGoneLaunchFailed;
+        /* The browser shut down because its user data folder was deleted. */
+        case COREWEBVIEW2_PROCESS_FAILED_REASON_PROFILE_DELETED: return kWebViewGoneExited;
+        default: return kWebViewGoneUnknown;
+    }
+}
+
+/* Start the view's engine. A failure returned here happened before any
+ * callback was queued; later failures arrive through failChildWebViewLaunch. */
+static HRESULT createChildWebView(Host *host, const std::string &key) {
+    auto factory = webView2Factory();
+    if (!factory) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    auto found = host->webviews.find(key);
+    if (found == host->webviews.end() || !found->second.hwnd) return E_INVALIDARG;
     HWND parent = found->second.hwnd;
-    const uint64_t generation = found->second.window_drag_generation;
+    const uint64_t generation = found->second.engine_generation;
+    found->second.creating = true;
+    found->second.browser_released = false;
     std::weak_ptr<HostLifetime> lifetime = host->lifetime;
     HRESULT hr = factory(nullptr, webViewUserDataFolder(host), nullptr, Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [host, key, parent, lifetime, generation](HRESULT result, ICoreWebView2Environment *environment) -> HRESULT {
@@ -6297,13 +6449,35 @@ static bool createChildWebView(Host *host, const std::string &key) {
             if (!token->alive) return S_OK;
             WebViewCallbackScope scope(host);
             auto found = host->webviews.find(key);
-            if (found == host->webviews.end() || found->second.hwnd != parent || found->second.window_drag_generation != generation || !IsWindow(parent)) return S_OK;
+            if (found == host->webviews.end() || found->second.hwnd != parent || found->second.engine_generation != generation || !IsWindow(parent)) return S_OK;
             if (FAILED(result) || !environment) {
                 failWindowDragInitialization(host, key, FAILED(result) ? result : E_FAIL);
-                cleanupPendingChildWebView(host, key);
+                failChildWebViewLaunch(host, key, FAILED(result) ? result : E_FAIL);
                 return result;
             }
             ComPtr<ICoreWebView2Environment> environment_ref = environment;
+            found->second.environment = environment_ref;
+            /* After a browser exit, a replacement environment may start
+             * only once the old browser process has released the user
+             * data folder. Without Environment5 the release cannot be
+             * observed, so a relaunch does not wait. */
+            ComPtr<ICoreWebView2Environment5> exit_source;
+            EventRegistrationToken browser_exit_token = {};
+            const bool observes_release =
+                SUCCEEDED(environment->QueryInterface(IID_ICoreWebView2Environment5, reinterpret_cast<void **>(exit_source.GetAddressOf()))) && exit_source &&
+                SUCCEEDED(exit_source->add_BrowserProcessExited(Callback<ICoreWebView2BrowserProcessExitedEventHandler>(
+                    [host, key, lifetime, generation](ICoreWebView2Environment *, ICoreWebView2BrowserProcessExitedEventArgs *) -> HRESULT {
+                        auto token = lifetime.lock();
+                        if (!token || !token->alive) return S_OK;
+                        WebViewCallbackScope scope(host);
+                        DeferredWebViewEvent event;
+                        event.kind = DeferredWebViewEvent::Kind::BrowserReleased;
+                        event.view_key = key;
+                        event.generation = generation;
+                        queueWebViewEvent(host, std::move(event));
+                        return S_OK;
+                    }).Get(), &browser_exit_token));
+            if (!observes_release) found->second.browser_released = true;
             HRESULT controller_request = environment->CreateCoreWebView2Controller(parent, Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
                 [host, key, lifetime, environment_ref, generation](HRESULT controller_result, ICoreWebView2Controller *controller) -> HRESULT {
                     auto token = lifetime.lock();
@@ -6317,22 +6491,60 @@ static bool createChildWebView(Host *host, const std::string &key) {
                     }
                     WebViewCallbackScope scope(host);
                     auto found = host->webviews.find(key);
-                    if (found == host->webviews.end() || found->second.window_drag_generation != generation) {
+                    if (found == host->webviews.end() || found->second.engine_generation != generation) {
                         if (controller) controller->Close();
                         return S_OK;
                     }
                     if (FAILED(controller_result) || !controller) {
                         failWindowDragInitialization(host, key, FAILED(controller_result) ? controller_result : E_FAIL);
-                        cleanupPendingChildWebView(host, key);
+                        failChildWebViewLaunch(host, key, FAILED(controller_result) ? controller_result : E_FAIL);
                         return FAILED(controller_result) ? controller_result : E_FAIL;
                     }
                     found->second.controller = controller;
                     HRESULT core_result = controller->get_CoreWebView2(&found->second.webview);
                     if (FAILED(core_result) || !found->second.webview) {
                         failWindowDragInitialization(host, key, FAILED(core_result) ? core_result : E_NOINTERFACE);
-                        cleanupPendingChildWebView(host, key);
+                        failChildWebViewLaunch(host, key, FAILED(core_result) ? core_result : E_NOINTERFACE);
                         return FAILED(core_result) ? core_result : E_NOINTERFACE;
                     }
+                    found->second.creating = false;
+                    /* Only the main document's engine matters here: GPU and
+                     * utility processes restart on their own, a subframe
+                     * renderer leaves the document alive, and a hung renderer
+                     * has not exited. */
+                    EventRegistrationToken process_token = {};
+                    found->second.webview->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
+                        [host, key, lifetime, generation](ICoreWebView2 *, ICoreWebView2ProcessFailedEventArgs *args) -> HRESULT {
+                            auto token = lifetime.lock();
+                            if (!token || !token->alive || !args) return S_OK;
+                            WebViewCallbackScope scope(host);
+                            auto failed = host->webviews.find(key);
+                            if (failed == host->webviews.end() || failed->second.engine_generation != generation) return S_OK;
+                            COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+                            if (FAILED(args->get_ProcessFailedKind(&kind))) return S_OK;
+                            if (kind != COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED && kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) return S_OK;
+                            DeferredWebViewEvent event;
+                            event.kind = DeferredWebViewEvent::Kind::ProcessGone;
+                            event.window_id = failed->second.window_id;
+                            event.view_key = key;
+                            event.label = failed->second.label;
+                            event.generation = generation;
+                            event.process = kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED ? kWebViewProcessBrowser : kWebViewProcessContent;
+                            event.reason = kWebViewGoneUnknown;
+                            event.timestamp_ns = gpuTimestampNs();
+                            ComPtr<ICoreWebView2ProcessFailedEventArgs2> details;
+                            if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs2, reinterpret_cast<void **>(details.GetAddressOf()))) && details) {
+                                COREWEBVIEW2_PROCESS_FAILED_REASON reason = COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
+                                if (SUCCEEDED(details->get_Reason(&reason))) event.reason = webViewGoneReason(reason);
+                                int exit_code = 0;
+                                if (SUCCEEDED(details->get_ExitCode(&exit_code))) {
+                                    event.has_process_code = true;
+                                    event.process_code = exit_code;
+                                }
+                            }
+                            queueWebViewEvent(host, std::move(event));
+                            return S_OK;
+                        }).Get(), &process_token);
                     RECT bounds = webViewRect(found->second);
                     controller->put_Bounds(bounds);
                     controller->put_ZoomFactor(found->second.zoom);
@@ -6367,14 +6579,13 @@ static bool createChildWebView(Host *host, const std::string &key) {
                             if (FAILED(drag_result) || !regions) {
                                 fprintf(stderr, "native-sdk: window-drag initialization failed for %s (0x%08lx)\n",
                                     key.c_str(), static_cast<unsigned long>(drag_result));
-                                host->window_drag_initialization_failed = true;
-                                cleanupPendingChildWebView(host, key);
+                                failWindowDragSetup(host, key, FAILED(drag_result) ? drag_result : E_NOINTERFACE);
                                 return FAILED(drag_result) ? drag_result : E_NOINTERFACE;
                             }
                             // Navigation waits for successful registration: document-start
                             // installation must include the very first document.
                             const std::wstring drag_script = widen(NATIVE_SDK_WINDOW_DRAG_SOURCE "(true);");
-                            const uint64_t drag_generation = found->second.window_drag_generation;
+                            const uint64_t drag_generation = found->second.engine_generation;
                             HRESULT script_result = found->second.webview->AddScriptToExecuteOnDocumentCreated(
                                 drag_script.c_str(), Callback<ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
                                     [host, key, lifetime, drag_generation](HRESULT result, LPCWSTR) -> HRESULT {
@@ -6383,11 +6594,10 @@ static bool createChildWebView(Host *host, const std::string &key) {
                                         if (!token->alive) return S_OK;
                                         WebViewCallbackScope scope(host);
                                         auto current = host->webviews.find(key);
-                                        if (current == host->webviews.end() || current->second.window_drag_generation != drag_generation) return S_OK;
+                                        if (current == host->webviews.end() || current->second.engine_generation != drag_generation) return S_OK;
                                         if (FAILED(result)) {
                                             fprintf(stderr, "native-sdk: window-drag script registration failed for %s\n", key.c_str());
-                                            host->window_drag_initialization_failed = true;
-                                            cleanupPendingChildWebView(host, key);
+                                            failWindowDragSetup(host, key, result);
                                         } else {
                                             current->second.window_drag_script_ready = true;
                                             loadWebViewSource(current->second);
@@ -6395,8 +6605,7 @@ static bool createChildWebView(Host *host, const std::string &key) {
                                         return S_OK;
                                     }).Get());
                             if (FAILED(script_result)) {
-                                host->window_drag_initialization_failed = true;
-                                cleanupPendingChildWebView(host, key);
+                                failWindowDragSetup(host, key, script_result);
                                 return script_result;
                             }
                         }
@@ -6518,13 +6727,69 @@ static bool createChildWebView(Host *host, const std::string &key) {
                 }).Get());
             if (FAILED(controller_request)) {
                 failWindowDragInitialization(host, key, controller_request);
-                cleanupPendingChildWebView(host, key);
+                failChildWebViewLaunch(host, key, controller_request);
             }
             return controller_request;
         }).Get());
-    return SUCCEEDED(hr);
+    if (FAILED(hr)) {
+        auto pending = host->webviews.find(key);
+        if (pending != host->webviews.end()) pending->second.creating = false;
+    }
+    return hr;
 }
 #endif
+
+/* A browser exit closed this view's controller (WebView2 closes every
+ * control of the environment). The HWND and the declarations stay. */
+static void loseChildWebViewEngine(ChildWebView &webview) {
+#if NATIVE_SDK_HAS_WEBVIEW2
+    webview.controller.Reset();
+    webview.webview.Reset();
+#endif
+    webview.creating = false;
+    webview.window_drag_script_ready = false;
+}
+
+/* Start a replacement engine for a view whose engine is gone. After a
+ * browser exit this waits until the old browser process has released the
+ * user data folder; deliverWebViewEvent resumes it on BrowserReleased. The
+ * new generation drops every later callback from the old engine. */
+static void relaunchChildWebView(Host *host, const std::string &key) {
+#if NATIVE_SDK_HAS_WEBVIEW2
+    auto found = host->webviews.find(key);
+    if (found == host->webviews.end() || !found->second.hwnd) return;
+    ChildWebView &webview = found->second;
+    if (webview.creating || webview.controller) return;
+    if (!webview.browser_released) {
+        webview.relaunch_requested = true;
+        return;
+    }
+    webview.relaunch_requested = false;
+    webview.relaunched = true;
+    webview.environment.Reset();
+    webview.engine_generation = host->next_engine_generation++;
+    const HRESULT started = createChildWebView(host, key);
+    if (FAILED(started)) failChildWebViewLaunch(host, key, started);
+#else
+    (void)host;
+    (void)key;
+#endif
+}
+
+/* Load the view's declared content, first starting a replacement engine
+ * when the old one is gone. A view whose engine is still starting loads
+ * its newest declarations when the controller arrives. */
+static void loadOrRelaunchChildWebView(Host *host, const std::string &key) {
+#if NATIVE_SDK_HAS_WEBVIEW2
+    auto found = host->webviews.find(key);
+    if (found == host->webviews.end()) return;
+    if (found->second.webview) loadWebViewSource(found->second);
+    else if (!found->second.creating) relaunchChildWebView(host, key);
+#else
+    (void)host;
+    (void)key;
+#endif
+}
 
 static void applyChildWebViewLayer(Host *host, uint64_t window_id, const std::string &label) {
     if (!host) return;
@@ -8399,7 +8664,7 @@ int native_sdk_windows_load_window_webview(Host *host, uint64_t window_id, const
 
         ChildWebView webview;
         webview.window_id = window_id;
-        webview.window_drag_generation = host->next_window_drag_generation++;
+        webview.engine_generation = host->next_engine_generation++;
         webview.hwnd = hwnd;
         webview.label = "main";
         webview.width = rect.right > rect.left ? (double)(rect.right - rect.left) : window->second.width;
@@ -8418,7 +8683,7 @@ int native_sdk_windows_load_window_webview(Host *host, uint64_t window_id, const
         webview.spa_fallback = spa_fallback != 0;
         host->webviews[key] = webview;
         found = host->webviews.find(key);
-        if (!createChildWebView(host, key)) {
+        if (FAILED(createChildWebView(host, key))) {
             DestroyWindow(hwnd);
             host->webviews.erase(key);
             return 0;
@@ -8434,7 +8699,7 @@ int native_sdk_windows_load_window_webview(Host *host, uint64_t window_id, const
     webview.asset_entry = slice(asset_entry, asset_entry_len);
     webview.asset_origin = slice(asset_origin, asset_origin_len);
     webview.spa_fallback = spa_fallback != 0;
-    loadWebViewSource(webview);
+    loadOrRelaunchChildWebView(host, key);
     emit(host, window->second, kWindowFrame);
     return 1;
 #endif
@@ -9937,7 +10202,7 @@ int native_sdk_windows_create_webview(Host *host, uint64_t window_id, const char
 
     ChildWebView webview;
     webview.window_id = window_id;
-    webview.window_drag_generation = host->next_window_drag_generation++;
+    webview.engine_generation = host->next_engine_generation++;
     webview.hwnd = hwnd;
     webview.label = label_string;
     webview.url = url_string;
@@ -9953,7 +10218,7 @@ int native_sdk_windows_create_webview(Host *host, uint64_t window_id, const char
     inheritAssetSourceForUrl(host, window_id, webview, url_string);
     host->webviews[key] = webview;
     applyChildWebViewLayer(host, window_id, label_string);
-    if (!createChildWebView(host, key)) {
+    if (FAILED(createChildWebView(host, key))) {
         DestroyWindow(hwnd);
         host->webviews.erase(key);
         syncTopResizeStrip(host, window_id);
@@ -10010,6 +10275,24 @@ int native_sdk_windows_navigate_webview(Host *host, uint64_t window_id, const ch
         return 1;
     }
     // WebView2 initializes asynchronously; keep the newest URL and apply it in the creation callback.
+    // A view whose engine is gone starts a replacement that loads it.
+    if (!found->second.creating) relaunchChildWebView(host, found->first);
+    return 1;
+#endif
+}
+
+int native_sdk_windows_reload_webview(Host *host, uint64_t window_id, const char *label, size_t label_len) {
+#if !NATIVE_SDK_HAS_WEBVIEW2
+    (void)host;
+    (void)window_id;
+    (void)label;
+    (void)label_len;
+    return 0;
+#else
+    if (!host || label_len == 0) return 0;
+    auto found = host->webviews.find(webViewKey(window_id, slice(label, label_len)));
+    if (found == host->webviews.end() || !found->second.hwnd) return 0;
+    loadOrRelaunchChildWebView(host, found->first);
     return 1;
 #endif
 }

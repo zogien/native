@@ -1,0 +1,223 @@
+/* Engine process exits in the Windows host, against a real (hidden)
+ * WebView. The production host is compiled in, so this drives the same
+ * code apps run:
+ *
+ *  1. A renderer crash reaches the app once, as a content exit with its
+ *     reason and exit code, and a reload brings the document back.
+ *  2. Ending the browser process reaches the app as a browser exit. The
+ *     controller is gone, and a reload waits for the old browser process to
+ *     release the user data folder before it relaunches the engine and
+ *     reloads the declared source.
+ *  3. An engine that cannot start (the runtime folder override names a
+ *     missing folder) reports launch_failed with the HRESULT and leaves
+ *     the view in place, and a later reload starts it.
+ *
+ * No app callback may run while a WebView2 callback is on the stack. A
+ * watchdog names the phase that stalled. */
+#include "webview2_host.cpp"
+
+namespace {
+
+template <> struct WebView2HandlerIid<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler> {
+    static const GUID &value() { return IID_ICoreWebView2CallDevToolsProtocolMethodCompletedHandler; }
+};
+
+enum Phase {
+    kPhaseFirstLoad,
+    kPhaseRendererExit,
+    kPhaseRendererReload,
+    kPhaseBrowserExit,
+    kPhaseRelaunch,
+    kPhaseSecondBrowserExit,
+    kPhaseLaunchFailure,
+    kPhaseLaunchRetry,
+    kPhaseDone,
+};
+const char *const kPhaseNames[] = {
+    "waiting for the first document",
+    "waiting for the renderer exit",
+    "waiting for the reloaded document",
+    "waiting for the browser exit",
+    "waiting for the relaunched engine's document",
+    "waiting for the second browser exit",
+    "waiting for the launch failure",
+    "waiting for the retried engine's document",
+    "done",
+};
+
+std::atomic<int> phase{kPhaseFirstLoad};
+Host *fixture = nullptr;
+int loads = 0;
+int exits = 0;
+uint64_t first_generation = 0;
+/* WebView2Loader reads this override on every environment creation. */
+const wchar_t kRuntimeFolderVariable[] = L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER";
+
+void require(bool condition, const char *message) {
+    if (condition) return;
+    fprintf(stderr, "FAIL (%s): %s\n", kPhaseNames[phase.load()], message);
+    ExitProcess(1);
+}
+
+void requireOutsideWebViewCallbacks() {
+    require(fixture->webview_callback_depth == 0, "an app callback ran inside a WebView2 callback");
+}
+
+ChildWebView &view(const char *label) {
+    auto found = fixture->webviews.find(webViewKey(1, label));
+    require(found != fixture->webviews.end(), "view exists");
+    return found->second;
+}
+
+void crashRenderer() {
+    ChildWebView &main = view("main");
+    require(main.webview != nullptr, "main engine is live");
+    require(SUCCEEDED(main.webview->CallDevToolsProtocolMethod(L"Page.crash", L"{}",
+        Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [](HRESULT, LPCWSTR) -> HRESULT { return S_OK; }).Get())), "crash the renderer");
+}
+
+void endBrowserProcess() {
+    ChildWebView &main = view("main");
+    UINT32 browser_pid = 0;
+    require(SUCCEEDED(main.webview->get_BrowserProcessId(&browser_pid)) && browser_pid != 0, "browser process id");
+    HANDLE browser = OpenProcess(PROCESS_TERMINATE, FALSE, browser_pid);
+    require(browser != nullptr, "open the browser process");
+    require(TerminateProcess(browser, 1) != 0, "end the browser process");
+    CloseHandle(browser);
+}
+
+void bridge(void *, uint64_t window_id,
+            const char *label, size_t label_len,
+            const char *message, size_t message_len,
+            const char *, size_t) {
+    requireOutsideWebViewCallbacks();
+    require(window_id == 1 && std::string(label, label_len) == "main", "view identity");
+    require(std::string(message, message_len) == "loaded", "message");
+    loads += 1;
+    switch (phase.load()) {
+        case kPhaseFirstLoad:
+            require(loads == 1, "one first document");
+            first_generation = view("main").engine_generation;
+            phase.store(kPhaseRendererExit);
+            crashRenderer();
+            break;
+        case kPhaseRendererReload:
+            require(loads == 2, "the reload loaded the document once");
+            require(view("main").engine_generation == first_generation, "a renderer exit keeps the engine");
+            phase.store(kPhaseBrowserExit);
+            endBrowserProcess();
+            break;
+        case kPhaseRelaunch: {
+            require(loads == 3, "the relaunched engine loaded the document once");
+            ChildWebView &main = view("main");
+            require(main.relaunched && main.engine_generation != first_generation, "a browser exit replaced the engine");
+            /* The next relaunch cannot start: no runtime in that folder. */
+            wchar_t missing[MAX_PATH] = {};
+            require(GetTempPathW(MAX_PATH, missing) > 0, "temp folder");
+            wcscat_s(missing, L"native-sdk-missing-webview2-runtime");
+            require(SetEnvironmentVariableW(kRuntimeFolderVariable, missing) != 0, "set the runtime folder override");
+            phase.store(kPhaseSecondBrowserExit);
+            endBrowserProcess();
+            break;
+        }
+        case kPhaseLaunchRetry:
+            require(loads == 4, "the retried engine loaded the document once");
+            require(view("main").creating == false && view("main").webview != nullptr, "the retried engine is live");
+            phase.store(kPhaseDone);
+            native_sdk_windows_stop(fixture);
+            break;
+        default:
+            require(false, "an unexpected document load");
+    }
+}
+
+void event(void *, const WindowsEvent *incoming) {
+    requireOutsideWebViewCallbacks();
+    switch (incoming->kind) {
+        case kStart: {
+            KillTimer(fixture->windows.find(1)->second.hwnd, kFrameTimerId);
+            const char html[] = "<!doctype html><title>Process Test</title><script>chrome.webview.postMessage('loaded')</script>";
+            require(native_sdk_windows_load_window_webview(
+                fixture, 1, html, sizeof(html) - 1, 0,
+                nullptr, 0, nullptr, 0, nullptr, 0, 0) == 1, "load WebView");
+            break;
+        }
+        case kWebViewProcessGone: {
+            exits += 1;
+            const std::string label(incoming->view_label, incoming->view_label_len);
+            require(incoming->window_id == 1, "exit window identity");
+            if (phase.load() == kPhaseRendererExit) {
+                require(label == "main", "renderer exit view identity");
+                require(incoming->process_gone_process == kWebViewProcessContent, "a renderer exit is a content exit");
+                require(incoming->process_gone_reason == kWebViewGoneCrashed, "a renderer crash reports crashed");
+                require(incoming->has_process_code != 0, "a renderer exit carries its exit code");
+                require(view("main").webview != nullptr, "the engine survives a renderer exit");
+                phase.store(kPhaseRendererReload);
+                require(native_sdk_windows_reload_webview(fixture, 1, "main", 4) == 1, "reload after the renderer exit");
+            } else if (phase.load() == kPhaseBrowserExit) {
+                require(label == "main", "browser exit view identity");
+                require(incoming->process_gone_process == kWebViewProcessBrowser, "a browser exit is a browser exit");
+                require(incoming->has_process_code != 0, "a browser exit carries its exit code");
+                ChildWebView &main = view("main");
+                require(main.controller == nullptr && main.webview == nullptr && !main.creating, "a browser exit closed the controller");
+                require(main.hwnd != nullptr, "the view stays in place");
+                phase.store(kPhaseRelaunch);
+                require(native_sdk_windows_reload_webview(fixture, 1, "main", 4) == 1, "reload after the browser exit");
+                require(main.creating || main.relaunch_requested, "the reload relaunches now or after the release");
+            } else if (phase.load() == kPhaseSecondBrowserExit) {
+                require(label == "main" && incoming->process_gone_process == kWebViewProcessBrowser, "the second browser exit");
+                phase.store(kPhaseLaunchFailure);
+                require(native_sdk_windows_reload_webview(fixture, 1, "main", 4) == 1, "reload into the failing launch");
+            } else if (phase.load() == kPhaseLaunchFailure) {
+                require(label == "main", "launch failure view identity");
+                require(incoming->process_gone_process == kWebViewProcessBrowser, "a failed launch is a browser exit");
+                require(incoming->process_gone_reason == kWebViewGoneLaunchFailed, "a failed launch reports launch_failed");
+                require(incoming->has_process_code != 0 && incoming->process_code != 0, "a failed launch carries its HRESULT");
+                ChildWebView &main = view("main");
+                require(main.hwnd != nullptr && main.controller == nullptr && !main.creating, "the failed view stays in place");
+                require(SetEnvironmentVariableW(kRuntimeFolderVariable, nullptr) != 0, "clear the runtime folder override");
+                phase.store(kPhaseLaunchRetry);
+                require(native_sdk_windows_reload_webview(fixture, 1, "main", 4) == 1, "retry the failed launch");
+            } else {
+                require(false, "an unexpected engine exit");
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+} // namespace
+
+int main() {
+    HANDLE finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    require(finished != nullptr, "watchdog event");
+    std::thread watchdog([finished] {
+        if (WaitForSingleObject(finished, 60000) != WAIT_OBJECT_0) {
+            fprintf(stderr, "FAIL: stalled %s\n", kPhaseNames[phase.load()]);
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+    });
+    fixture = native_sdk_windows_create(
+        "webview-process-test", 20, "WebView Process Test", 20,
+        "dev.native-sdk.webview-process-test", sizeof("dev.native-sdk.webview-process-test") - 1,
+        nullptr, 0, "main", 4, 0, 0, 320, 240,
+        0, 0, 0, 1, 0, 0, 0, 2, 0);
+    require(fixture != nullptr, "create host");
+    /* Inline documents load as zero://inline, which the navigation policy
+     * must allow. */
+    const char origins[] = "zero://inline";
+    native_sdk_windows_set_security_policy(fixture, origins, sizeof(origins) - 1, nullptr, 0, 0);
+    native_sdk_windows_set_bridge_callback(fixture, bridge, nullptr);
+    native_sdk_windows_run(fixture, event, nullptr);
+    require(phase.load() == kPhaseDone, "the loop finished every phase");
+    require(exits == 4, "one exit report per lost engine");
+    native_sdk_windows_destroy(fixture);
+    SetEvent(finished);
+    watchdog.join();
+    CloseHandle(finished);
+    puts("PASS: Windows WebView engine exits");
+    return 0;
+}
