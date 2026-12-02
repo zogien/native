@@ -664,6 +664,7 @@ pub const NullPlatform = struct {
     /// zone (including DST at the requested instant); the null host uses this
     /// fixed offset so suites can pin exact output without ambient state.
     local_time_offset_minutes: i16 = 0,
+    webview_reload_count: usize = 0,
     webview_navigate_count: usize = 0,
     status_items: [max_status_items]NullStatusItem = [_]NullStatusItem{.{}} ** max_status_items,
     status_item_count: usize = 0,
@@ -1053,6 +1054,7 @@ pub const NullPlatform = struct {
                 .close_view_fn = closeView,
                 .create_webview_fn = createWebView,
                 .set_webview_frame_fn = setWebViewFrame,
+                .reload_webview_fn = reloadWebView,
                 .navigate_webview_fn = navigateWebView,
                 .set_webview_zoom_fn = setWebViewZoom,
                 .set_webview_layer_fn = setWebViewLayer,
@@ -1800,6 +1802,20 @@ pub const NullPlatform = struct {
         const index = self.findWebViewIndex(window_id, label) orelse return error.WebViewNotFound;
         if (!isValidWebViewFrame(frame)) return error.InvalidWebViewOptions;
         self.webviews[index].frame = frame;
+    }
+
+    /// Simulate a callback even after a view has been removed.
+    pub fn webViewProcessGone(_: *NullPlatform, window_id: WindowId, label: []const u8, timestamp_ns: u64) Event {
+        return .{ .webview_process_gone = .{ .window_id = window_id, .label = label, .process = .content, .reason = .unknown, .timestamp_ns = timestamp_ns } };
+    }
+
+    fn reloadWebView(context: ?*anyopaque, window_id: WindowId, label: []const u8) anyerror!void {
+        const self: *NullPlatform = @ptrCast(@alignCast(context.?));
+        if (std.mem.eql(u8, label, "main")) {
+            const index = self.findWindowIndex(window_id) orelse return;
+            if (!self.windows[index].open or self.window_sources[index] == null) return;
+        } else if (self.findWebViewIndex(window_id, label) == null) return;
+        self.webview_reload_count += 1;
     }
 
     fn navigateWebView(context: ?*anyopaque, window_id: WindowId, label: []const u8, url: []const u8) anyerror!void {

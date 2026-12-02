@@ -318,6 +318,7 @@ pub const Runtime = struct {
     /// and arms nothing — including a rebuild the app performs from its
     /// own deactivation callback.
     app_active: bool = true,
+    quit_requested: bool = false,
     /// Whether the app's stop hook (`App.stop`) has been delivered.
     /// Normally the platform's `.app_shutdown` event delivers it; the
     /// run loop's exit path checks this flag and delivers a missed stop
@@ -728,6 +729,8 @@ pub const Runtime = struct {
     pub const run = FlowMethods.run;
     pub const emitWindowEvent = FlowMethods.emitWindowEvent;
     pub const respondToBridge = FlowMethods.respondToBridge;
+    pub const tracePlatformEvent = FlowMethods.tracePlatformEvent;
+    pub const handleWebViewProcessGone = FlowMethods.handleWebViewProcessGone;
     pub const dispatchPlatformEvent = FlowMethods.dispatchPlatformEvent;
     pub const dispatchEvent = FlowMethods.dispatchEvent;
     pub const recordDispatchError = FlowMethods.recordDispatchError;
@@ -737,7 +740,7 @@ pub const Runtime = struct {
     pub const dispatchAutomationCommand = FlowMethods.dispatchAutomationCommand;
     pub const frameDiagnostics = FlowMethods.frameDiagnostics;
     pub const supports = FlowMethods.supports;
-    const reloadWindows = FlowMethods.reloadWindows;
+    pub const reloadWindows = FlowMethods.reloadWindows;
 
     const SessionStateMethods = runtime_session_state.RuntimeSessionState(Runtime);
     pub const sessionStateFingerprint = SessionStateMethods.sessionStateFingerprint;

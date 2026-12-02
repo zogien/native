@@ -34,6 +34,7 @@ function nscjEventTag(name: string): number {
     case "widget_accessibility_action": return 23;
     case "audio": return 24;
     case "video": return 25;
+    case "webview_process_gone": return 30;
     case "view_focused": return 26;
     case "tray_command": return 27;
     case "notification_command": return 28;
@@ -68,6 +69,7 @@ function nscjEventName(tag: number): string {
     case 23: return "widget_accessibility_action";
     case 24: return "audio";
     case 25: return "video";
+    case 30: return "webview_process_gone";
     case 26: return "view_focused";
     case 27: return "tray_command";
     case 28: return "notification_command";
@@ -81,6 +83,7 @@ function nscjSchema(record: number, name: string): NscJournalField[] {
     case "surface_resized": return nscjFields([["id", "u64", ""], ["size.width", "f32", ""], ["size.height", "f32", ""], ["scale_factor", "f32", ""], ["safe_area_insets.top", "f32", ""], ["safe_area_insets.right", "f32", ""], ["safe_area_insets.bottom", "f32", ""], ["safe_area_insets.left", "f32", ""], ["keyboard_insets.top", "f32", ""], ["keyboard_insets.right", "f32", ""], ["keyboard_insets.bottom", "f32", ""], ["keyboard_insets.left", "f32", ""]]);
     case "window_frame_changed": return nscjFields([["id", "u64", ""], ["label", "str", ""], ["title", "str", ""], ["frame.x", "f32", ""], ["frame.y", "f32", ""], ["frame.width", "f32", ""], ["frame.height", "f32", ""], ["scale_factor", "f32", ""], ["open", "bool", ""], ["focused", "bool", ""], ["maximized", "bool", ""], ["fullscreen", "bool", ""], ["hidden", "bool", ""]]);
     case "window_focused": return nscjFields([["", "u64", ""]]);
+    case "webview_process_gone": return nscjFields([["window_id", "u64", ""], ["label", "str", ""], ["process", "enum", "WebViewProcess"], ["reason", "enum", "WebViewProcessGoneReason"], ["platform_code", "optional-i64", ""], ["timestamp_ns", "u64", ""]]);
     case "view_focused": return nscjFields([["window_id", "u64", ""], ["label", "str", ""]]);
     case "bridge_message": return nscjFields([["bytes", "str", ""], ["origin", "str", ""], ["window_id", "u64", ""], ["webview_label", "str", ""]]);
     case "tray_action": return nscjFields([["status_item_id", "u32", ""], ["item_id", "u32", ""]]);
@@ -120,6 +123,8 @@ function nscjSchema(record: number, name: string): NscJournalField[] {
 }
 function nscjEnumValid(domain: string, value: number): boolean {
   switch (domain) {
+    case "WebViewProcess": return value >= 0 && value <= 1;
+    case "WebViewProcessGoneReason": return value >= 0 && value <= 5;
     case "ColorScheme": return value >= 0 && value <= 1;
     case "AudioEventKind": return value >= 0 && value <= 4;
     case "VideoEventKind": return value >= 0 && value <= 3;
@@ -224,11 +229,11 @@ class NscJournalCursor implements nscContracts.Acyclic {
         for (let i = 0; i < names.length; i++) if (this.slot(path + "." + names[i]!)[0] === 1) mask |= 1 << i;
         const bits = new Uint8Array(1); bits[0] = mask; this.write(bits);
       }
-    } else if (kind === "optional-point" || kind === "optional-usize" || kind === "optional-range") {
+    } else if (kind === "optional-point" || kind === "optional-i64" || kind === "optional-usize" || kind === "optional-range") {
       if (this.scalar(path, "bool", "") !== 0) {
         if (kind === "optional-point") { this.scalar(path + ".x", "f32", ""); this.scalar(path + ".y", "f32", ""); }
         else if (kind === "optional-range") { this.scalar(path + ".start", "usize", ""); this.scalar(path + ".end", "usize", ""); }
-        else this.scalar(path + ".value", "usize", "");
+        else this.scalar(path + ".value", kind === "optional-i64" ? "i64" : "usize", "");
       }
     } else if (kind === "paths") {
       let count = 0;

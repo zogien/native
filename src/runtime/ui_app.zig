@@ -834,6 +834,9 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             /// also declare canvas scroll regions should leave this
             /// null (regions consume wheel input themselves).
             on_wheel: ?*const fn (wheel: platform.WheelEvent) ?MsgT = null,
+            /// Map a WebView process exit to an optional message. Installing this
+            /// callback gives the app ownership of recovery, including when it returns null.
+            on_webview_process_gone: ?*const fn (platform.WebViewProcessGoneEvent) ?MsgT = null,
             /// Optional mapping from an OS file drop into a message. This
             /// app-level channel receives every drop after any targeted
             /// canvas widget handler, with the source window/view, optional
@@ -890,6 +893,10 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             /// continuous controls in the secondary windows model-driven
             /// (echo `on_change`/`on_scroll` values back into `value`).
             sync: ?*const fn (model: *ModelT, layout: canvas.WidgetLayoutTree) void = null,
+            /// Project a reload token for each live WebView by window ID and label.
+            /// The first value establishes the baseline. Changing it reloads that
+            /// view's last declared content, including a main window's inline HTML.
+            webview_reload_token: ?*const fn (*const ModelT, platform.WindowId, []const u8) u64 = null,
             /// Model-derived webview panes, re-applied after every rebuild
             /// (so also on resize and every dispatched Msg): each pane
             /// snaps its scene-declared webview to a canvas widget's
@@ -1639,6 +1646,7 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                 .render_plan_policy = self.options.render_plan_policy,
                 .render_override_policy = self.options.render_override_policy,
                 .render_damage_policy = self.options.render_damage_policy,
+                .handles_webview_process_gone = self.options.on_webview_process_gone != null,
                 .event_fn = eventFn,
                 .stop_fn = stopFn,
                 .replay_fn = replayFn,
@@ -1947,6 +1955,7 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                     else => @panic("unexpected dispatch preparation action"),
                 }
             }
+            self.applyWebViewReloadTokens(runtime);
             // Installation is sampled after update, as in the native loop.
             const render = self.dispatchPlan(.dispatch_render, self.installed, false);
             if (render[0] == 0) return;
@@ -2485,6 +2494,7 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             }
             try self.scheduleAnimations(runtime, window_id);
             try self.scheduleLayoutTweens(runtime, window_id);
+            self.applyWebViewReloadTokens(runtime);
             self.applyWebPanes(runtime, window_id, layout);
             try self.applyTerminalLayout(runtime, window_id, layout, tokens);
             self.applyStatusItem(runtime);
@@ -3684,6 +3694,25 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                 return err;
             };
             return .{ .tree = tree, .layout = layout };
+        }
+
+        fn applyWebViewReloadTokens(self: *Self, runtime: *Runtime) void {
+            const project = self.options.webview_reload_token orelse return;
+            for (runtime.windows[0..runtime.window_count]) |*window| {
+                if (window.info.open and window.source != null)
+                    self.applyWebViewReloadToken(runtime, window.info.id, "main", project(&self.model, window.info.id, "main"), &window.webview_reload_token);
+            }
+            for (runtime.webviews[0..runtime.webview_count]) |*view| {
+                if (view.open)
+                    self.applyWebViewReloadToken(runtime, view.window_id, view.label, project(&self.model, view.window_id, view.label), &view.webview_reload_token);
+            }
+        }
+
+        fn applyWebViewReloadToken(_: *Self, runtime: *Runtime, id: platform.WindowId, label: []const u8, token: u64, previous: *?u64) void {
+            const changed = previous.* != null and previous.*.? != token;
+            previous.* = token;
+            if (changed) runtime.options.platform.services.reloadWebView(id, label) catch |err|
+                ui_app_log.warn("reload of WebView {d}/{s} failed: {s}", .{ id, label, @errorName(err) });
         }
 
         /// Re-apply the model-derived webview panes against the freshly
@@ -4996,7 +5025,7 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             const self: *Self = @ptrCast(@alignCast(context));
             if (self.options.on_window_context) |map| {
                 const source_id: ?platform.WindowId = switch (event_value) {
-                    inline .command, .shortcut, .canvas_widget_pointer, .canvas_widget_keyboard, .canvas_widget_scroll, .canvas_widget_file_drop, .canvas_widget_drag, .canvas_widget_context_menu, .canvas_widget_context_menu_shown, .canvas_widget_context_menu_dismissed, .canvas_widget_context_menu_request, .canvas_widget_dismiss, .canvas_widget_context_press, .canvas_widget_resize, .canvas_widget_change, .window_closed, .automation_provenance => |event| event.window_id,
+                    inline .webview_process_gone, .command, .shortcut, .canvas_widget_pointer, .canvas_widget_keyboard, .canvas_widget_scroll, .canvas_widget_file_drop, .canvas_widget_drag, .canvas_widget_context_menu, .canvas_widget_context_menu_shown, .canvas_widget_context_menu_dismissed, .canvas_widget_context_menu_request, .canvas_widget_dismiss, .canvas_widget_context_press, .canvas_widget_resize, .canvas_widget_change, .window_closed, .automation_provenance => |event| event.window_id,
                     else => null,
                 };
                 if (source_id) |id| {
@@ -5105,6 +5134,12 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                     try self.rebuildVideoChrome(runtime);
                 },
                 .effects_wake => try self.drainEffects(runtime),
+                .webview_process_gone => |gone| {
+                    // A newly created view can exit before its first layout.
+                    self.applyWebViewReloadTokens(runtime);
+                    const map = self.options.on_webview_process_gone orelse return;
+                    if (map(gone)) |msg| try self.dispatch(runtime, gone.window_id, msg);
+                },
                 .files_dropped => |drop| {
                     const map = self.options.on_drop orelse return;
                     if (map(drop)) |msg| try self.dispatch(runtime, drop.window_id, msg);

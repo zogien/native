@@ -41,7 +41,7 @@ test("all stable event tags map independently of native union order", () => {
     assert.deepEqual(run(request(2, false, new Uint8Array(0), [], name)).body, scalar(BigInt(tag), 1));
     const out = run(request(2, true, scalar(BigInt(tag), 1))); assert.equal(out.status, 0); assert.equal(out.name, name);
   }
-  for (const tag of [0, 30, 127, 255]) assert.equal(run(request(2, true, scalar(BigInt(tag), 1))).status, 1);
+  for (const tag of [0, 31, 127, 255]) assert.equal(run(request(2, true, scalar(BigInt(tag), 1))).status, 1);
 });
 test("drop decode retains completed borrowed paths before malformed later paths or trailing bytes", () => {
   const raw = new Uint8Array([255, 0, 239, 187, 191]), first = concat(scalar(17n, 1), scalar(1n), str(enc.encode("canvas")), scalar(0n, 1), scalar(2n, 2), str(raw));

@@ -142,6 +142,7 @@ const EventTag = enum(u8) {
     tray_command = 27,
     notification_command = 28,
     widget_context_menu_action = 29,
+    webview_process_gone = 30,
 };
 
 // The bit assignments below are hand-written wire layout: they are
@@ -248,6 +249,16 @@ pub fn encodeEvent(event: platform.Event, buffer: []u8) JournalError![]const u8 
         .window_focused => |window_id| {
             try cursor.writeEnum(EventTag.window_focused);
             try cursor.writeInt(u64, window_id);
+        },
+        .webview_process_gone => |gone| {
+            try cursor.writeEnum(EventTag.webview_process_gone);
+            try cursor.writeInt(u64, gone.window_id);
+            try cursor.writeStr(gone.label);
+            try cursor.writeEnum(gone.process);
+            try cursor.writeEnum(gone.reason);
+            try cursor.writeBool(gone.platform_code != null);
+            if (gone.platform_code) |code| try cursor.writeInt(i64, code);
+            try cursor.writeInt(u64, gone.timestamp_ns);
         },
         .view_focused => |focus| {
             try cursor.writeEnum(EventTag.view_focused);
@@ -484,6 +495,14 @@ pub fn decodeEvent(bytes: []const u8, storage: *EventDecodeStorage) JournalError
             } };
         },
         .window_focused => .{ .window_focused = try cursor.readInt(u64) },
+        .webview_process_gone => .{ .webview_process_gone = .{
+            .window_id = try cursor.readInt(u64),
+            .label = try cursor.readStr(),
+            .process = try cursor.readEnum(platform.WebViewProcess),
+            .reason = try cursor.readEnum(platform.WebViewProcessGoneReason),
+            .platform_code = if (try cursor.readBool()) try cursor.readInt(i64) else null,
+            .timestamp_ns = try cursor.readInt(u64),
+        } },
         .view_focused => .{ .view_focused = .{
             .window_id = try cursor.readInt(u64),
             .label = try cursor.readStr(),
@@ -1024,4 +1043,3 @@ pub fn decodeEnd(bytes: []const u8) JournalError!End {
     if (!cursor.done()) return error.JournalCorrupt;
     return end;
 }
-

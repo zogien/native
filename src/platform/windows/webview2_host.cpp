@@ -5977,7 +5977,7 @@ static const wchar_t *nativeSdkBridgeScript() {
 	if(window.zero&&window.zero.invoke&&window.zero.on&&window.zero._emit){return;}
 	var pending=new Map();
 	var listeners=new Map();
-	var nextId=1;
+	var pageId=Array.from(crypto.getRandomValues(new Uint32Array(4)),function(n){return n.toString(16).padStart(8,'0');}).join('');var nextId=1;
 	function post(message){
 	if(window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage){window.chrome.webview.postMessage(message);return;}
 	throw new Error('native-sdk bridge transport is unavailable');
@@ -5995,7 +5995,7 @@ static const wchar_t *nativeSdkBridgeScript() {
 	}
 	function invoke(command,payload){
 	if(typeof command!=='string'||command.length===0){return Promise.reject(new TypeError('command must be a non-empty string'));}
-	var id=String(nextId++);
+	var id=pageId+':'+nextId++;
 	var envelope=JSON.stringify({id:id,command:command,payload:payload===undefined?null:payload});
 	return new Promise(function(resolve,reject){
 	pending.set(id,{resolve:resolve,reject:reject});

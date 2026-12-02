@@ -232,8 +232,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             };
 
             if ((event_value != .frame_requested and event_value != .gpu_surface_frame) or self.invalidated) {
-                const event_fields = [_]trace.Field{trace.string("event", event_value.name())};
-                log(self, "platform.event", null, &event_fields);
+                self.tracePlatformEvent(event_value);
             }
 
             switch (event_value) {
@@ -383,6 +382,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     if (WindowViewMethods().findWindowIndexById(self, window_id)) |index| try WindowViewMethods().setFocusedIndex(self, index);
                     self.invalidated = true;
                 },
+                .webview_process_gone => |gone| try self.handleWebViewProcessGone(app, gone),
                 .view_focused => |focus| {
                     // Native children (notably embedded webviews) own
                     // their pointer stream, so the host reports the
@@ -585,7 +585,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 .effects_wake => {},
                 .audio => {},
                 .video => {},
-                .files_dropped => {},
+                .files_dropped, .webview_process_gone => {},
                 .gpu_surface_frame => {},
                 .gpu_surface_resized => {},
                 .gpu_surface_input => {},

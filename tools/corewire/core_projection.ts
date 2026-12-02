@@ -104,7 +104,7 @@ function chromeRecord(s: CoreContract, r: RecordType): boolean {
 function mirrorNames(s: CoreContract, out: Diagnostic[]): void {
   const reserved = ["bootCommand", "decoded_model", "RuntimeModel", "RuntimeResult", "runtime_model", "initialRuntimeModel", "updateRuntimeModel", "commitRuntimeModel", "restoreRuntimeModel", "restoreCommittedModel", "runtimeSubscriptions", "runtimeFrameMsg", "dispatchMessage", "std", "shim_rt", "core_abi", "abi", "rt", "msg_tags", "boot", "initialModel", "update", "commitModelRoot", "sidecar_build_id", "sidecar_model_fingerprint", "sidecar_abi_version", "sidecar_snapshot_format", "deterministic", "async_free", "snapshotModel", "modelSnapshot", "persistenceSnapshot", "restoreModel", "referenceAttestedExports", "T", "n", "model", "msg", "payload", "encoded", "cmd_ptr", "cmd_len", "subs_ptr", "subs_len", "snap_ptr", "snap_len", "out", "out_ptr", "out_len", "tag", "tag_name", "name", "frame", "key", "pinch", "value", "self", "index", "args", "args_tuple", "allocator", "fields", "field", "next", "helper_args", "view_unbound", "has_windows"];
   for (const h of s.model_helpers) for (let i = 0; i < h.params.length; i++) reserved.push(`p${i}`);
-  reserved.push("subscriptions", "commandMsg", "frameMsg", "keyMsg", "pinchMsg", "dropMsg", "appearanceMsg", "chromeMsg", "envMsgs");
+  reserved.push("subscriptions", "commandMsg", "frameMsg", "keyMsg", "pinchMsg", "dropMsg", "webViewProcessGoneMsg", "appearanceMsg", "chromeMsg", "envMsgs");
   if (s.model !== "Model") reserved.push("Model");
   if (s.msg.name !== "Msg") reserved.push("Msg");
   if (s.abi.exports.includes("native_view")) reserved.push("nativeView", "nativeViewEvent", "ptr", "len", "arena");
@@ -124,12 +124,13 @@ function mirrorNames(s: CoreContract, out: Diagnostic[]): void {
   }
   if (s.model_helpers.length > 0) reserved.push("callHelper");
   const c = s.channels;
-  if (c.command_msg || c.frame_msg || c.key_msg || c.pinch_msg || c.drop_msg || s.abi.exports.includes("native_view")) reserved.push("msgFromEnvelope", "decodeMsgEnvelope", "envelope", "header", "arena");
+  if (c.command_msg || c.frame_msg || c.key_msg || c.pinch_msg || c.drop_msg || c.webview_process_gone_msg || s.abi.exports.includes("native_view")) reserved.push("msgFromEnvelope", "decodeMsgEnvelope", "envelope", "header", "arena");
   if (s.init_returns_cmd) reserved.push("InitResult");
   if (s.update_returns_cmd) reserved.push("UpdateResult");
   if (c.frame_msg) reserved.push("FrameEvent");
   if (c.key_msg) reserved.push("KeyEvent");
   if (c.pinch_msg) reserved.push("PinchEvent", "PinchPhase");
+  if (c.webview_process_gone_msg) reserved.push("WebViewProcessGoneEvent");
   if (c.drop_msg) reserved.push("FileDropEvent", "FileDropPoint");
   const tables = tableNames(s);
   for (const name of tables) if (reserved.includes(name)) flag(out, "types", `type name "${name}" collides with a declaration the generated shim itself must make; rename the type in the core source`);

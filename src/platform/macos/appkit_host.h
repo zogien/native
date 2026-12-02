@@ -39,7 +39,14 @@ typedef enum {
      * record token and notification_activation the click kind
      * (0 the notification itself, 1 its action button). */
     NATIVE_SDK_APPKIT_EVENT_NOTIFICATION_ACTIVATION = 24,
+    NATIVE_SDK_APPKIT_EVENT_WEBVIEW_PROCESS_GONE = 25,
 } native_sdk_appkit_event_kind_t;
+
+/* Wire values shared with platform.WebViewProcessGoneReason. */
+typedef enum {
+    NATIVE_SDK_PROCESS_CRASHED, NATIVE_SDK_PROCESS_KILLED, NATIVE_SDK_PROCESS_OUT_OF_MEMORY,
+    NATIVE_SDK_PROCESS_LAUNCH_FAILED, NATIVE_SDK_PROCESS_EXITED, NATIVE_SDK_PROCESS_UNKNOWN,
+} native_sdk_process_gone_reason_t;
 
 /* Audio player reports (EVENT_AUDIO payloads). LOADED acknowledges a
  * successful native_sdk_appkit_audio_load (or a ready URL stream) with
@@ -372,6 +379,9 @@ typedef struct {
     uint64_t video_height;
     /* NOTIFICATION_ACTIVATION: 0 body click, 1 action button. */
     int notification_activation;
+    int process_gone_reason;
+    int has_process_code;
+    int64_t process_code;
 } native_sdk_appkit_event_t;
 
 typedef void (*native_sdk_open_urls_callback_t)(const uint8_t *fields, size_t len, uint64_t received_ms);
@@ -539,6 +549,7 @@ int native_sdk_appkit_window_chrome_insets(native_sdk_appkit_host_t *host, uint6
  * unknown. */
 int native_sdk_appkit_create_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len, double x, double y, double width, double height, int layer, int transparent, int bridge_enabled);
 int native_sdk_appkit_set_webview_frame(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, double x, double y, double width, double height);
+void native_sdk_appkit_reload_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len);
 int native_sdk_appkit_navigate_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len);
 int native_sdk_appkit_set_webview_zoom(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, double zoom);
 int native_sdk_appkit_set_webview_layer(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, int layer);

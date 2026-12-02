@@ -20,6 +20,7 @@ import {
   type KeyEvent,
   type PinchEvent,
   type FileDropEvent,
+  type WebViewProcessGoneEvent,
   type ColorScheme,
   type ChromeInsets,
   type ChromeButtons,
@@ -286,6 +287,17 @@ export function dropMsg(drop: FileDropEvent): Msg | null {
   if (drop.point === null || drop.point.x !== 12.5 || drop.point.y !== 24.25) return null;
   if (drop.paths.length === 0) return null;
   return { kind: "banner_set", value: drop.paths[0] };
+}
+
+export function webViewReloadToken(model: Model, windowId: number, label: Uint8Array): number {
+  if (windowId !== 1 || label.length !== 7) return 0;
+  return model.zoom > 2 ? 1 : 0;
+}
+
+export function webViewProcessGoneMsg(event: WebViewProcessGoneEvent): Msg | null {
+  if (event.windowId !== 1 || event.label !== "preview" || event.process !== "content") return null;
+  if (event.reason !== "crashed" || event.platformCode !== -7) return null;
+  return { kind: "banner_set", value: asciiBytes("renderer exited") };
 }
 
 export const appearanceMsg = "appearance_changed";

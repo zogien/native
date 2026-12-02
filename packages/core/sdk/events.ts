@@ -506,6 +506,20 @@ export interface FileDropPoint {
   readonly y: number;
 }
 
+export type WebViewProcess = "content" | "browser";
+export type WebViewProcessGoneReason = "crashed" | "killed" | "out_of_memory" | "launch_failed" | "exited" | "unknown";
+
+/// A main-document engine exit. Export webViewProcessGoneMsg to own recovery,
+/// including when the function returns null. WKWebView supplies no platform
+/// code. Chromium supplies CEF's renderer error code.
+export interface WebViewProcessGoneEvent {
+  readonly windowId: number;
+  readonly label: string;
+  readonly process: WebViewProcess;
+  readonly reason: WebViewProcessGoneReason;
+  readonly platformCode: number | null;
+}
+
 /// The app-level file-drop channel's record (`dropMsg(drop)`). `windowId`
 /// and `viewLabel` identify the source; `point` is present when the host can
 /// resolve local coordinates. The macOS system host reports labeled canvas or

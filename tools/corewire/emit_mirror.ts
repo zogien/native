@@ -277,6 +277,7 @@ class MirrorEmitter extends CodeWriter {
     }
     if (c.key_msg) this.print(text.keyChannel, [msg]);
     if (c.pinch_msg) this.print(text.pinchChannel, [msg]);
+    if (c.webview_process_gone_msg) this.print(text.webViewProcessGoneChannel, [msg]);
     if (c.drop_msg) this.print(text.dropChannel, [msg]);
     if (c.appearance_msg !== null) this.print('\n/// The arm the host fills with the structural appearance record.\npub const appearanceMsg = "{f}";\n', [zigString(c.appearance_msg)]);
     if (c.chrome_msg !== null) this.print('\n/// The arm the host fills with the structural window-chrome record.\npub const chromeMsg = "{f}";\n', [zigString(c.chrome_msg)]);
@@ -285,7 +286,7 @@ class MirrorEmitter extends CodeWriter {
       for (const e of c.env_msgs) this.print('    .{{ .env = "{f}", .msg = "{f}" }},\n', [zigString(e.env), zigString(e.msg)]);
       this.raw("};\n");
     }
-    if (c.command_msg || c.frame_msg || c.key_msg || c.pinch_msg || c.drop_msg || hasView) {
+    if (c.command_msg || c.frame_msg || c.key_msg || c.pinch_msg || c.drop_msg || c.webview_process_gone_msg || hasView) {
       this.print(text.decodeMessagePrelude, [msg, msg]);
       for (let i = 0; i < this.s.msg.arms.length; i++) {
         const a = this.s.msg.arms[i];

@@ -615,6 +615,18 @@ test "the wiring channels drive the core: frame, key, appearance, and chrome" {
     } });
     try std.testing.expectEqualStrings("/tmp/first.txt", Bridge.model().banner);
 
+    _ = try h.harness.runtime.createView(.{ .window_id = 1, .kind = .webview, .label = "preview", .url = "zero://app/preview", .frame = geometry.RectF.init(0, 0, 20, 20) });
+    try h.harness.runtime.dispatchPlatformEvent(h.app, .{ .webview_process_gone = .{
+        .window_id = 1,
+        .label = "preview",
+        .process = .content,
+        .reason = .crashed,
+        .platform_code = -7,
+        .timestamp_ns = 1,
+    } });
+    try std.testing.expectEqualStrings("renderer exited", Bridge.model().banner);
+    try std.testing.expectEqual(@as(usize, 0), h.harness.null_platform.webview_reload_count);
+
     // The automation pinch verb dispatches the same real events into the
     // compiled core: one gesture whose single change carries scale - 1
     // (the verb's <scale> is the FINAL multiplicative zoom).
@@ -622,6 +634,7 @@ test "the wiring channels drive the core: frame, key, appearance, and chrome" {
     const pinch = try std.fmt.bufPrint(&pinch_buffer, "widget-pinch {s} 2", .{canvas_label});
     try h.harness.runtime.dispatchAutomationCommand(h.app, pinch);
     try std.testing.expectEqual(@as(f64, 3.125), Bridge.model().zoom);
+    try std.testing.expectEqual(@as(usize, 1), h.harness.null_platform.webview_reload_count);
 }
 
 test "boot images register and launch env overrides dispatch at install" {

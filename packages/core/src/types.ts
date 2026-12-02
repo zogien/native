@@ -465,7 +465,7 @@ export class TypeTable {
   /// The Model-first query shape, under the name the
   /// helper is exported as (the reserved entry points never forward).
   private isModelHelperShape(stmt: ts.FunctionDeclaration, exportedName: string): boolean {
-    if (["update", "initialModel", "subscriptions", "migrate", "commandMsg", "frameMsg", "keyMsg", "pinchMsg", "dropMsg"].includes(exportedName)) return false;
+    if (["update", "initialModel", "subscriptions", "migrate", "commandMsg", "frameMsg", "keyMsg", "pinchMsg", "dropMsg", "webViewProcessGoneMsg"].includes(exportedName)) return false;
     if (stmt.parameters.length < 1 || stmt.parameters.some(p => !p.type || p.questionToken || p.dotDotDotToken || p.initializer)) return false;
     const p = stmt.parameters[0];
     if (!p.type || !stmt.type) return false;

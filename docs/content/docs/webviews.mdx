@@ -129,3 +129,24 @@ WebView URLs are checked against the runtime navigation policy before native vie
 ## Backend Support
 
 System WebView stacks are implemented on macOS and Linux with layers, best-effort transparency, bridge-enabled trusted child WebViews, targeted bridge responses, and page zoom. Windows WebView2 supports child WebViews with these limits: child layers, navigation, and bridge-enabled trusted child WebViews are available when WebView2 is installed, but `main` WebView frame/zoom/layer operations reject with explicit unsupported-backend errors. macOS CEF supports layered child WebViews, page zoom, and bridge-enabled trusted child WebViews. Linux CEF explicitly rejects child WebView creation until native CEF embedding is wired in.
+
+## Engine process exits
+
+On macOS, WKWebView and Chromium report a renderer exit for each affected WebView. By default the runtime reloads the last source or URL assigned by the SDK. A second exit in the same view within 30 seconds of that attempt leaves it stopped. Other views have independent recovery intervals. The trace records the exit and the recovery decision.
+
+A TypeScript core can take over recovery by exporting this channel. Returning `null` leaves the view stopped.
+
+```ts
+import type { WebViewProcessGoneEvent } from "@native-sdk/core/events";
+
+export function webViewProcessGoneMsg(event: WebViewProcessGoneEvent): Msg | null {
+  if (event.label === "preview") return { kind: "previewOffline" };
+  return null;
+}
+```
+
+The event identifies the view by `windowId` and `label`. Both macOS engines report `process` as `"content"`. WKWebView supplies `reason: "unknown"` and `platformCode: null`. Chromium supplies the termination reason and CEF's numeric error code.
+
+To recover a pane, change its `webPanes(model)` descriptor's `reloadToken`. For a view outside that projection, including a window's main WebView, export `webViewReloadToken(model: Model, windowId: number, label: Uint8Array): number`. Return a nonnegative safe integer for each view. The first value establishes a baseline. Changing the value reloads that view's declared content.
+
+Zig `UiApp` takes over with `Options.on_webview_process_gone`. A raw `App` sets `handles_webview_process_gone = true` and handles `.webview_process_gone`. Use `runtime.reloadWindows(app)` for window sources or the navigation service for a named child. WebView2 and WebKitGTK support document-scoped bridge request IDs and do not yet emit process-exit events.

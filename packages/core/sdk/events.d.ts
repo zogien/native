@@ -369,6 +369,15 @@ export interface FileDropPoint {
     readonly x: number;
     readonly y: number;
 }
+export type WebViewProcess = "content" | "browser";
+export type WebViewProcessGoneReason = "crashed" | "killed" | "out_of_memory" | "launch_failed" | "exited" | "unknown";
+export interface WebViewProcessGoneEvent {
+    readonly windowId: number;
+    readonly label: string;
+    readonly process: WebViewProcess;
+    readonly reason: WebViewProcessGoneReason;
+    readonly platformCode: number | null;
+}
 export interface FileDropEvent {
     readonly windowId: number;
     readonly viewLabel: string;

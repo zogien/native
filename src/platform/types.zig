@@ -2800,6 +2800,21 @@ pub const Appearance = struct {
     high_contrast: bool = false,
 };
 
+pub const WebViewProcess = enum(u8) { content, browser };
+pub const WebViewProcessGoneReason = enum(u8) { crashed, killed, out_of_memory, launch_failed, exited, unknown };
+
+/// Reports the engine process that exited for one window and WebView label.
+/// The host supplies a normalized reason and, when available, its exit code.
+pub const WebViewProcessGoneEvent = struct {
+    window_id: WindowId,
+    label: []const u8,
+    process: WebViewProcess,
+    reason: WebViewProcessGoneReason,
+    platform_code: ?i64 = null,
+    /// Monotonic time at the host callback, carried through recording and replay.
+    timestamp_ns: u64,
+};
+
 /// A platform child view gained keyboard focus through native input.
 /// Canvas/GPU input reports its own focus edge with the input event;
 /// native webviews and controls need this explicit inverse edge because
@@ -2819,6 +2834,7 @@ pub const Event = union(enum) {
     surface_resized: Surface,
     window_frame_changed: WindowState,
     window_focused: WindowId,
+    webview_process_gone: WebViewProcessGoneEvent,
     view_focused: ViewFocusEvent,
     bridge_message: BridgeMessage,
     tray_action: TrayActionEvent,
@@ -2859,6 +2875,7 @@ pub const Event = union(enum) {
             .surface_resized => "surface_resized",
             .window_frame_changed => "window_frame_changed",
             .window_focused => "window_focused",
+            .webview_process_gone => "webview_process_gone",
             .view_focused => "view_focused",
             .bridge_message => "bridge_message",
             .tray_action => "tray_action",
@@ -3042,6 +3059,7 @@ pub const PlatformServices = struct {
     release_view_surface_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8) anyerror!void = null,
     create_webview_fn: ?*const fn (context: ?*anyopaque, options: WebViewOptions) anyerror!void = null,
     set_webview_frame_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8, frame: geometry.RectF) anyerror!void = null,
+    reload_webview_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8) anyerror!void = null,
     navigate_webview_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8, url: []const u8) anyerror!void = null,
     set_webview_zoom_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8, zoom: f64) anyerror!void = null,
     set_webview_layer_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8, layer: i32) anyerror!void = null,
@@ -3604,6 +3622,13 @@ pub const PlatformServices = struct {
     pub fn setWebViewFrame(self: PlatformServices, window_id: WindowId, label: []const u8, frame: geometry.RectF) anyerror!void {
         const set_fn = self.set_webview_frame_fn orelse return error.UnsupportedService;
         return set_fn(self.context, window_id, label, frame);
+    }
+
+    /// Reload the last source or URL the SDK assigned to this view. Hosts ignore
+    /// a view that has closed. A host without reload support returns UnsupportedService.
+    pub fn reloadWebView(self: PlatformServices, window_id: WindowId, label: []const u8) anyerror!void {
+        const reload = self.reload_webview_fn orelse return error.UnsupportedService;
+        try reload(self.context, window_id, label);
     }
 
     pub fn navigateWebView(self: PlatformServices, window_id: WindowId, label: []const u8, url: []const u8) anyerror!void {

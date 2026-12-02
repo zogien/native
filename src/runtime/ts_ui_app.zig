@@ -684,6 +684,7 @@ pub fn TsUiAppWithFeatures(comptime core: type, comptime features: ui_app.UiAppF
                     stamped.window_policy = core.nativeWindowPolicy;
                 }
             }
+            if (comptime @hasDecl(Model, "webViewReloadToken")) stamped.webview_reload_token = webViewReloadTokenAdapter;
             if (comptime @hasDecl(Model, "webPanes")) {
                 if (options.web_panes != null) @panic("TsUiApp owns web_panes from webPanes - remove custom pane wiring");
                 comptime validateWebPanesHelper();
@@ -735,6 +736,10 @@ pub fn TsUiAppWithFeatures(comptime core: type, comptime features: ui_app.UiAppF
                     @panic("TsUiApp wires on_pinch from the core's pinchMsg export - remove the wiring's on_pinch");
                 }
                 stamped.on_pinch = pinchMsgAdapter;
+            }
+            if (comptime @hasDecl(core, "webViewProcessGoneMsg")) {
+                if (options.on_webview_process_gone != null) @panic("TsUiApp wires on_webview_process_gone from webViewProcessGoneMsg");
+                stamped.on_webview_process_gone = webViewProcessGoneMsgAdapter;
             }
             if (comptime @hasDecl(core, "dropMsg")) {
                 if (options.on_drop != null) {
@@ -1078,6 +1083,13 @@ pub fn TsUiAppWithFeatures(comptime core: type, comptime features: ui_app.UiAppF
             const number = paneNumber(value);
             if (!std.math.isFinite(number) or number < 0 or number > 9007199254740991 or @floor(number) != number) return error.InvalidWebPane;
             return @intFromFloat(number);
+        }
+
+        fn webViewReloadTokenAdapter(model: *const Model, window_id: platform.WindowId, label: []const u8) u64 {
+            const params = @typeInfo(@TypeOf(Model.webViewReloadToken)).@"fn".params;
+            const id = channelNum(params[1].type.?, @floatFromInt(window_id));
+            const value = if (comptime params.len == 3) model.webViewReloadToken(id, label) else model.webViewReloadToken(id, label, core.rt.frameAllocator());
+            return paneReloadToken(value) catch @panic("webViewReloadToken must return a nonnegative safe integer");
         }
 
         fn webPanesAdapter(model: *const Model, out: []App.WebViewPane) usize {
@@ -2185,6 +2197,16 @@ pub fn TsUiAppWithFeatures(comptime core: type, comptime features: ui_app.UiAppF
             } else null;
             arg.paths = drop.paths;
             return core.dropMsg(arg);
+        }
+
+        fn webViewProcessGoneMsgAdapter(gone: platform.WebViewProcessGoneEvent) ?Msg {
+            return core.webViewProcessGoneMsg(.{
+                .windowId = @floatFromInt(gone.window_id),
+                .label = gone.label,
+                .process = @tagName(gone.process),
+                .reason = @tagName(gone.reason),
+                .platformCode = if (gone.platform_code) |code| @floatFromInt(code) else null,
+            });
         }
 
         /// Reduce the core's source-window context before its input message.

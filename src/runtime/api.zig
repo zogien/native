@@ -340,6 +340,7 @@ pub const Event = union(enum) {
     /// Pixels never ride events — frames feed the media-surface
     /// texture channel platform-side.
     video: platform.VideoEvent,
+    webview_process_gone: platform.WebViewProcessGoneEvent,
     files_dropped: platform.FileDropEvent,
     gpu_surface_frame: GpuSurfaceFrameEvent,
     gpu_surface_resized: GpuSurfaceResizeEvent,
@@ -370,6 +371,7 @@ pub const Event = union(enum) {
             .effects_wake => "effects_wake",
             .audio => "audio",
             .video => "video",
+            .webview_process_gone => "webview_process_gone",
             .files_dropped => "files_dropped",
             .gpu_surface_frame => "gpu_surface_frame",
             .gpu_surface_resized => "gpu_surface_resized",
@@ -423,6 +425,10 @@ pub fn App(comptime Runtime: type) type {
         context: *anyopaque,
         name: []const u8,
         source: platform.WebViewSource = platform.WebViewSource.html(""),
+        /// Set this when the app owns WebView recovery. Live views deliver the
+        /// exit event to event_fn in either mode. The default also asks the host
+        /// to reload the affected view at most once per 30 seconds.
+        handles_webview_process_gone: bool = false,
         source_fn: ?SourceFn = null,
         scene_fn: ?SceneFn = null,
         /// Portable shell frame planning. Results are copied into native

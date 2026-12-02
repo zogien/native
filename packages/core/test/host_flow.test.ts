@@ -40,11 +40,11 @@ test("host flow closes only prior-open windows and preserves neutral app notific
   for (const refusal of [1, 2, 3]) assert.equal(request(6, 7, refusal)[0], 1); assert.equal(request(6, 7, 4)[0], 0);
 });
 test("host flow admits every platform route and refuses invalid transport and route tags", () => {
-  for (let kind = 0; kind < 29; kind++) { const out = request(5, kind); assert.notEqual(out[0], 0); assert.ok(out.includes(0)); }
+  for (let kind = 0; kind < 30; kind++) { const out = request(5, kind); assert.notEqual(out[0], 0); assert.ok(out.includes(0)); }
   for (const stage of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) assert.equal(request(stage).length, 64);
   for (let n = 0; n < 64; n++) assert.throws(() => hostFlowPolicy(new Uint8Array(n)));
-  for (const [at, value] of [[0, 30], [1, 2], [2, 12]]) { const input = new Uint8Array(64); input.set([31, 1]); input[at!] = value!; assert.throws(() => hostFlowPolicy(input)); }
-  assert.throws(() => request(5, 29)); assert.throws(() => request(7, 27)); assert.throws(() => request(6, 10));
+  for (const [at, value] of [[0, 30], [1, 2], [2, 13]]) { const input = new Uint8Array(64); input.set([31, 1]); input[at!] = value!; assert.throws(() => hostFlowPolicy(input)); }
+  assert.throws(() => request(5, 30)); assert.throws(() => request(7, 28)); assert.throws(() => request(6, 10));
 });
 
 test("host flow rejects reserved bytes, invalid booleans and impossible queue facts", () => {
@@ -59,7 +59,7 @@ test("host flow rejects reserved bytes, invalid booleans and impossible queue fa
 });
 
 test("host flow owns journal entry, checkpoint and sealing order even on error unwind", () => {
-  for (let kind = 0; kind < 29; kind++) for (const recorded of [0, 1]) for (const dirty of [0, 1]) {
+  for (let kind = 0; kind < 30; kind++) for (const recorded of [0, 1]) for (const dirty of [0, 1]) {
     const trace = kind !== 4 && kind !== 20 || dirty !== 0;
     const entry: number[] = []; if (recorded) entry.push(1); if (trace) entry.push(2); entry.push(0);
     assert.deepEqual(Array.from(request(10, kind, recorded, dirty).subarray(0, entry.length)), entry);
@@ -67,4 +67,10 @@ test("host flow owns journal entry, checkpoint and sealing order even on error u
     assert.deepEqual(Array.from(request(11, kind, recorded).subarray(0, exit.length)), exit);
     assert.equal(request(6, 9, kind)[0], kind === 0 ? 1 : 0);
   }
+});
+
+test("recovery uses the elapsed time from the last reload", () => {
+  assert.equal(request(12, 0, 0, 0, 29999, 30000)[0], 0);
+  assert.equal(request(12, 0, 0, 0, 30000, 30000)[0], 1);
+  assert.equal(request(12, 0, 0, 0, 0xffffffff, 30000)[0], 1);
 });
