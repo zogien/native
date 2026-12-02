@@ -38,6 +38,7 @@ const GtkEventKind = enum(c_int) {
     /// A notification click: `command_name` carries the record token
     /// and `notification_activation` the click kind.
     notification_activation = 20,
+    webview_process_gone = 21,
 };
 
 const GtkEvent = extern struct {
@@ -110,6 +111,8 @@ const GtkEvent = extern struct {
     /// notification_activation: 0 for a click on the notification
     /// itself, 1 for its action button (`notification_records.Activation`).
     notification_activation: c_int,
+    /// webview_process_gone: the `platform.WebViewProcessGoneReason` value.
+    process_gone_reason: c_int,
 };
 
 const GtkCallback = *const fn (context: ?*anyopaque, event: *const GtkEvent) callconv(.c) void;
@@ -162,6 +165,7 @@ extern fn native_sdk_gtk_present_gpu_surface_pixels(host: *GtkHost, window_id: u
 extern fn native_sdk_gtk_create_webview(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, url: [*]const u8, url_len: usize, x: f64, y: f64, width: f64, height: f64, layer: c_int, transparent: c_int, bridge_enabled: c_int) c_int;
 extern fn native_sdk_gtk_set_webview_frame(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, x: f64, y: f64, width: f64, height: f64) c_int;
 extern fn native_sdk_gtk_navigate_webview(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, url: [*]const u8, url_len: usize) c_int;
+extern fn native_sdk_gtk_reload_webview(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize) c_int;
 extern fn native_sdk_gtk_set_webview_zoom(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, zoom: f64) c_int;
 extern fn native_sdk_gtk_set_webview_layer(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, layer: c_int) c_int;
 extern fn native_sdk_gtk_close_webview(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize) c_int;
@@ -429,6 +433,7 @@ pub const LinuxPlatform = struct {
                 .show_context_menu_fn = showContextMenu,
                 .create_webview_fn = createWebView,
                 .set_webview_frame_fn = setWebViewFrame,
+                .reload_webview_fn = reloadWebView,
                 .navigate_webview_fn = navigateWebView,
                 .set_webview_zoom_fn = setWebViewZoom,
                 .set_webview_layer_fn = setWebViewLayer,
@@ -638,6 +643,15 @@ fn gtkCallback(context: ?*anyopaque, event: *const GtkEvent) callconv(.c) void {
         .view_focused => state.emit(.{ .view_focused = .{
             .window_id = event.window_id,
             .label = event.view_label[0..event.view_label_len],
+        } }),
+        // WebKitGTK reports no exit code, and the web process is the only
+        // one whose exit it reports.
+        .webview_process_gone => state.emit(.{ .webview_process_gone = .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .process = .content,
+            .reason = @enumFromInt(event.process_gone_reason),
+            .timestamp_ns = event.timestamp_ns,
         } }),
         .shortcut => state.emit(.{ .shortcut = .{
             .id = event.shortcut_id[0..event.shortcut_id_len],
@@ -1321,6 +1335,13 @@ fn setWebViewFrame(context: ?*anyopaque, window_id: platform_mod.WindowId, label
         return error.UnsupportedChildWebViews;
     }
     if (native_sdk_gtk_set_webview_frame(self.host, window_id, label.ptr, label.len, frame.x, frame.y, frame.width, frame.height) == 0) return error.WebViewNotFound;
+}
+
+fn reloadWebView(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8) anyerror!void {
+    const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
+    if (self.web_engine == .chromium) return error.UnsupportedService;
+    // A closed view has nothing to reload.
+    _ = native_sdk_gtk_reload_webview(self.host, window_id, label.ptr, label.len);
 }
 
 fn navigateWebView(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8, url: []const u8) anyerror!void {

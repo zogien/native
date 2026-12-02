@@ -780,6 +780,14 @@ pub fn build(b: *std.Build) void {
         b.step("test-windows-host-loop", "Verify the Windows host's loop model against a real WebView").dependOn(&loop_run.step);
         test_step.dependOn(&loop_run.step);
 
+        // Engine process exits against the same production host and a real
+        // WebView: renderer crash, browser exit and relaunch, failed launch
+        // (see src/platform/windows/webview_process_test.cpp).
+        const process_test = windowsHostHarness(b, "windows-webview-process-test", "src/platform/windows/webview_process_test.cpp", loop_target, optimize);
+        const process_run = windowsHostHarnessRun(b, process_test, loop_target);
+        b.step("test-windows-webview-process", "Verify the Windows host's WebView engine exit reports and recovery").dependOn(&process_run.step);
+        test_step.dependOn(&process_run.step);
+
         // Session end (logoff, shutdown, Restart Manager) against the same
         // production host, sent from a second process the way Windows
         // sends it (see src/platform/windows/session_end_test.cpp).

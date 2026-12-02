@@ -510,8 +510,10 @@ export type WebViewProcess = "content" | "browser";
 export type WebViewProcessGoneReason = "crashed" | "killed" | "out_of_memory" | "launch_failed" | "exited" | "unknown";
 
 /// A main-document engine exit. Export webViewProcessGoneMsg to own recovery,
-/// including when the function returns null. WKWebView supplies no platform
-/// code. Chromium supplies CEF's renderer error code.
+/// including when the function returns null. `process` is "browser" only for
+/// WebView2's browser process. WKWebView and WebKitGTK supply no platform code.
+/// Chromium supplies CEF's renderer error code. WebView2 supplies the process
+/// exit code, or the HRESULT when the engine failed to start.
 export interface WebViewProcessGoneEvent {
   readonly windowId: number;
   readonly label: string;

@@ -35,7 +35,20 @@ typedef enum {
      * record token and notification_activation the click kind
      * (0 the notification itself, 1 its action button). */
     NATIVE_SDK_GTK_EVENT_NOTIFICATION_ACTIVATION = 20,
+    /* A WebView's web process terminated: view_label names the view and
+     * process_gone_reason carries the platform.WebViewProcessGoneReason. */
+    NATIVE_SDK_GTK_EVENT_WEBVIEW_PROCESS_GONE = 21,
 } native_sdk_gtk_event_kind_t;
+
+/* Wire values shared with platform.WebViewProcessGoneReason. */
+typedef enum {
+    NATIVE_SDK_GTK_PROCESS_CRASHED,
+    NATIVE_SDK_GTK_PROCESS_KILLED,
+    NATIVE_SDK_GTK_PROCESS_OUT_OF_MEMORY,
+    NATIVE_SDK_GTK_PROCESS_LAUNCH_FAILED,
+    NATIVE_SDK_GTK_PROCESS_EXITED,
+    NATIVE_SDK_GTK_PROCESS_UNKNOWN,
+} native_sdk_gtk_process_gone_reason_t;
 
 typedef struct {
     native_sdk_gtk_event_kind_t kind;
@@ -106,6 +119,8 @@ typedef struct {
     uint32_t menu_item_id;
     /* NOTIFICATION_ACTIVATION: 0 body click, 1 action button. */
     int notification_activation;
+    /* WEBVIEW_PROCESS_GONE: a native_sdk_gtk_process_gone_reason_t. */
+    int process_gone_reason;
 } native_sdk_gtk_event_t;
 
 /* One context-menu entry crossing the C ABI (the same shape the macOS
@@ -291,6 +306,9 @@ int native_sdk_gtk_present_gpu_surface_pixels(native_sdk_gtk_host_t *host, uint6
 int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len, double x, double y, double width, double height, int layer, int transparent, int bridge_enabled);
 int native_sdk_gtk_set_webview_frame(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, double x, double y, double width, double height);
 int native_sdk_gtk_navigate_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len);
+/* Reload the content the SDK last assigned to the view, starting a new web
+ * process when the old one terminated. 0 when the view does not exist. */
+int native_sdk_gtk_reload_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len);
 int native_sdk_gtk_set_webview_zoom(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, double zoom);
 int native_sdk_gtk_set_webview_layer(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, int layer);
 int native_sdk_gtk_close_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len);
