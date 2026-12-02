@@ -318,6 +318,7 @@ pub const Runtime = struct {
     /// and arms nothing — including a rebuild the app performs from its
     /// own deactivation callback.
     app_active: bool = true,
+    quit_requested: bool = false,
     /// Whether the app's stop hook (`App.stop`) has been delivered.
     /// Normally the platform's `.app_shutdown` event delivers it; the
     /// run loop's exit path checks this flag and delivers a missed stop
@@ -328,7 +329,6 @@ pub const Runtime = struct {
     /// silences audio, disarms timers, and severs its services binding
     /// there) because their own deinit typically runs from a `defer` in
     /// main AFTER the runner has already destroyed platform and runtime.
-    quit_requested: bool = false,
     app_stop_delivered: bool = false,
     started_timestamp_ns: u64 = 0,
     timestamp_ns: i128 = 0,

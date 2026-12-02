@@ -425,6 +425,9 @@ pub fn App(comptime Runtime: type) type {
         context: *anyopaque,
         name: []const u8,
         source: platform.WebViewSource = platform.WebViewSource.html(""),
+        /// Set this when the app owns WebView recovery. Live views deliver the
+        /// exit event to event_fn in either mode. The default also asks the host
+        /// to reload the affected view at most once per 30 seconds.
         handles_webview_process_gone: bool = false,
         source_fn: ?SourceFn = null,
         scene_fn: ?SceneFn = null,

@@ -834,13 +834,15 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             /// also declare canvas scroll regions should leave this
             /// null (regions consume wheel input themselves).
             on_wheel: ?*const fn (wheel: platform.WheelEvent) ?MsgT = null,
+            /// Map a WebView process exit to an optional message. Installing this
+            /// callback gives the app ownership of recovery, including when it returns null.
+            on_webview_process_gone: ?*const fn (platform.WebViewProcessGoneEvent) ?MsgT = null,
             /// Optional mapping from an OS file drop into a message. This
             /// app-level channel receives every drop after any targeted
             /// canvas widget handler, with the source window/view, optional
             /// view-local point, and the complete path list intact. The
             /// paths are borrowed for the callback; dispatch copies any
             /// bytes the model retains through the ordinary update path.
-            on_webview_process_gone: ?*const fn (platform.WebViewProcessGoneEvent) ?MsgT = null,
             on_drop: ?*const fn (drop: platform.FileDropEvent) ?MsgT = null,
             /// Optional mapping from runtime timer events (started via
             /// `runtime.startTimer`) into messages. Framework-reserved timer
@@ -891,6 +893,10 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             /// continuous controls in the secondary windows model-driven
             /// (echo `on_change`/`on_scroll` values back into `value`).
             sync: ?*const fn (model: *ModelT, layout: canvas.WidgetLayoutTree) void = null,
+            /// Project a reload token for each live WebView by window ID and label.
+            /// The first value establishes the baseline. Changing it reloads that
+            /// view's last declared content, including a main window's inline HTML.
+            webview_reload_token: ?*const fn (*const ModelT, platform.WindowId, []const u8) u64 = null,
             /// Model-derived webview panes, re-applied after every rebuild
             /// (so also on resize and every dispatched Msg): each pane
             /// snaps its scene-declared webview to a canvas widget's
@@ -900,7 +906,6 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             /// Engine-agnostic: the webview backend is whatever the build
             /// selected (`-Dweb-engine=system|cef`); platforms without
             /// child webviews log a warning and continue.
-            webview_reload_token: ?*const fn (*const ModelT, platform.WindowId, []const u8) u64 = null,
             web_panes: ?*const fn (model: *const ModelT, out: []WebViewPane) usize = null,
             web_pane_policy: ?web_pane_policy.Policy = null,
             /// Menu-bar extra installed once, on the installing frame.
@@ -3691,12 +3696,6 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             return .{ .tree = tree, .layout = layout };
         }
 
-        /// Re-apply the model-derived webview panes against the freshly
-        /// computed widget layout: resolve each pane's anchor widget to a
-        /// frame, then patch the scene's webview shell view when the
-        /// frame, URL, or reload token changed. Failures degrade to a
-        /// logged warning so a missing webview or a denied origin never
-        /// takes the render loop down.
         fn applyWebViewReloadTokens(self: *Self, runtime: *Runtime) void {
             const project = self.options.webview_reload_token orelse return;
             for (runtime.windows[0..runtime.window_count]) |*window| {
@@ -3716,6 +3715,12 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                 ui_app_log.warn("reload of WebView {d}/{s} failed: {s}", .{ id, label, @errorName(err) });
         }
 
+        /// Re-apply the model-derived webview panes against the freshly
+        /// computed widget layout: resolve each pane's anchor widget to a
+        /// frame, then patch the scene's webview shell view when the
+        /// frame, URL, or reload token changed. Failures degrade to a
+        /// logged warning so a missing webview or a denied origin never
+        /// takes the render loop down.
         fn applyWebPanes(self: *Self, runtime: *Runtime, window_id: platform.WindowId, layout: canvas.WidgetLayoutTree) void {
             const panes_fn = self.options.web_panes orelse return;
             var panes: [max_web_panes]WebViewPane = undefined;

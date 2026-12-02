@@ -2800,12 +2800,11 @@ pub const Appearance = struct {
     high_contrast: bool = false,
 };
 
-/// A platform child view gained keyboard focus through native input.
-/// Canvas/GPU input reports its own focus edge with the input event;
-/// native webviews and controls need this explicit inverse edge because
-/// their pointer stream never crosses the runtime.
 pub const WebViewProcess = enum(u8) { content, browser };
 pub const WebViewProcessGoneReason = enum(u8) { crashed, killed, out_of_memory, launch_failed, exited, unknown };
+
+/// Reports the engine process that exited for one window and WebView label.
+/// The host supplies a normalized reason and, when available, its exit code.
 pub const WebViewProcessGoneEvent = struct {
     window_id: WindowId,
     label: []const u8,
@@ -2816,6 +2815,10 @@ pub const WebViewProcessGoneEvent = struct {
     timestamp_ns: u64,
 };
 
+/// A platform child view gained keyboard focus through native input.
+/// Canvas/GPU input reports its own focus edge with the input event;
+/// native webviews and controls need this explicit inverse edge because
+/// their pointer stream never crosses the runtime.
 pub const ViewFocusEvent = struct {
     window_id: WindowId = 1,
     label: []const u8,
@@ -3621,6 +3624,8 @@ pub const PlatformServices = struct {
         return set_fn(self.context, window_id, label, frame);
     }
 
+    /// Reload the last source or URL the SDK assigned to this view. Hosts ignore
+    /// a view that has closed. A host without reload support returns UnsupportedService.
     pub fn reloadWebView(self: PlatformServices, window_id: WindowId, label: []const u8) anyerror!void {
         const reload = self.reload_webview_fn orelse return error.UnsupportedService;
         try reload(self.context, window_id, label);
