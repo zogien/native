@@ -280,6 +280,8 @@ export function windows(model: Model): readonly WindowDescriptor[] {
 
 Export `webPanes(model: Model): readonly WebViewPane[]` from `core.ts`, importing `WebViewPane` from `@native-sdk/core/events`. Each descriptor supplies byte `label` and `url`, nullable byte `anchor`, numeric `x`, `y`, `width`, `height`, and `reloadToken`. The label names an existing manifest WebView parented to the canvas. An anchor names a canvas widget's semantics label and uses its measured bounds; `anchor: null` uses the explicit frame. A URL change navigates, and a token change reloads.
 
+On macOS a renderer exit reloads the affected WebView's last SDK-declared content once per 30 seconds. Export `webViewProcessGoneMsg(event: WebViewProcessGoneEvent): Msg | null` to own recovery, including when returning null. Import the record from `@native-sdk/core/events`. Change a pane's `reloadToken` to recover it. For other named views or a main WebView, export `webViewReloadToken(model: Model, windowId: number, label: Uint8Array): number` and change that view's token. Zig UiApp uses `on_webview_process_gone` and can reload window sources with `runtime.reloadWindows(app)` or navigate a child by label.
+
 The adapter copies helper-result bytes into native-owned storage before OS reconciliation. It consumes the first four descriptors in declaration order. Labels are bounded to 64 bytes, anchors to 256 bytes, and URLs to the platform's URL budget. Geometry must fit finite f32 canvas points; dimensions are nonnegative. Reload tokens are nonnegative safe integers. Navigation still obeys manifest origin policy. Panes reconcile after rebuild and presentation; they do not create WebViews or bypass OS policy.
 
 ### The init command
