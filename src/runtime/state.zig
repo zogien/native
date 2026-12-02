@@ -23,6 +23,8 @@ pub fn copySourceInto(storage: *RuntimeSourceStorage, source: platform.WebViewSo
 }
 
 pub const RuntimeWindow = struct {
+    webview_reload_token: ?u64 = null,
+    last_webview_recovery_ns: ?u64 = null,
     info: platform.WindowInfo = .{},
     main_view_id: platform.ViewId = 0,
     source: ?platform.WebViewSource = null,
@@ -80,6 +82,8 @@ pub const RuntimeMainWebViewState = struct {
 };
 
 pub const RuntimeWebView = struct {
+    webview_reload_token: ?u64 = null,
+    last_webview_recovery_ns: ?u64 = null,
     window_drag_regions: bool = false,
     id: platform.ViewId = 0,
     window_id: platform.WindowId = 1,

@@ -108,6 +108,7 @@ const EventTag = enum(u8) {
     tray_command = 27,
     notification_command = 28,
     widget_context_menu_action = 29,
+    webview_process_gone = 30,
 };
 
 /// File magic: first eight bytes of every session journal.
@@ -217,6 +218,7 @@ fn formatLayoutDescription(comptime epoch: u32) []const u8 {
             "surface_resized=" ++ layout_fingerprint.describe(platform.Surface) ++ "\n" ++
             "window_frame_changed=" ++ layout_fingerprint.describe(platform.WindowState) ++ "\n" ++
             "window_focused=" ++ layout_fingerprint.describe(platform.WindowId) ++ "\n" ++
+            "webview_process_gone=" ++ layout_fingerprint.describe(platform.WebViewProcessGoneEvent) ++ "\n" ++
             "view_focused=" ++ layout_fingerprint.describe(platform.ViewFocusEvent) ++ "\n" ++
             "bridge_message=" ++ layout_fingerprint.describe(platform.BridgeMessage) ++ "\n" ++
             "tray_action=" ++ layout_fingerprint.describe(platform.TrayItemId) ++ "\n" ++

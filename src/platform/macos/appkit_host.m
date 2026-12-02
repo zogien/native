@@ -454,6 +454,8 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 @end
 
 @interface NativeSdkWebView : WKWebView <NSDraggingDestination>
+@property(nonatomic, copy) NSURL *declaredURL;
+@property(nonatomic, copy) NSString *declaredHTML;
 @property(nonatomic, assign) BOOL windowDragRegions;
 @property(nonatomic, assign) uint64_t dragPressSequence;
 - (void)probeWindowDrag:(NSEvent *)event;
@@ -1134,6 +1136,7 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
  * by runWithCallback's drainPendingPreRunStop calls once the pre-run
  * dispatch that carried it has returned. */
 @property(nonatomic, assign) BOOL pendingPreRunStop;
+@property(nonatomic, assign) BOOL stopRequested;
 @property(nonatomic, assign) BOOL observesApplicationActivation;
 @property(nonatomic, assign) BOOL observesAppearanceChanges;
 @property(nonatomic, assign) NSInteger bridgeFrameKeepalive;
@@ -9634,6 +9637,7 @@ static id g_native_sdk_web_data_store = nil;
     webview.autoresizingMask = NSViewNotSizable;
     [window.contentView addSubview:webview positioned:NSWindowAbove relativeTo:nil];
     [webview loadRequest:[NSURLRequest requestWithURL:targetURL]];
+    ((NativeSdkWebView *)webview).declaredURL = targetURL;
     self.childWebViews[key] = webview;
     if (bridgeEnabled) [self.bridgeEnabledChildWebViewKeys addObject:key];
     [self reorderWebViewsInWindow:windowId];
@@ -9668,6 +9672,8 @@ static id g_native_sdk_web_data_store = nil;
         WKWebView *webView = [self ensureMainWebViewForWindowId:windowId];
         if (!webView || !targetURL) return NO;
         if (![self allowsNavigationURL:targetURL]) return NO;
+        ((NativeSdkWebView *)webView).declaredURL = targetURL;
+        ((NativeSdkWebView *)webView).declaredHTML = nil;
         [webView loadRequest:[NSURLRequest requestWithURL:targetURL]];
         [self scheduleBridgeFrames];
         return YES;
@@ -9675,6 +9681,8 @@ static id g_native_sdk_web_data_store = nil;
     WKWebView *webview = self.childWebViews[[self webViewKeyForWindow:windowId label:label]];
     if (!webview || !targetURL) return NO;
     if (![self allowsNavigationURL:targetURL]) return NO;
+    ((NativeSdkWebView *)webview).declaredURL = targetURL;
+    ((NativeSdkWebView *)webview).declaredHTML = nil;
     [webview loadRequest:[NSURLRequest requestWithURL:targetURL]];
     [self scheduleBridgeFrames];
     return YES;
@@ -12912,22 +12920,53 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 }
 
 - (void)loadSource:(NSString *)source kind:(NSInteger)kind assetRoot:(NSString *)assetRoot entry:(NSString *)entry origin:(NSString *)origin spaFallback:(BOOL)spaFallback windowId:(uint64_t)windowId {
-    WKWebView *webView = [self ensureMainWebViewForWindowId:windowId];
+    NativeSdkWebView *webView = (NativeSdkWebView *)[self ensureMainWebViewForWindowId:windowId];
     NativeSdkAssetSchemeHandler *assetSchemeHandler = [self assetHandlerForWindowId:windowId];
     if (kind == 1) {
         NSURL *url = [NSURL URLWithString:source];
         if (url) {
+            webView.declaredHTML = nil;
+            webView.declaredURL = url;
             [webView loadRequest:[NSURLRequest requestWithURL:url]];
         }
     } else if (kind == 2) {
         [assetSchemeHandler configureWithRootPath:assetRoot entryPath:entry spaFallback:spaFallback];
         NSURL *url = NativeSdkAssetEntryURL(origin.length > 0 ? origin : @"zero://app", entry.length > 0 ? entry : @"index.html");
         if (url) {
+            webView.declaredHTML = nil;
+            webView.declaredURL = url;
             [webView loadRequest:[NSURLRequest requestWithURL:url]];
         }
     } else {
+        webView.declaredHTML = source;
+        webView.declaredURL = nil;
         [webView loadHTMLString:source baseURL:nil];
     }
+}
+
+- (NativeSdkWebView *)existingWebViewInWindow:(uint64_t)windowId label:(NSString *)label {
+    return (NativeSdkWebView *)([label isEqualToString:@"main"] ? self.webViews[@(windowId)] :
+        self.childWebViews[[self webViewKeyForWindow:windowId label:label]]);
+}
+
+- (void)reloadWebViewInWindow:(uint64_t)windowId label:(NSString *)label {
+    NativeSdkWebView *view = [self existingWebViewInWindow:windowId label:label];
+    if (view.declaredURL) [view loadRequest:[NSURLRequest requestWithURL:view.declaredURL]];
+    else if (view.declaredHTML) [view loadHTMLString:view.declaredHTML baseURL:nil];
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    NativeSdkWebView *view = (NativeSdkWebView *)webView;
+    uint64_t timestamp = NativeSdkTimestampNanoseconds();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.didShutdown || self.stopRequested || [self existingWebViewInWindow:view.windowId label:view.viewLabel] != view) return;
+        const char *label = view.viewLabel.UTF8String;
+        [self emitEvent:(native_sdk_appkit_event_t){
+            .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_PROCESS_GONE,
+            .window_id = view.windowId, .view_label = label, .view_label_len = strlen(label),
+            .timestamp_ns = timestamp, .process_gone_reason = NATIVE_SDK_PROCESS_UNKNOWN,
+        }];
+    });
 }
 
 - (void)setAllowedNavigationOrigins:(NSArray<NSString *> *)origins externalURLs:(NSArray<NSString *> *)externalURLs externalAction:(NSInteger)externalAction {
@@ -14093,6 +14132,7 @@ void native_sdk_appkit_wake(native_sdk_appkit_host_t *host) {
 
 void native_sdk_appkit_stop(native_sdk_appkit_host_t *host) {
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    object.stopRequested = YES;
     /* The HOST side's shutdown request — a failed event emit asks for
      * the teardown (see RunState.emit's catch in macos/root.zig). Not
      * the quit verb's landing point: that is
@@ -14119,6 +14159,7 @@ void native_sdk_appkit_stop(native_sdk_appkit_host_t *host) {
 
 void native_sdk_appkit_request_stop(native_sdk_appkit_host_t *host) {
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    object.stopRequested = YES;
     /* The quit VERB's landing point (fx.quitApp). The verb arrives MID
      * DISPATCH — some update returned it, so the runtime is still
      * inside that event's dispatch. Emitting SHUTDOWN here would nest
@@ -14483,6 +14524,12 @@ int native_sdk_appkit_set_webview_frame(native_sdk_appkit_host_t *host, uint64_t
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
     NSString *labelString = label ? [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding] : @"";
     return [object setWebViewFrameInWindow:window_id label:labelString ?: @"" x:x y:y width:width height:height] ? 1 : 0;
+}
+
+void native_sdk_appkit_reload_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    NSString *name = [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding];
+    if (name) [object reloadWebViewInWindow:window_id label:name];
 }
 
 int native_sdk_appkit_navigate_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len) {

@@ -10198,7 +10198,7 @@ fn journalCodecCompare(comptime name: []const u8, value: anytype) !void {
     };
 }
 
-test "compiled journal codec preserves all 29 event layouts and native default telemetry" {
+test "compiled journal codec preserves every platform event layout and native default telemetry" {
     const Event = native_sdk.platform.Event;
     inline for (@typeInfo(Event).@"union".fields) |field| {
         try journalCodecCompare("Event", @unionInit(Event, field.name, journalCodecInitial(field.type)));

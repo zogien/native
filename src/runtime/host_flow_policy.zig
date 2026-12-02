@@ -3,8 +3,8 @@ const std = @import("std");
 const platform = @import("../platform/root.zig");
 const api = @import("api.zig");
 pub const Policy = ?*const fn ([]const u8, []u8) usize;
-pub const Stage = enum(u8) { enqueue, take, enter, turn, error_selection, platform_event, gate, app_event, run, cleanup, journal_enter, journal_exit };
-pub const Action = enum(u8) { end, install, lap_start, reserve, start, extensions_start, lifecycle_start, lap_started, scene, load, lap_loaded, startup_dirty, start_log, activate, deactivate, tooltip_reset, lifecycle_activate, lifecycle_deactivate, emit_activate, emit_deactivate, appearance, text_generation, appearance_event, surface, surface_window, surface_layout, surface_emit, surface_dirty, surface_log, capture_open, window_update, window_layout, window_save, window_log, window_close, focus_window, dirty, focus_view, frame, bridge, tray_log, shortcut_event, shortcut_emit, command_dirty, gpu_resize_log, drop_route, drop_widget, drop_event, drop_emit, lifecycle_stop, extensions_stop, mark_stop, stop, stop_log, command_tray_action, command_shortcut, command_native_command, command_menu_command, command_tray_command, command_notification_command, event_timer, event_audio, event_video, event_wake, capability_gpu_surface_frame, capability_gpu_surface_resized, capability_gpu_surface_input, capability_gpu_surface_scroll_driver, capability_context_menu_action, capability_widget_context_menu_action, capability_widget_accessibility_action };
+pub const Stage = enum(u8) { enqueue, take, enter, turn, error_selection, platform_event, gate, app_event, run, cleanup, journal_enter, journal_exit, webview_recovery };
+pub const Action = enum(u8) { end, install, lap_start, reserve, start, extensions_start, lifecycle_start, lap_started, scene, load, lap_loaded, startup_dirty, start_log, activate, deactivate, tooltip_reset, lifecycle_activate, lifecycle_deactivate, emit_activate, emit_deactivate, appearance, text_generation, appearance_event, surface, surface_window, surface_layout, surface_emit, surface_dirty, surface_log, capture_open, window_update, window_layout, window_save, window_log, window_close, focus_window, dirty, focus_view, frame, bridge, tray_log, shortcut_event, shortcut_emit, command_dirty, gpu_resize_log, drop_route, drop_widget, drop_event, drop_emit, lifecycle_stop, extensions_stop, mark_stop, stop, stop_log, command_tray_action, command_shortcut, command_native_command, command_menu_command, command_tray_command, command_notification_command, event_timer, event_audio, event_video, event_wake, capability_gpu_surface_frame, capability_gpu_surface_resized, capability_gpu_surface_input, capability_gpu_surface_scroll_driver, capability_context_menu_action, capability_widget_context_menu_action, capability_widget_accessibility_action, webview_process_gone };
 pub const Facts = struct { kind: u8 = 0, a: u8 = 0, b: u8 = 0, count: usize = 0, used: usize = 0, cost: usize = 0, head: usize = 0, delivered: usize = 0 };
 pub const Plan = [64]u8;
 pub fn plan(callback: *const fn ([]const u8, []u8) usize, stage: Stage, f: Facts) Plan {
@@ -69,6 +69,7 @@ pub fn validResult(stage: Stage, f: Facts, result: []const u8) bool {
                     .capability_widget_context_menu_action => 26,
                     .event_audio => 27,
                     .event_video => 28,
+                    .webview_process_gone => 29,
                 };
                 if (kind != f.kind) return false;
             } else if (stage == .app_event) {
@@ -83,7 +84,7 @@ pub fn validResult(stage: Stage, f: Facts, result: []const u8) bool {
         }
         return ended;
     }
-    const max: u8 = if (stage == .gate and f.kind != 4) 1 else 2;
+    const max: u8 = if (stage == .webview_recovery or (stage == .gate and f.kind != 4)) 1 else 2;
     return result[0] <= max and (stage != .enter or result[0] != 0) and std.mem.allEqual(u8, result[1..], 0);
 }
 pub fn gate(callback: *const fn ([]const u8, []u8) usize, kind: u8, a: u8, b: u8) u8 {
@@ -120,6 +121,7 @@ pub fn eventKind(value: platform.Event) u8 {
         .widget_context_menu_action => 26,
         .audio => 27,
         .video => 28,
+        .webview_process_gone => 29,
     };
 }
 pub fn appKind(value: api.Event) u8 {
@@ -151,5 +153,6 @@ pub fn appKind(value: api.Event) u8 {
         .canvas_widget_change => 24,
         .window_closed => 25,
         .automation_provenance => 26,
+        .webview_process_gone => 27,
     };
 }

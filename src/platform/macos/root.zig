@@ -57,6 +57,7 @@ const AppKitEventKind = enum(c_int) {
     /// A notification click: `command_name` carries the record token
     /// and `notification_activation` the click kind.
     notification_activation = 24,
+    webview_process_gone = 25,
 };
 
 const AppKitEvent = extern struct {
@@ -162,6 +163,9 @@ const AppKitEvent = extern struct {
     /// notification_activation: 0 for a click on the notification
     /// itself, 1 for its action button (`notification_records.Activation`).
     notification_activation: c_int,
+    process_gone_reason: c_int,
+    has_process_code: c_int,
+    process_code: i64,
 };
 
 const AppKitCallback = *const fn (context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) void;
@@ -271,6 +275,7 @@ extern fn native_sdk_appkit_remove_gpu_surface_image(host: *AppKitHost, image_id
 extern fn native_sdk_appkit_update_widget_accessibility(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, nodes: [*]const AppKitWidgetAccessibilityNode, node_count: usize) c_int;
 extern fn native_sdk_appkit_create_webview(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, url: [*]const u8, url_len: usize, x: f64, y: f64, width: f64, height: f64, layer: c_int, transparent: c_int, bridge_enabled: c_int) c_int;
 extern fn native_sdk_appkit_set_webview_frame(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, x: f64, y: f64, width: f64, height: f64) c_int;
+extern fn native_sdk_appkit_reload_webview(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize) void;
 extern fn native_sdk_appkit_navigate_webview(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, url: [*]const u8, url_len: usize) c_int;
 extern fn native_sdk_appkit_set_webview_zoom(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, zoom: f64) c_int;
 extern fn native_sdk_appkit_set_webview_layer(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, layer: c_int) c_int;
@@ -850,6 +855,7 @@ pub const MacPlatform = struct {
                 .release_view_surface_fn = releaseViewSurface,
                 .create_webview_fn = createWebView,
                 .set_webview_frame_fn = setWebViewFrame,
+                .reload_webview_fn = reloadWebView,
                 .navigate_webview_fn = navigateWebView,
                 .set_webview_zoom_fn = setWebViewZoom,
                 .set_webview_layer_fn = setWebViewLayer,
@@ -1090,6 +1096,14 @@ fn appkitCallback(context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) 
                 .maximized = event.maximized != 0,
             } });
         },
+        .webview_process_gone => state.emit(.{ .webview_process_gone = .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .process = .content,
+            .reason = @enumFromInt(event.process_gone_reason),
+            .platform_code = if (event.has_process_code != 0) event.process_code else null,
+            .timestamp_ns = event.timestamp_ns,
+        } }),
         .view_focused => state.emit(.{ .view_focused = .{
             .window_id = event.window_id,
             .label = event.view_label[0..event.view_label_len],
@@ -2421,6 +2435,11 @@ fn createWebView(context: ?*anyopaque, options: platform_mod.WebViewOptions) any
 fn setWebViewFrame(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8, frame: geometry.RectF) anyerror!void {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
     if (native_sdk_appkit_set_webview_frame(self.host, window_id, label.ptr, label.len, frame.x, frame.y, frame.width, frame.height) == 0) return error.WebViewNotFound;
+}
+
+fn reloadWebView(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8) anyerror!void {
+    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    native_sdk_appkit_reload_webview(self.host, window_id, label.ptr, label.len);
 }
 
 fn navigateWebView(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8, url: []const u8) anyerror!void {

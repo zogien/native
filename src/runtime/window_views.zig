@@ -292,6 +292,8 @@ pub fn RuntimeWindowViews(comptime Runtime: type) type {
         /// its journal. No runtime bookkeeping here: the shutdown event
         /// owns the teardown.
         pub fn quitApp(self: *Runtime) anyerror!void {
+            self.quit_requested = true;
+            errdefer self.quit_requested = false;
             try self.options.platform.services.quitApp();
         }
 

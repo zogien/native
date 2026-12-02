@@ -189,6 +189,61 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             try completeBridgeResponse(self, source.window_id, source.webview_label, response);
         }
 
+        pub fn tracePlatformEvent(self: *Runtime, event: platform.Event) void {
+            if (event != .webview_process_gone) {
+                log(self, "platform.event", null, &.{trace.string("event", event.name())});
+                return;
+            }
+            const gone = event.webview_process_gone;
+            const fields = [_]trace.Field{
+                trace.string("event", event.name()),             trace.uint("window_id", gone.window_id),       trace.string("label", gone.label),
+                trace.string("process", @tagName(gone.process)), trace.string("reason", @tagName(gone.reason)), trace.int("platform_code", gone.platform_code orelse 0),
+            };
+            log(self, "platform.event", null, fields[0..if (gone.platform_code != null) fields.len else fields.len - 1]);
+        }
+
+        pub fn handleWebViewProcessGone(self: *Runtime, app: App, gone: platform.WebViewProcessGoneEvent) !void {
+            const fields = [_]trace.Field{ trace.uint("window_id", gone.window_id), trace.string("label", gone.label), trace.string("reason", @tagName(gone.reason)), trace.string("process", @tagName(gone.process)) };
+            const last = recoverySlot(self, gone) orelse {
+                log(self, "webview.recovery.ignored", "view closed or application stopping", &fields);
+                return;
+            };
+            if (!app.handles_webview_process_gone) recoverWebView(self, app, gone, last, &fields);
+            try dispatchEvent(self, app, .{ .webview_process_gone = gone });
+        }
+
+        fn recoverWebView(self: *Runtime, app: App, gone: platform.WebViewProcessGoneEvent, last: *?u64, fields: []const trace.Field) void {
+            // Saturate before passing the observation across the policy ABI.
+            const elapsed_ms: u32 = if (last.*) |previous| @intCast(@min((gone.timestamp_ns -| previous) / std.time.ns_per_ms, std.math.maxInt(u32))) else std.math.maxInt(u32);
+            const interval_ms = 30 * std.time.ms_per_s;
+            const recover = if (app.host_flow_policy) |policy|
+                host_flow.plan(policy, .webview_recovery, .{ .count = elapsed_ms, .used = interval_ms })[0] == 1
+            else
+                elapsed_ms >= interval_ms;
+            if (!recover) {
+                log(self, "webview.recovery.gave_up", "repeated exit within the recovery interval", fields);
+                return;
+            }
+            // Record the decision before invoking the host. Replay can use a
+            // different host, and its service availability must not change the interval.
+            last.* = gone.timestamp_ns;
+            self.options.platform.services.reloadWebView(gone.window_id, gone.label) catch |err| {
+                log(self, "webview.recovery.failed", @errorName(err), fields);
+                return;
+            };
+            log(self, "webview.recovery.reload", "reloaded declared content", fields);
+        }
+
+        fn recoverySlot(self: *Runtime, gone: platform.WebViewProcessGoneEvent) ?*?u64 {
+            if (self.app_stop_delivered or self.quit_requested) return null;
+            const index = WindowViewMethods().findWindowIndexById(self, gone.window_id) orelse return null;
+            const window = &self.windows[index];
+            if (!window.info.open) return null;
+            if (std.mem.eql(u8, gone.label, "main")) return if (window.source != null) &window.last_webview_recovery_ns else null;
+            const child = WindowViewMethods().findWebViewIndex(self, gone.window_id, gone.label) orelse return null;
+            return &self.webviews[child].last_webview_recovery_ns;
+        }
+
         pub fn dispatchPlatformEvent(self: *Runtime, app: App, event_value: platform.Event) anyerror!void {
             const policy = app.host_flow_policy orelse return native_reference.RuntimeFlow(Runtime).dispatchPlatformEvent(self, app, event_value);
             const kind = host_flow.eventKind(event_value);
@@ -196,7 +251,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             for (entry) |action| switch (action) {
                 0 => break,
                 1 => self.options.session_recorder.?.stageEvent(event_value),
-                2 => log(self, "platform.event", null, &.{trace.string("event", event_value.name())}),
+                2 => tracePlatformEvent(self, event_value),
                 else => unreachable,
             };
             defer {
@@ -396,6 +451,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 .dirty => {
                     self.invalidated = true;
                 },
+                .webview_process_gone => try handleWebViewProcessGone(self, app, event_value.webview_process_gone),
                 .focus_view => {
                     const focus = event_value.view_focused;
                     try WindowViewMethods().setFocusedView(self, focus.window_id, focus.label);

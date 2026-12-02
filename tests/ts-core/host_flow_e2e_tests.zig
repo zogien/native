@@ -7,7 +7,7 @@ const Pump = sdk.runtime.testing.host_event_pump.HostEventPump;
 const ReferencePump = sdk.runtime.testing.host_event_pump_reference.HostEventPump;
 const Reference = sdk.runtime.testing.host_flow_reference.RuntimeFlow(sdk.Runtime);
 const Harness = sdk.TestHarness();
-var stages: [12]usize = @splat(0);
+var stages: [std.meta.fields(p.Stage).len]usize = @splat(0);
 fn observed(input: []const u8, output: []u8) usize {
     if (input[0] == 31) stages[input[2]] += 1;
     return core.nativeEffectPolicy(input, output);
@@ -269,7 +269,7 @@ test "compiled host flow preserves run cleanup stop-once and configuration-failu
 test "compiled host flow validates response ownership extents and typed action compatibility" {
     _ = core.initialModel();
     defer core.rt.frameReset();
-    for (0..29) |kind| {
+    for (0..30) |kind| {
         const facts = p.Facts{ .kind = @intCast(kind) };
         const plan = p.plan(observed, .platform_event, facts);
         try std.testing.expect(p.validResult(.platform_event, facts, &plan));
@@ -286,6 +286,8 @@ test "compiled host flow validates response ownership extents and typed action c
     _ = p.plan(observed, .run, .{});
     core.rt.frameReset();
     try exact(saved, before);
+    try std.testing.expectEqual(@as(u8, 0), p.plan(observed, .webview_recovery, .{ .count = 29_999, .used = 30_000 })[0]);
+    try std.testing.expectEqual(@as(u8, 1), p.plan(observed, .webview_recovery, .{ .count = 30_000, .used = 30_000 })[0]);
     for (stages) |count| try std.testing.expect(count > 0);
 }
 

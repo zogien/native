@@ -328,6 +328,7 @@ pub const Runtime = struct {
     /// silences audio, disarms timers, and severs its services binding
     /// there) because their own deinit typically runs from a `defer` in
     /// main AFTER the runner has already destroyed platform and runtime.
+    quit_requested: bool = false,
     app_stop_delivered: bool = false,
     started_timestamp_ns: u64 = 0,
     timestamp_ns: i128 = 0,
@@ -728,6 +729,8 @@ pub const Runtime = struct {
     pub const run = FlowMethods.run;
     pub const emitWindowEvent = FlowMethods.emitWindowEvent;
     pub const respondToBridge = FlowMethods.respondToBridge;
+    pub const tracePlatformEvent = FlowMethods.tracePlatformEvent;
+    pub const handleWebViewProcessGone = FlowMethods.handleWebViewProcessGone;
     pub const dispatchPlatformEvent = FlowMethods.dispatchPlatformEvent;
     pub const dispatchEvent = FlowMethods.dispatchEvent;
     pub const recordDispatchError = FlowMethods.recordDispatchError;
@@ -737,7 +740,7 @@ pub const Runtime = struct {
     pub const dispatchAutomationCommand = FlowMethods.dispatchAutomationCommand;
     pub const frameDiagnostics = FlowMethods.frameDiagnostics;
     pub const supports = FlowMethods.supports;
-    const reloadWindows = FlowMethods.reloadWindows;
+    pub const reloadWindows = FlowMethods.reloadWindows;
 
     const SessionStateMethods = runtime_session_state.RuntimeSessionState(Runtime);
     pub const sessionStateFingerprint = SessionStateMethods.sessionStateFingerprint;

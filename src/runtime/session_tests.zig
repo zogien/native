@@ -3826,3 +3826,76 @@ test "replay closes an adopted startup window before its native notification" {
         try std.testing.expect(window.open and window.focused and !window.hidden);
     }
 }
+
+fn expectWebViewTrace(harness: *core.TestHarness(), name: []const u8, count: usize) !void {
+    var seen: usize = 0;
+    for (harness.trace_sink.written()) |record| {
+        if (std.mem.eql(u8, record.name, name)) seen += 1;
+    }
+    try std.testing.expectEqual(count, seen);
+}
+
+test "record and replay make the same per-view webview recovery decisions" {
+    const gpa = std.testing.allocator;
+    const bytes = try gpa.create(JournalBuffer);
+    defer gpa.destroy(bytes);
+    bytes.* = .{};
+    const recorder = try gpa.create(session_record.SessionRecorder);
+    defer gpa.destroy(recorder);
+    recorder.* = session_record.SessionRecorder.init(bytes.sink());
+    const recorded = try core.TestHarness().create(gpa, .{});
+    defer recorded.destroy(gpa);
+    var context: u8 = 0;
+    const app: core.App = .{ .context = &context, .name = "recovery", .source = platform.WebViewSource.html("declared") };
+    recorder.begin(.{ .app_name = app.name, .platform_name = "null" });
+    recorded.runtime.options.session_recorder = recorder;
+    try recorded.start(app);
+    for ([_]u64{ 1, 30 * std.time.ns_per_s, 30 * std.time.ns_per_s + 1 }) |timestamp|
+        try recorded.runtime.dispatchPlatformEvent(app, recorded.null_platform.webViewProcessGone(1, "main", timestamp));
+    try recorded.stop(app);
+    try std.testing.expect(recorder.finished and !recorder.failed);
+
+    const replayed = try core.TestHarness().create(gpa, .{});
+    defer replayed.destroy(gpa);
+    const report = try session_replay.replaySession(&replayed.runtime, app, bytes.journalBytes(), .{ .require_same_platform = false });
+    try std.testing.expect(report.ok());
+    for ([_]*core.TestHarness(){ recorded, replayed }) |h| {
+        try std.testing.expectEqual(@as(usize, 2), h.null_platform.webview_reload_count);
+        try expectWebViewTrace(h, "webview.recovery.reload", 2);
+        try expectWebViewTrace(h, "webview.recovery.gave_up", 1);
+    }
+}
+
+test "webview termination handles app ownership, closed views, shutdown and unsupported hosts" {
+    const Probe = struct {
+        delivered: usize = 0,
+        fn event(ctx: *anyopaque, _: *core.Runtime, incoming: core.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (incoming == .webview_process_gone) self.delivered += 1;
+        }
+    };
+    const h = try core.TestHarness().create(std.testing.allocator, .{});
+    defer h.destroy(std.testing.allocator);
+    var probe: Probe = .{};
+    var app: core.App = .{ .name = "recovery", .context = &probe, .source = platform.WebViewSource.html("main"), .event_fn = Probe.event, .handles_webview_process_gone = true };
+    try h.start(app);
+    const gone = h.null_platform.webViewProcessGone(1, "main", 1);
+    try h.runtime.dispatchPlatformEvent(app, gone);
+    try std.testing.expectEqual(@as(usize, 1), probe.delivered);
+    try std.testing.expectEqual(@as(usize, 0), h.null_platform.webview_reload_count);
+    app.handles_webview_process_gone = false;
+    _ = try h.runtime.createView(.{ .window_id = 1, .kind = .webview, .label = "child", .url = "zero://app/index.html", .frame = geometry.RectF.init(0, 0, 10, 10) });
+    const child = h.null_platform.webViewProcessGone(1, "child", 1);
+    try h.runtime.dispatchPlatformEvent(app, gone);
+    try h.runtime.dispatchPlatformEvent(app, child);
+    try std.testing.expectEqual(@as(usize, 2), h.null_platform.webview_reload_count);
+    try h.runtime.closeView(1, "child");
+    try h.runtime.dispatchPlatformEvent(app, child);
+    h.runtime.options.platform.services.reload_webview_fn = null;
+    try h.runtime.dispatchPlatformEvent(app, h.null_platform.webViewProcessGone(1, "main", 31 * std.time.ns_per_s));
+    try expectWebViewTrace(h, "webview.recovery.failed", 1);
+    try h.stop(app);
+    try h.runtime.dispatchPlatformEvent(app, gone);
+    try expectWebViewTrace(h, "webview.recovery.ignored", 2);
+    try std.testing.expectEqual(@as(usize, 2), h.null_platform.webview_reload_count);
+}

@@ -201,6 +201,7 @@ public:
     void OnBeforeClose(CefRefPtr<CefBrowser> browser) override;
     void OnGotFocus(CefRefPtr<CefBrowser> browser) override;
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode, const CefString& errorText, const CefString& failedUrl) override;
+    void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status, int error_code, const CefString& error_string) override;
     bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, bool user_gesture, bool is_redirect) override;
     bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefProcessId source_process, CefRefPtr<CefProcessMessage> message) override;
     std::string WebViewLabel() const {
@@ -729,6 +730,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @property(nonatomic, strong) id reopenDelegate;
 @property(nonatomic, assign) native_sdk_open_urls_callback_t deliverOpenURLs;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSView *> *webviewViews;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *webviewDeclaredURLs;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *webviewPendingURLs;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *webviewPendingZooms;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *webviewGenerations;
@@ -758,6 +760,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
  * by runWithCallback's drainPendingPreRunStop calls once the pre-run
  * dispatch that carried it has returned. */
 @property(nonatomic, assign) BOOL pendingPreRunStop;
+@property(nonatomic, assign) BOOL stopRequested;
 @property(nonatomic, assign) BOOL observesApplicationActivation;
 @property(nonatomic, strong) id shortcutEventMonitor;
 @property(nonatomic, strong) id windowDragEventMonitor;
@@ -805,6 +808,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 - (void)emitWindowFrameForWindowId:(uint64_t)windowId open:(BOOL)open;
 - (void)emitFrame;
 - (void)emitShutdown;
+- (NSString *)webViewKeyForWindow:(uint64_t)windowId label:(NSString *)label;
 - (void)emitViewFocusedForWindowId:(uint64_t)windowId label:(NSString *)label;
 - (void)loadSource:(NSString *)source kind:(NSInteger)kind assetRoot:(NSString *)assetRoot entry:(NSString *)entry origin:(NSString *)origin spaFallback:(BOOL)spaFallback;
 - (void)loadSource:(NSString *)source kind:(NSInteger)kind assetRoot:(NSString *)assetRoot entry:(NSString *)entry origin:(NSString *)origin spaFallback:(BOOL)spaFallback windowId:(uint64_t)windowId;
@@ -956,6 +960,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     [self.host.assetEntries removeObjectForKey:key];
     [self.host.assetOrigins removeObjectForKey:key];
     [self.host.windowLabels removeObjectForKey:key];
+    [self.host.webviewDeclaredURLs removeObjectForKey:[self.host webViewKeyForWindow:key.unsignedLongLongValue label:@"main"]];
     [self.host.fallbackURLs removeObjectForKey:key];
     if (self.host.browsers) self.host.browsers->erase(self.windowId);
     if (self.host.cefClients) self.host.cefClients->erase(self.windowId);
@@ -1013,6 +1018,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     self.policyHiddenWindows = [[NSMutableSet alloc] init];
     self.passiveShowWindows = [[NSMutableSet alloc] init];
     self.webviewViews = [[NSMutableDictionary alloc] init];
+    self.webviewDeclaredURLs = [[NSMutableDictionary alloc] init];
     self.webviewPendingURLs = [[NSMutableDictionary alloc] init];
     self.webviewPendingZooms = [[NSMutableDictionary alloc] init];
     self.webviewGenerations = [[NSMutableDictionary alloc] init];
@@ -1717,6 +1723,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
         internalURLPrefix = [NSURL fileURLWithPath:resolvedRoot isDirectory:YES].absoluteString;
     }
     NSNumber *key = @(windowId);
+    self.webviewDeclaredURLs[[self webViewKeyForWindow:windowId label:@"main"]] = urlString;
     if (bridgeOrigin) {
         self.bridgeOrigins[key] = bridgeOrigin;
     } else {
@@ -1793,6 +1800,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     webview.layer.zPosition = layer;
     if (transparent) webview.layer.backgroundColor = NSColor.clearColor.CGColor;
     [stackView addSubview:webview positioned:NSWindowAbove relativeTo:nil];
+    self.webviewDeclaredURLs[key] = resolvedURL;
     self.webviewViews[key] = webview;
     uint64_t generation = self.nextWebViewGeneration++;
     if (self.nextWebViewGeneration == 0) self.nextWebViewGeneration = 1;
@@ -1849,6 +1857,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
         if (self.browsers) {
             auto it = self.browsers->find(windowId);
             if (it != self.browsers->end() && it->second) {
+                self.webviewDeclaredURLs[[self webViewKeyForWindow:windowId label:label]] = resolvedURL;
                 it->second->GetMainFrame()->LoadURL(std::string(resolvedURL.UTF8String));
                 return YES;
             }
@@ -1857,6 +1866,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     }
     NSView *webview = self.webviewViews[[self webViewKeyForWindow:windowId label:label]];
     if (!webview) return NO;
+    self.webviewDeclaredURLs[[self webViewKeyForWindow:windowId label:label]] = resolvedURL;
     std::string keyString([self webViewKeyForWindow:windowId label:label].UTF8String);
     if (self.webviewBrowsers) {
         auto it = self.webviewBrowsers->find(keyString);
@@ -1867,6 +1877,21 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     }
     self.webviewPendingURLs[[self webViewKeyForWindow:windowId label:label]] = resolvedURL;
     return YES;
+}
+
+- (void)reloadWebViewInWindow:(uint64_t)windowId label:(NSString *)label {
+    NSString *key = [self webViewKeyForWindow:windowId label:label];
+    NSString *url = self.webviewDeclaredURLs[key];
+    if (!url || [self.closingWebViewKeys containsObject:key]) return;
+    CefRefPtr<CefBrowser> browser;
+    if ([label isEqualToString:@"main"] && self.browsers) {
+        auto it = self.browsers->find(windowId);
+        if (it != self.browsers->end()) browser = it->second;
+    } else if (self.webviewBrowsers) {
+        auto it = self.webviewBrowsers->find(std::string(key.UTF8String));
+        if (it != self.webviewBrowsers->end()) browser = it->second;
+    }
+    if (browser && browser->GetMainFrame()) browser->GetMainFrame()->LoadURL(std::string(url.UTF8String));
 }
 
 - (BOOL)setWebViewZoomInWindow:(uint64_t)windowId label:(NSString *)label zoom:(double)zoom {
@@ -1922,6 +1947,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     if (!webview) return NO;
     std::string keyString(key.UTF8String);
     [self.closingWebViewKeys addObject:key];
+    [self.webviewDeclaredURLs removeObjectForKey:key];
     [self.webviewPendingURLs removeObjectForKey:key];
     [self.webviewPendingZooms removeObjectForKey:key];
     CefRefPtr<CefBrowser> browser;
@@ -2455,6 +2481,38 @@ void NativeSdkCefClient::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
     [host_ cleanupClosedWebViewWithKey:key ?: @"" generation:webview_generation_];
 }
 
+void NativeSdkCefClient::OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status, int error_code, const CefString&) {
+    native_sdk_process_gone_reason_t reason;
+    switch (status) {
+        case TS_PROCESS_CRASHED:
+        case TS_ABNORMAL_TERMINATION:
+        case TS_INTEGRITY_FAILURE: reason = NATIVE_SDK_PROCESS_CRASHED; break;
+        case TS_PROCESS_WAS_KILLED: reason = NATIVE_SDK_PROCESS_KILLED; break;
+        case TS_PROCESS_OOM: reason = NATIVE_SDK_PROCESS_OUT_OF_MEMORY; break;
+        case TS_LAUNCH_FAILED: reason = NATIVE_SDK_PROCESS_LAUNCH_FAILED; break;
+        default: reason = NATIVE_SDK_PROCESS_UNKNOWN; break;
+    }
+    NativeSdkChromiumHost *host = host_;
+    uint64_t windowId = window_id_, generation = webview_generation_;
+    NSString *label = [NSString stringWithUTF8String:WebViewLabel().c_str()];
+    NSString *key = [host webViewKeyForWindow:windowId label:label];
+    bool main = webview_key_.empty();
+    uint64_t timestamp = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (host.didShutdown || host.stopRequested || !host.webviewDeclaredURLs[key]) return;
+        if (main) {
+            if (!host.browsers) return;
+            auto it = host.browsers->find(windowId);
+            if (it == host.browsers->end() || !it->second || !it->second->IsSame(browser)) return;
+        } else if (![host webViewGeneration:generation matchesKey:key] || [host.closingWebViewKeys containsObject:key]) return;
+        [host emitEvent:(native_sdk_appkit_event_t){
+            .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_PROCESS_GONE,
+            .window_id = windowId, .view_label = label.UTF8String, .view_label_len = strlen(label.UTF8String),
+            .timestamp_ns = timestamp, .process_gone_reason = reason, .has_process_code = 1, .process_code = error_code,
+        }];
+    });
+}
+
 void NativeSdkCefClient::OnGotFocus(CefRefPtr<CefBrowser> browser) {
     (void)browser;
     if (!host_) return;
@@ -2633,6 +2691,7 @@ void native_sdk_appkit_run(native_sdk_appkit_host_t *host, native_sdk_appkit_eve
 
 void native_sdk_appkit_stop(native_sdk_appkit_host_t *host) {
     NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    object.stopRequested = YES;
     /* The HOST side's shutdown request — a failed event emit asks for
      * the teardown (see RunState.emit's catch in macos/root.zig). Not
      * the quit verb's landing point: that is
@@ -2654,6 +2713,7 @@ void native_sdk_appkit_stop(native_sdk_appkit_host_t *host) {
 
 void native_sdk_appkit_request_stop(native_sdk_appkit_host_t *host) {
     NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    object.stopRequested = YES;
     /* The quit VERB's landing point (fx.quitApp), same contract as the
      * AppKit host's: the verb lands mid dispatch, and a synchronous
      * SHUTDOWN emit would nest the shutdown dispatch inside the
@@ -3059,6 +3119,12 @@ int native_sdk_appkit_set_webview_frame(native_sdk_appkit_host_t *host, uint64_t
     NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
     NSString *labelString = label ? [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding] : @"";
     return [object setWebViewFrameInWindow:window_id label:labelString ?: @"" x:x y:y width:width height:height] ? 1 : 0;
+}
+
+void native_sdk_appkit_reload_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len) {
+    NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    NSString *name = [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding];
+    if (name) [object reloadWebViewInWindow:window_id label:name];
 }
 
 int native_sdk_appkit_navigate_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len) {
