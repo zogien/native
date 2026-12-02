@@ -7,7 +7,8 @@ import fs from "node:fs";
 // sealed record totals include complete window chrome results.
 // Effect-kind tags, including window execution facts, also identify the format.
 // Complete widget menu invocations identify their pending-request owner.
-export const journalFormatFingerprint = 0x5f8233a997f3f874n;
+// Renderer exits include a per-view identity, optional signed code and monotonic timestamp.
+export const journalFormatFingerprint = 0xe6f7a59721a97012n;
 export const automationProtocolFingerprint = 0x51f7889bbe3305e7n;
 
 const requestKeyBase = 0x5453525100000000n;
