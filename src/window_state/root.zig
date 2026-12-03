@@ -82,6 +82,10 @@ pub const Store = struct {
     }
 
     pub fn loadWindows(self: Store, output: []platform.WindowState, buffer: []u8) ![]platform.WindowState {
+        return self.readWindows(output, buffer, .restore);
+    }
+
+    fn readWindows(self: Store, output: []platform.WindowState, buffer: []u8, mode: enum { restore, merge }) ![]platform.WindowState {
         if (!has_filesystem) return output[0..0];
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
@@ -90,14 +94,17 @@ pub const Store = struct {
             error.FileNotFound => return output[0..0],
             else => return err,
         };
-        // Validate the entire document before returning a placement or
-        // merging a replacement. The best-effort parse helpers below can
-        // recover individual records, which could lose data on a rewrite.
-        const file = try std.zon.parse.fromSliceAlloc(struct { windows: []DiskWindow }, allocator, source, null, .{});
-        if (file.windows.len > platform.max_windows) return error.InvalidState;
+        var recovered: [platform.max_windows]DiskWindow = undefined;
+        const windows = if (std.zon.parse.fromSliceAlloc(struct { windows: []DiskWindow }, allocator, source, null, .{ .ignore_unknown_fields = true })) |file|
+            file.windows
+        else |err| switch (err) {
+            error.ParseZon => if (mode == .merge) try recoverWindows(allocator, source, &recovered) else return err,
+            else => return err,
+        };
+        if (windows.len > platform.max_windows) return error.InvalidState;
         var strings = std.heap.FixedBufferAllocator.init(buffer);
         var count: usize = 0;
-        for (file.windows) |window| {
+        for (windows) |window| {
             if (window.label.len == 0) continue;
             if (count == output.len) break;
             output[count] = .{
@@ -127,7 +134,7 @@ pub const Store = struct {
         // disk. Only a missing file is an empty merge: any other read
         // failure (a sharing violation, a transient I/O error) aborts the
         // save, which would otherwise drop every other window's record.
-        const windows = try self.loadWindows(&windows_buffer, &read_buffer);
+        const windows = try self.readWindows(&windows_buffer, &read_buffer, .merge);
         var found = false;
         for (windows) |*window| {
             if ((state.label.len > 0 and std.mem.eql(u8, window.label, state.label)) or (state.id != 0 and window.id == state.id)) {
@@ -481,6 +488,70 @@ const DiskWindow = struct {
     maximized: bool = false,
     fullscreen: bool = false,
 };
+
+/// Salvage complete elements of the windows array after a successful read
+/// of a damaged file. Token boundaries keep braces in strings and comments
+/// out of the nesting count. Validate each candidate with the disk schema.
+fn recoverWindows(allocator: std.mem.Allocator, source: [:0]const u8, output: []DiskWindow) ![]DiskWindow {
+    var tokens = std.zig.Tokenizer.init(source);
+    var depth: usize = 0;
+    while (true) {
+        const token = tokens.next();
+        switch (token.tag) {
+            .eof => return output[0..0],
+            .l_brace => depth += 1,
+            .r_brace => depth -|= 1,
+            .identifier => {
+                if (depth != 1 or !std.mem.eql(u8, source[token.loc.start..token.loc.end], "windows")) continue;
+                var peek = tokens;
+                if (peek.next().tag != .equal or peek.next().tag != .period or peek.next().tag != .l_brace) continue;
+                tokens = peek;
+                break;
+            },
+            else => {},
+        }
+    }
+
+    depth = 0;
+    var count: usize = 0;
+    var start: ?usize = null;
+    var previous: std.zig.Token.Tag = .l_brace;
+    while (count < output.len) {
+        const token = tokens.next();
+        defer previous = token.tag;
+        switch (token.tag) {
+            .eof => break,
+            .period => {
+                if (depth > 1 or (previous != .comma and previous != .l_brace)) continue;
+                var peek = tokens;
+                if (peek.next().tag == .l_brace) {
+                    // An anonymous element after a comma also resynchronizes
+                    // a record that lost its closing brace.
+                    start = token.loc.start;
+                    depth = 0;
+                }
+            },
+            .l_brace => depth += 1,
+            .r_brace => {
+                if (depth == 0) break;
+                depth -= 1;
+                if (depth != 0) continue;
+                const offset = start orelse continue;
+                start = null;
+                const bytes = try allocator.dupeZ(u8, source[offset..token.loc.end]);
+                const window = std.zon.parse.fromSliceAlloc(DiskWindow, allocator, bytes, null, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                    error.ParseZon => continue,
+                    else => return err,
+                };
+                if (window.label.len == 0) continue;
+                output[count] = window;
+                count += 1;
+            },
+            else => {},
+        }
+    }
+    return output[0..count];
+}
 
 test "window state store paths sit in the resolved state directory" {
     var dir_buffer: [64]u8 = undefined;

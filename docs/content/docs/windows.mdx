@@ -266,7 +266,7 @@ The runtime saves on window frame events, and only when the record changes. Swit
   </tbody>
 </table>
 
-When `saveWindow` is called, the store merges by matching on `label` or `id`, so secondary windows are preserved alongside the main window. Records with missing or empty labels are skipped. A missing file uses the declared placement silently. If reading or parsing the file fails, the window uses its declared placement and the trace records `window.state.load_failed` with the window label and error name. A save that encounters either failure preserves the existing file.
+When `saveWindow` is called, the store merges by matching on `label` or `id`, so secondary windows are preserved alongside the main window. Records with missing or empty labels are skipped. A missing file uses the declared placement silently. If reading or parsing the file fails, the window uses its declared placement and the trace records `window.state.load_failed` with the window label and error name. A save that encounters an I/O error preserves the existing file. After a successful read of damaged content, the next save merges the complete, valid window records and drops malformed records. An empty or truncated file can therefore be repaired by an ordinary window move or close. Readers accept unknown fields in newer files.
 
 ## Declaring windows in app.zon
 

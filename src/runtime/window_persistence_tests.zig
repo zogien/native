@@ -352,16 +352,19 @@ test "missing, denied and corrupt window state preserve declared placement and t
     const denied_io: std.Io = .{ .userdata = io.userdata, .vtable = &denied_vtable };
 
     const frame = geometry.RectF.init(20, 30, 810, 610);
-    for ([_]?anyerror{ null, error.AccessDenied, error.ParseZon }) |failure| {
+    const Case = struct { original: ?[]const u8, failure: ?anyerror };
+    for ([_]Case{
+        .{ .original = null, .failure = null },
+        .{ .original = ".{ .windows = .{ .{ .label = \"tools\", .x = 999 } } }", .failure = error.AccessDenied },
+        .{ .original = ".{ .windows = .{ .{ .label = \"tools\", .x = 999 },", .failure = error.ParseZon },
+        .{ .original = "", .failure = error.ParseZon },
+    }) |case| {
         var temp: TempStore = undefined;
         try temp.init();
         defer temp.deinit();
+        const failure = case.failure;
         const denied = if (failure) |err| err == error.AccessDenied else false;
-        const original = if (denied)
-            ".{ .windows = .{ .{ .label = \"tools\", .x = 999 } } }"
-        else
-            ".{ .windows = .{ .{ .label = \"tools\", .x = 999 },";
-        if (failure != null) try cwd.writeFile(io, .{ .sub_path = temp.store.file_path, .data = original });
+        if (case.original) |original| try cwd.writeFile(io, .{ .sub_path = temp.store.file_path, .data = original });
 
         var startup: window_state.Startup = .{};
         var info: platform.AppInfo = .{ .main_window = .{ .label = "main", .default_frame = frame, .initial_placement = .explicit } };
@@ -401,9 +404,14 @@ test "missing, denied and corrupt window state preserve declared placement and t
         if (failure != null) {
             try std.testing.expectEqual(2, failed_loads);
             try harness.runtime.dispatchPlatformEvent(app, harness.null_platform.windowFrameEvent(tools.id).?);
-            const after = try cwd.readFileAlloc(io, store.file_path, std.testing.allocator, .limited(4096));
-            defer std.testing.allocator.free(after);
-            try std.testing.expectEqualStrings(original, after);
+            if (denied) {
+                const after = try cwd.readFileAlloc(io, store.file_path, std.testing.allocator, .limited(4096));
+                defer std.testing.allocator.free(after);
+                try std.testing.expectEqualStrings(case.original.?, after);
+            } else {
+                const saved = (try temp.load("tools")).?;
+                try std.testing.expectEqual(frame, saved.frame);
+            }
         } else try std.testing.expectEqual(0, failed_loads);
     }
 }
@@ -422,4 +430,56 @@ test "a legacy closed and focused window restores its normal frame and maximized
     try std.testing.expectEqual(platform.WindowInitialPlacement.restored, info.main_window.initial_placement);
     try std.testing.expectEqual(geometry.RectF.init(35, 60, 800, 650), info.main_window.default_frame);
     try std.testing.expect(info.main_window.initial_maximized);
+}
+
+test "saving after a parse failure recovers valid windows on both sides of a malformed record" {
+    var temp: TempStore = undefined;
+    try temp.init();
+    defer temp.deinit();
+    try temp.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "windows.zon", .data =
+        \\.{ .windows = .{
+        \\    .{ .id = 2, .label = "editor", .title = "Editor }", .width = 810, .height = 620 },
+        \\    .{ .id = 3, .label = "broken", .width = "wide" },
+        \\    .{ .id = 5, .label = "missing brace", .x = 10,
+        \\    .{ .id = 4, .label = "inspector", .x = 95, .maximized = true, .future = .{ .items = .{ .{ .label = "nested" } } } },
+        \\    .{ .label = "cut short",
+    });
+    try std.testing.expectError(error.ParseZon, temp.load("editor"));
+    try temp.store.saveWindow(.{ .id = 1, .label = "main", .frame = geometry.RectF.init(10, 20, 900, 700) });
+
+    var startup: window_state.Startup = .{};
+    var windows = [_]platform.WindowOptions{ .{ .label = "editor" }, .{ .label = "inspector" }, .{ .label = "main" }, .{ .label = "broken" } };
+    var info: platform.AppInfo = .{ .main_window = windows[0], .windows = &windows };
+    startup.restore(&info, &windows, temp.store);
+    try std.testing.expectEqual(0, startup.failure_count);
+    try std.testing.expectEqual(geometry.RectF.init(0, 0, 810, 620), windows[0].default_frame);
+    try std.testing.expectEqual(@as(f32, 95), windows[1].default_frame.x);
+    try std.testing.expect(windows[1].initial_maximized);
+    try std.testing.expectEqual(geometry.RectF.init(10, 20, 900, 700), windows[2].default_frame);
+    try std.testing.expectEqual(platform.WindowInitialPlacement.default, windows[3].initial_placement);
+    try std.testing.expectEqualStrings("Editor }", (try temp.load("editor")).?.title);
+    for ([_][]const u8{ "missing brace", "nested", "cut short" }) |label| {
+        try std.testing.expect(try temp.load(label) == null);
+    }
+}
+
+test "unknown state fields allow restore and preserve other window placements across a save" {
+    var temp: TempStore = undefined;
+    try temp.init();
+    defer temp.deinit();
+    try temp.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "windows.zon", .data =
+        \\.{ .version = 42, .windows = .{
+        \\    .{ .id = 1, .label = "main", .x = 40, .future = .{ .enabled = true } },
+        \\    .{ .id = 2, .label = "other", .y = 175, .future_flag = true },
+        \\} }
+    });
+    var startup: window_state.Startup = .{};
+    var info: platform.AppInfo = .{};
+    _ = startup.prepare(std.testing.io, temp.store.state_dir, &info);
+    try std.testing.expectEqual(0, startup.failure_count);
+    try std.testing.expectEqual(platform.WindowInitialPlacement.restored, info.main_window.initial_placement);
+    try std.testing.expectEqual(@as(f32, 40), info.main_window.default_frame.x);
+    try temp.store.saveWindow(.{ .id = 1, .label = "main", .frame = geometry.RectF.init(55, 80, 950, 670) });
+    try std.testing.expectEqual(@as(f32, 55), (try temp.load("main")).?.frame.x);
+    try std.testing.expectEqual(@as(f32, 175), (try temp.load("other")).?.frame.y);
 }
