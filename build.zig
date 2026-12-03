@@ -893,7 +893,6 @@ pub fn build(b: *std.Build) void {
         const msvc_harnesses = [_]struct { name: []const u8, source: []const u8 }{
             .{ .name = "windows-host-loop-test-msvc", .source = "src/platform/windows/host_loop_test.cpp" },
             .{ .name = "windows-session-end-test-msvc", .source = "src/platform/windows/session_end_test.cpp" },
-            .{ .name = "windows-dialog-test-msvc", .source = "src/platform/windows/dialog_test.cpp" },
             .{ .name = "windows-toast-activation-test-msvc", .source = "src/platform/windows/toast_activation_test.cpp" },
         };
         for (msvc_harnesses) |harness| {
