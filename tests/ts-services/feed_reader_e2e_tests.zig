@@ -10201,6 +10201,14 @@ fn journalCodecCompare(comptime name: []const u8, value: anytype) !void {
 test "compiled journal codec preserves every platform event layout and native default telemetry" {
     const Event = native_sdk.platform.Event;
     inline for (@typeInfo(Event).@"union".fields) |field| {
+        if (comptime std.mem.eql(u8, field.name, "update_check_failed")) {
+            // This host diagnostic goes only to trace and has no journal wire tag.
+            const event = @unionInit(Event, field.name, journalCodecFixture(field.type));
+            var buffer: [4096]u8 = undefined;
+            try std.testing.expectError(error.JournalCorrupt, journal_codec_reference.encodeEvent(event, &buffer));
+            try std.testing.expectError(error.JournalCorrupt, native_sdk.runtime.session_journal.encodeEventWithPolicy(core.nativeEffectPolicy, event, &buffer));
+            continue;
+        }
         try journalCodecCompare("Event", @unionInit(Event, field.name, journalCodecInitial(field.type)));
         try journalCodecCompare("Event", @unionInit(Event, field.name, journalCodecFixture(field.type)));
     }
