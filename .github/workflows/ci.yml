@@ -269,6 +269,10 @@ jobs:
       # cache's settle points, maximized opens through every show path,
       # and the off-screen restore policies.
       - run: zig build test-windows-window-placement
+      # The tray icon in the same host: owned by the host's own hidden
+      # window rather than an app window, one action per click, and back
+      # after Explorer's TaskbarCreated when the runner has a taskbar.
+      - run: zig build test-windows-tray
       # Opening paths with other apps in the same host, with nothing
       # launched: default-app queries, missing paths, files no app is
       # associated with (no "How do you want to open this?" prompt) and

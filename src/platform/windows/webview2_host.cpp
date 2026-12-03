@@ -1048,6 +1048,12 @@ struct Host {
     std::string tray_activation_command;
     std::string tray_alternate_activation_command;
     std::string tray_open_command;
+    /* The icon's shell state, kept so Explorer's restart can add it again. */
+    std::string tray_icon_path;
+    std::string tray_tooltip;
+    bool tray_visible = true;
+    /* The window that owns the notification icon (ensureTrayWindow). */
+    HWND tray_window = nullptr;
     int external_link_action = 0;
     bool app_active = false;
     bool notification_icon_added = false;
@@ -1185,7 +1191,7 @@ static void copyWideField(wchar_t *dest, size_t dest_len, const std::wstring &va
 static NOTIFYICONDATAW notificationIconData(Host *host) {
     NOTIFYICONDATAW data = {};
     data.cbSize = sizeof(data);
-    data.hWnd = parentWindow(host);
+    data.hWnd = host ? host->tray_window : nullptr;
     data.uID = 1;
     return data;
 }
@@ -1204,21 +1210,28 @@ static HICON loadNotificationIcon(Host *host, const std::string &icon_path, bool
     return LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
 }
 
-static bool setNotificationIcon(Host *host, const std::string &icon_path, const std::string &tooltip, bool update_existing) {
+/* Add the icon from the cached shell state, or update the one already
+ * added. Every add sets NOTIFYICON_VERSION_4 again, as the docs require,
+ * and NIF_SHOWTIP keeps the standard tooltip, which version 4 otherwise
+ * suppresses. A hidden icon keeps its place through NIS_HIDDEN. */
+static bool showNotificationIcon(Host *host) {
     if (!host) return false;
-    if (host->notification_icon_added && !update_existing) return true;
     NOTIFYICONDATAW data = notificationIconData(host);
     if (!data.hWnd) return false;
-    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_STATE;
     data.uCallbackMessage = kNotificationCallbackMessage;
+    data.dwState = host->tray_visible ? 0 : NIS_HIDDEN;
+    data.dwStateMask = NIS_HIDDEN;
     bool destroy_icon = false;
-    data.hIcon = loadNotificationIcon(host, icon_path, &destroy_icon);
+    data.hIcon = loadNotificationIcon(host, host->tray_icon_path, &destroy_icon);
+    const std::string &tooltip = host->tray_tooltip;
     std::wstring tip = widen(!tooltip.empty() ? tooltip : (host->app_name.empty() ? std::string("native-sdk") : host->app_name));
     copyWideField(data.szTip, ARRAYSIZE(data.szTip), tip);
-    BOOL ok = Shell_NotifyIconW(host->notification_icon_added ? NIM_MODIFY : NIM_ADD, &data);
+    const bool add = !host->notification_icon_added;
+    BOOL ok = Shell_NotifyIconW(add ? NIM_ADD : NIM_MODIFY, &data);
     if (destroy_icon && data.hIcon) DestroyIcon(data.hIcon);
     if (!ok) return false;
-    if (!host->notification_icon_added) {
+    if (add) {
         data.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &data);
     }
@@ -2031,13 +2044,16 @@ static bool emitTrayActionForCommandId(Host *host, const std::vector<TrayItem> &
     return false;
 }
 
-static bool emitStatusCommand(Host *host, HWND hwnd, const std::string &command) {
+/* The tray belongs to no app window (its own window owns the icon), so
+ * its commands name the first open window, like toast activations, or
+ * window 1 when none is open. */
+static bool emitStatusCommand(Host *host, const std::string &command) {
     if (!host || !host->callback || command.empty()) return false;
-    const Window *window = windowForHwnd(host, hwnd);
-    if (!window) return false;
+    HWND hwnd = parentWindow(host);
+    const Window *window = hwnd ? windowForHwnd(host, hwnd) : nullptr;
     WindowsEvent event = {};
     event.kind = kTrayCommand;
-    event.window_id = window->id;
+    event.window_id = window ? window->id : 1;
     event.command_name = command.c_str();
     event.command_name_len = command.size();
     host->callback(host->callback_context, &event);
@@ -2067,9 +2083,12 @@ static void deliverToastActivation(Host *host, const native_sdk_toast::Activatio
     host->callback(host->callback_context, &event);
 }
 
-static void showTrayMenu(Host *host, HWND hwnd) {
+/* Open the tray menu from the tray window, at `anchor`: the icon's
+ * position as the shell reports it, which also places a menu opened from
+ * the keyboard at the icon rather than at the mouse. */
+static void showTrayMenu(Host *host, HWND hwnd, POINT anchor) {
     if (!host || !host->tray_active || !hwnd) return;
-    emitStatusCommand(host, hwnd, host->tray_open_command);
+    emitStatusCommand(host, host->tray_open_command);
     // The open hook may synchronously rebuild or remove the tray.
     if (!host->tray_active || host->tray_items.empty()) return;
     // TrackPopupMenu owns a nested message loop. Timers and posted wakes can
@@ -2091,11 +2110,16 @@ static void showTrayMenu(Host *host, HWND hwnd) {
         std::wstring label = widen(display_label);
         AppendMenuW(menu, flags, item.command_id, label.c_str());
     }
-    POINT cursor = {};
-    GetCursorPos(&cursor);
+    /* TrackPopupMenu needs its owner in the foreground. The owner is the
+     * hidden tray window, so hand the foreground back afterwards to the
+     * app window that had it (the activation above may just have shown
+     * it); otherwise that window stays inactive and keystrokes go to the
+     * hidden window. */
+    HWND previous = GetForegroundWindow();
     SetForegroundWindow(hwnd);
-    UINT command_id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, hwnd, nullptr);
+    UINT command_id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, anchor.x, anchor.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
+    if (previous && previous != hwnd && windowForHwnd(host, previous) && IsWindowVisible(previous)) SetForegroundWindow(previous);
     if (command_id != 0) emitTrayActionForCommandId(host, displayed_items, command_id);
     PostMessageW(hwnd, WM_NULL, 0, 0);
 }
@@ -7033,6 +7057,88 @@ static HWND createLoopWindow(Host *host) {
     return CreateWindowExW(0, L"NativeSdkLoopWindow", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, host->instance, host);
 }
 
+/* Explorer broadcasts this to every top-level window when it (re)creates
+ * the taskbar, after a crash or restart, and on Windows 10 when the
+ * primary display's DPI changes: icons added before are gone. */
+static UINT taskbarCreatedMessage() {
+    static const UINT message = RegisterWindowMessageW(L"TaskbarCreated");
+    return message;
+}
+
+static LRESULT CALLBACK trayWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_NCCREATE) {
+        auto *create = reinterpret_cast<CREATESTRUCTW *>(lparam);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    Host *host = hostFromWindow(hwnd);
+    if (message != 0 && message == taskbarCreatedMessage()) {
+        if (host && host->tray_active) {
+            /* Delete first, as Chromium does: after a DPI broadcast the
+             * icon may still be there, and adding it again would fail. */
+            NOTIFYICONDATAW data = notificationIconData(host);
+            Shell_NotifyIconW(NIM_DELETE, &data);
+            host->notification_icon_added = false;
+            showNotificationIcon(host);
+        }
+        return 0;
+    }
+    if (message == kNotificationCallbackMessage) {
+        if (!host || !host->tray_active) return 0;
+        /* Version 4 callbacks: the event is LOWORD(lparam) and wparam is
+         * the icon's anchor in screen coordinates. The shell sends the
+         * raw mouse messages as well as NIN_SELECT (a click),
+         * NIN_KEYSELECT (the keyboard selecting the focused icon) and
+         * WM_CONTEXTMENU (a right click, Shift+F10 or the menu key);
+         * reacting to both ran every click twice. Only the semantic ones
+         * count, as in Chromium's status tray. */
+        const UINT tray_event = LOWORD(lparam);
+        const POINT anchor = { static_cast<short>(LOWORD(wparam)), static_cast<short>(HIWORD(wparam)) };
+        if (tray_event == NIN_SELECT || tray_event == NIN_KEYSELECT) {
+            if (keyDown(VK_MENU) && !host->tray_alternate_activation_command.empty()) {
+                emitStatusCommand(host, host->tray_alternate_activation_command);
+                return 0;
+            }
+            emitStatusCommand(host, host->tray_activation_command);
+            showTrayMenu(host, hwnd, anchor);
+            return 0;
+        }
+        if (tray_event == WM_CONTEXTMENU) showTrayMenu(host, hwnd, anchor);
+        return 0;
+    }
+    /* Only the host destroys this window; a WM_CLOSE sent to the process's
+     * top-level windows (a Restart Manager close goes to the app windows,
+     * which end the session) must not take the icon's owner away. */
+    if (message == WM_CLOSE) return 0;
+    return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+/* The window that owns the notification icon, created with the first
+ * tray and kept for the host's life. Chromium's status tray and Tauri's
+ * tray-icon also give their icons a window of their own. The first app
+ * window owned it before, so closing that window orphaned the icon. It is
+ * a hidden top-level popup because message-only windows miss the
+ * TaskbarCreated broadcast; WS_EX_TOOLWINDOW keeps it off the taskbar and
+ * Alt+Tab. */
+static HWND ensureTrayWindow(Host *host) {
+    if (!host) return nullptr;
+    if (host->tray_window) return host->tray_window;
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = trayWindowProc;
+        wc.hInstance = host->instance;
+        wc.lpszClassName = L"NativeSdkTrayWindow";
+        registered = RegisterClassExW(&wc) != 0;
+    }
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"NativeSdkTrayWindow", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, host->instance, host);
+    if (!hwnd) return nullptr;
+    /* An elevated app still hears the broadcast from the unelevated shell. */
+    ChangeWindowMessageFilterEx(hwnd, taskbarCreatedMessage(), MSGFLT_ALLOW, nullptr);
+    host->tray_window = hwnd;
+    return hwnd;
+}
+
 /* Deliver the app's shutdown at most once: the run loop's exit (a
  * last-window close, quitApp) and a session end (endSession) both lead
  * here, and the runtime's stop hook must run exactly once. */
@@ -7479,25 +7585,6 @@ static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wparam, LPARA
         case kShowContextMenuMessage:
             if (host) showAppContextMenu(host, hwnd);
             return 0;
-        case kNotificationCallbackMessage:
-            if (host) {
-                UINT tray_event = LOWORD(lparam);
-                if (!host->tray_active) break;
-                if (tray_event == NIN_SELECT || tray_event == NIN_KEYSELECT || tray_event == WM_LBUTTONUP) {
-                    if (keyDown(VK_MENU) && !host->tray_alternate_activation_command.empty()) {
-                        emitStatusCommand(host, hwnd, host->tray_alternate_activation_command);
-                        return 0;
-                    }
-                    emitStatusCommand(host, hwnd, host->tray_activation_command);
-                    showTrayMenu(host, hwnd);
-                    return 0;
-                }
-                if (tray_event == WM_CONTEXTMENU || tray_event == WM_RBUTTONUP) {
-                    showTrayMenu(host, hwnd);
-                    return 0;
-                }
-            }
-            break;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             if (host && emitShortcutForHwnd(host, hwnd, wparam)) return 0;
@@ -7763,19 +7850,21 @@ static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wparam, LPARA
                 for (auto &entry : host->windows) {
                     if (entry.second.hwnd == hwnd && entry.second.close_policy == 1) {
                         /* The hide is honest only while a tray icon is
-                         * live: SW_HIDE removes the taskbar entry and
-                         * Windows has no dock-reopen path, so without a
-                         * tray the hidden window is a running, invisible,
-                         * unreachable app. tray_active is set only when
-                         * Shell_NotifyIcon actually added the icon, so a
-                         * declared tray whose creation FAILED at runtime
-                         * lands here too. The trade: consulting the live
-                         * state at close time means a close that arrives
-                         * before the app installs its tray (or after it
-                         * removes it) really closes — a loud, visible
-                         * close beats a silently stranded process. */
-                        if (!host->tray_active) {
-                            fprintf(stderr, "native-sdk: close_policy \"hide\" downgraded to a real close: no live tray icon exists (tray creation failed or no status item was installed), so a hidden window would have no re-show affordance\n");
+                         * live and shown: SW_HIDE removes the taskbar
+                         * entry and Windows has no dock-reopen path, so
+                         * without a visible tray the hidden window is a
+                         * running, invisible, unreachable app.
+                         * tray_active is set only when Shell_NotifyIcon
+                         * actually added the icon, so a declared tray
+                         * whose creation FAILED at runtime lands here
+                         * too, as does one the app hid. The trade:
+                         * consulting the live state at close time means
+                         * a close that arrives before the app installs or
+                         * shows its tray (or after it removes or hides
+                         * it) really closes — a loud, visible close beats
+                         * a silently stranded process. */
+                        if (!host->tray_active || !host->tray_visible) {
+                            fprintf(stderr, "native-sdk: close_policy \"hide\" downgraded to a real close: no visible tray icon exists (tray creation failed, no status item was installed, or the app hid it), so a hidden window would have no re-show affordance\n");
                             break;
                         }
                         entry.second.policy_hidden = true;
@@ -8442,6 +8531,10 @@ void native_sdk_windows_destroy(Host *host) {
      * so nothing here blocks. The cache download is cancelled. */
     audioReleaseSession(host, true);
     removeNotificationIcon(host);
+    if (host->tray_window) {
+        DestroyWindow(host->tray_window);
+        host->tray_window = nullptr;
+    }
     /* Revoke the toast activator while COM is still initialized; toasts
      * already in Action Center outlive the host. */
     native_sdk_toast::shutdown(host->toasts);
@@ -9846,16 +9939,35 @@ int native_sdk_windows_show_notification(Host *host, const char *title, size_t t
         slice(token, token_len)) ? 1 : 0;
 }
 
-int native_sdk_windows_create_tray(Host *host, const char *icon_path, size_t icon_path_len, const char *tooltip, size_t tooltip_len, const char *activation_command, size_t activation_command_len, const char *alternate_activation_command, size_t alternate_activation_command_len, const char *open_command, size_t open_command_len) {
-    if (!host) return 0;
-    std::string icon = slice(icon_path, icon_path_len);
-    std::string tip = slice(tooltip, tooltip_len);
-    if (!setNotificationIcon(host, icon, tip, true)) return 0;
+/* Take the shell fields the app gives at creation or in a live update,
+ * then add or update the icon from them. When the shell refuses a live
+ * update (Explorer is restarting), the cache keeps the app's latest state
+ * and Explorer's TaskbarCreated adds the icon from it. A refused create
+ * leaves no tray: the app is told it failed. */
+static bool applyTrayShell(Host *host, const char *icon_path, size_t icon_path_len, const char *tooltip, size_t tooltip_len, int visible, const char *activation_command, size_t activation_command_len, const char *alternate_activation_command, size_t alternate_activation_command_len, const char *open_command, size_t open_command_len) {
+    if (!ensureTrayWindow(host)) return false;
+    host->tray_icon_path = slice(icon_path, icon_path_len);
+    host->tray_tooltip = slice(tooltip, tooltip_len);
+    host->tray_visible = visible != 0;
     host->tray_activation_command = slice(activation_command, activation_command_len);
     host->tray_alternate_activation_command = slice(alternate_activation_command, alternate_activation_command_len);
     host->tray_open_command = slice(open_command, open_command_len);
+    return showNotificationIcon(host);
+}
+
+int native_sdk_windows_create_tray(Host *host, const char *icon_path, size_t icon_path_len, const char *tooltip, size_t tooltip_len, int visible, const char *activation_command, size_t activation_command_len, const char *alternate_activation_command, size_t alternate_activation_command_len, const char *open_command, size_t open_command_len) {
+    if (!host) return 0;
+    if (!applyTrayShell(host, icon_path, icon_path_len, tooltip, tooltip_len, visible, activation_command, activation_command_len, alternate_activation_command, alternate_activation_command_len, open_command, open_command_len)) return 0;
     host->tray_active = true;
     return 1;
+}
+
+/* A live shell update: icon, tooltip, visibility and the click commands,
+ * without recreating the icon, so it keeps its place in the notification
+ * area. */
+int native_sdk_windows_update_tray_shell(Host *host, const char *icon_path, size_t icon_path_len, const char *tooltip, size_t tooltip_len, int visible, const char *activation_command, size_t activation_command_len, const char *alternate_activation_command, size_t alternate_activation_command_len, const char *open_command, size_t open_command_len) {
+    if (!host || !host->tray_active) return 0;
+    return applyTrayShell(host, icon_path, icon_path_len, tooltip, tooltip_len, visible, activation_command, activation_command_len, alternate_activation_command, alternate_activation_command_len, open_command, open_command_len) ? 1 : 0;
 }
 
 int native_sdk_windows_update_tray_menu(Host *host, const uint32_t *item_ids, const char *const *labels, const size_t *label_lens, const int *separators, const int *enabled_flags, const char *const *details, const size_t *detail_lens, const int *roles, const char *const *keys, const size_t *key_lens, const uint32_t *modifiers, size_t count) {

@@ -65,6 +65,7 @@ pub const Error = error{
     CredentialStoreFailed,
     InvalidTrayOptions,
     TrayFieldTooLarge,
+    TrayUnavailable,
     InvalidAudioOptions,
     AudioPathTooLarge,
     AudioSourceNotFound,
