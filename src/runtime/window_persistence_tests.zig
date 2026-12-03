@@ -281,3 +281,59 @@ test "a failed store write is retried by the next event with the same record" {
     try harness.runtime.dispatchPlatformEvent(app, harness.null_platform.windowFrameEvent(tools.id).?);
     try std.testing.expectEqual(settled, (try temp.load("tools")).?.frame);
 }
+
+test "focus switches perform zero saves and settled placement changes save once each" {
+    const Storage = @import("window_storage.zig").RuntimeWindowStorage(support.Runtime);
+    const Counter = struct {
+        count: usize = 0,
+        last: platform.WindowState = undefined,
+
+        pub fn saveWindow(self: *@This(), record: platform.WindowState) !void {
+            self.count += 1;
+            self.last = record;
+        }
+
+        fn frame(self: *@This(), harness: *TestHarness(), event: platform.Event) !void {
+            try Storage.persistWindowState(&harness.runtime, self, event.window_frame_changed);
+        }
+    };
+
+    const harness = try TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var app_state: PersistApp = .{};
+    try harness.start(app_state.app());
+    const tools = try harness.runtime.createWindow(.{ .label = "tools" });
+    var store: Counter = .{};
+    const ids = [_]platform.WindowId{ 1, tools.id };
+    for (ids) |id| try store.frame(harness, harness.null_platform.windowFrameEvent(id).?);
+    try std.testing.expectEqual(2, store.count);
+    store.count = 0;
+    for (0..10) |i| {
+        try harness.runtime.focusWindow(ids[i % 2]);
+        for (ids) |id| try store.frame(harness, harness.null_platform.windowFrameEvent(id).?);
+    }
+    try std.testing.expectEqual(0, store.count);
+
+    const moved = geometry.RectF.init(10, 20, 850, 620);
+    try store.frame(harness, harness.null_platform.userMoveWindow(tools.id, moved, false).?);
+    try std.testing.expectEqual(0, store.count);
+    try store.frame(harness, harness.null_platform.userMoveWindow(tools.id, moved, true).?);
+    try std.testing.expectEqual(1, store.count);
+    try std.testing.expectEqual(moved, store.last.frame);
+    try std.testing.expect(!store.last.focused);
+
+    try harness.runtime.maximizeWindow(tools.id);
+    try store.frame(harness, harness.null_platform.windowFrameEvent(tools.id).?);
+    try std.testing.expectEqual(2, store.count);
+    try std.testing.expect(store.last.maximized);
+    try harness.runtime.unmaximizeWindow(tools.id);
+    try store.frame(harness, harness.null_platform.windowFrameEvent(tools.id).?);
+    try std.testing.expectEqual(3, store.count);
+    try std.testing.expect(!store.last.maximized);
+    const close = harness.null_platform.userCloseWindow(tools.id).?;
+    try store.frame(harness, close);
+    try store.frame(harness, close);
+    try std.testing.expectEqual(4, store.count);
+    try std.testing.expect(!store.last.open);
+    try std.testing.expectEqual(moved, store.last.frame);
+}

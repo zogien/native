@@ -291,7 +291,7 @@ pub fn RuntimeWindowStorage(comptime Runtime: type) type {
         /// not change until it settles), focus echoes with nothing new,
         /// and repeated close echoes cost no I/O. A failed write leaves
         /// the digest alone, so the next event retries it.
-        pub fn persistWindowState(self: *Runtime, store: window_state.Store, state: platform.WindowState) !void {
+        pub fn persistWindowState(self: *Runtime, store: anytype, state: platform.WindowState) !void {
             const record = Self.runtimeWindowStateForPersistence(self, state) orelse return;
             const digest = windowRecordDigest(record);
             const index = Self.findWindowIndexById(self, state.id);
@@ -322,6 +322,9 @@ pub fn RuntimeWindowStorage(comptime Runtime: type) type {
         /// event's transient slices.
         pub fn runtimeWindowStateForPersistence(self: *Runtime, state: platform.WindowState) ?platform.WindowState {
             var persisted = state;
+            // Focus belongs to this session. Keep the on-disk field for
+            // compatibility, with one value for all focus transitions.
+            persisted.focused = false;
             persisted.fullscreen = false;
             // A window the table could not take keeps the event's values.
             const index = Self.findWindowIndexById(self, state.id) orelse return persisted;
