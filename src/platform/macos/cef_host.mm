@@ -1,4 +1,5 @@
 #import "appkit_host.h"
+#import "alert_buttons.h"
 #import "open_path.h"
 #import "open_urls.h"
 #import "user_notifications.h"
@@ -3871,22 +3872,8 @@ int native_sdk_appkit_show_message_dialog(native_sdk_appkit_host_t *host, const 
         if (opts->informative_text && opts->informative_text_len > 0) {
             alert.informativeText = [[NSString alloc] initWithBytes:opts->informative_text length:opts->informative_text_len encoding:NSUTF8StringEncoding];
         }
-        if (opts->primary_button && opts->primary_button_len > 0) {
-            [alert addButtonWithTitle:[[NSString alloc] initWithBytes:opts->primary_button length:opts->primary_button_len encoding:NSUTF8StringEncoding]];
-        } else {
-            [alert addButtonWithTitle:@"OK"];
-        }
-        if (opts->secondary_button && opts->secondary_button_len > 0) {
-            [alert addButtonWithTitle:[[NSString alloc] initWithBytes:opts->secondary_button length:opts->secondary_button_len encoding:NSUTF8StringEncoding]];
-        }
-        if (opts->tertiary_button && opts->tertiary_button_len > 0) {
-            [alert addButtonWithTitle:[[NSString alloc] initWithBytes:opts->tertiary_button length:opts->tertiary_button_len encoding:NSUTF8StringEncoding]];
-        }
-
-        NSModalResponse response = [alert runModal];
-        if (response == NSAlertFirstButtonReturn) return 0;
-        if (response == NSAlertSecondButtonReturn) return 1;
-        return 2;
+        native_sdk_dialog_buttons_t buttons = NativeSdkAddAlertButtons(alert, opts);
+        return NativeSdkRunModalAlert(alert, buttons);
     }
 }
 

@@ -1,4 +1,6 @@
 #include "gtk_host.h"
+#include "alert_text.h"
+#include "../dialog_buttons.h"
 #include "gtk_pixels.h"
 
 #include <gtk/gtk.h>
@@ -430,6 +432,7 @@ typedef struct native_sdk_gtk_dialog {
     int kind;
     int folders;
     GObject *dialog;
+    native_sdk_dialog_buttons_t buttons;
     GCancellable *cancellable;
     int finished;
     uint64_t finish_serial;
@@ -7137,7 +7140,7 @@ static GObject *native_sdk_new_save_dialog(const native_sdk_gtk_save_dialog_opts
     return G_OBJECT(dialog);
 }
 
-static GObject *native_sdk_new_alert_dialog(const native_sdk_gtk_message_dialog_opts_t *opts) {
+static GObject *native_sdk_new_alert_dialog(const native_sdk_gtk_message_dialog_opts_t *opts, native_sdk_dialog_buttons_t *buttons) {
     /* The constructor requires a non-NULL printf-style format string. */
     GtkAlertDialog *dialog = gtk_alert_dialog_new("");
     char *title = native_sdk_bytes_to_string(opts->title, opts->title_len);
@@ -7146,12 +7149,16 @@ static GObject *native_sdk_new_alert_dialog(const native_sdk_gtk_message_dialog_
     char *primary = native_sdk_bytes_to_string(opts->primary_button, opts->primary_button_len);
     char *secondary = native_sdk_bytes_to_string(opts->secondary_button, opts->secondary_button_len);
     char *tertiary = native_sdk_bytes_to_string(opts->tertiary_button, opts->tertiary_button_len);
-    gtk_alert_dialog_set_message(dialog, title ? title : (message ? message : ""));
-    if (informative || (title && message)) gtk_alert_dialog_set_detail(dialog, informative ? informative : message);
-    const char *buttons[4] = { primary ? primary : "OK", NULL, NULL, NULL };
-    if (secondary) buttons[1] = secondary;
-    if (tertiary) buttons[2] = tertiary;
-    gtk_alert_dialog_set_buttons(dialog, buttons);
+    native_sdk_gtk_alert_text_t text = native_sdk_gtk_alert_text(title, message, informative);
+    gtk_alert_dialog_set_message(dialog, text.heading);
+    if (text.detail) gtk_alert_dialog_set_detail(dialog, text.detail);
+    g_free(text.detail);
+
+    const char *labels[] = { primary ? primary : "OK", secondary, tertiary };
+    *buttons = native_sdk_dialog_buttons(secondary != NULL, tertiary != NULL);
+    const char *visible[4] = { NULL };
+    for (int i = 0; i < buttons->count; i++) visible[i] = labels[buttons->roles[i]];
+    gtk_alert_dialog_set_buttons(dialog, visible);
     free(title);
     free(message);
     free(informative);
@@ -7278,7 +7285,8 @@ static void native_sdk_alert_done(GObject *source, GAsyncResult *result, gpointe
 }
 
 int native_sdk_gtk_show_message_dialog(native_sdk_gtk_host_t *host, const native_sdk_gtk_message_dialog_opts_t *opts) {
-    GtkAlertDialog *dialog = GTK_ALERT_DIALOG(native_sdk_new_alert_dialog(opts));
+    native_sdk_dialog_buttons_t buttons;
+    GtkAlertDialog *dialog = GTK_ALERT_DIALOG(native_sdk_new_alert_dialog(opts, &buttons));
     native_sdk_alert_state_t state = { .loop = g_main_loop_new(NULL, FALSE), .response = 0 };
     if (state.loop) {
         gtk_alert_dialog_choose(dialog, native_sdk_parent_window(host), NULL, native_sdk_alert_done, &state);
@@ -7286,9 +7294,8 @@ int native_sdk_gtk_show_message_dialog(native_sdk_gtk_host_t *host, const native
         g_main_loop_unref(state.loop);
     }
     g_object_unref(dialog);
-    if (state.response <= 0) return 0;
-    if (state.response == 1) return 1;
-    return 2;
+    int role = native_sdk_dialog_button_role(buttons, state.response);
+    return role >= 0 ? role : NATIVE_SDK_DIALOG_PRIMARY;
 }
 
 /* GTK's dialogs are asynchronous already; the blocking calls above only
@@ -7406,7 +7413,8 @@ static void native_sdk_dialog_alert_done(GObject *source, GAsyncResult *result, 
     const int response = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, &error);
     if (!error) {
         entry->outcome = NATIVE_SDK_GTK_DIALOG_SELECTED;
-        entry->button = response > 2 ? 2 : (response < 0 ? 0 : response);
+        int role = native_sdk_dialog_button_role(entry->buttons, response);
+        entry->button = role >= 0 ? role : NATIVE_SDK_DIALOG_PRIMARY;
     }
     native_sdk_dialog_finish(entry, error);
 }
@@ -7476,7 +7484,7 @@ int native_sdk_gtk_request_dialog(native_sdk_gtk_host_t *host, const native_sdk_
             break;
         }
         default: {
-            GtkAlertDialog *dialog = GTK_ALERT_DIALOG(native_sdk_new_alert_dialog(request->message_opts));
+            GtkAlertDialog *dialog = GTK_ALERT_DIALOG(native_sdk_new_alert_dialog(request->message_opts, &entry->buttons));
             entry->dialog = G_OBJECT(dialog);
             gtk_alert_dialog_choose(dialog, parent, entry->cancellable, native_sdk_dialog_alert_done, entry);
             break;
