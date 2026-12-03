@@ -1,34 +1,7 @@
 const std = @import("std");
 const native_sdk = @import("native_sdk");
 
-/// Apply the state-store lookup result at the one layer that can distinguish
-/// an actual restore from a fresh launch with persistence merely enabled.
-/// The saved placement goes through `WindowOptions.applySavedPlacement`, the
-/// helper the runtime's later-created windows use too.
-pub fn applySavedWindow(window: *native_sdk.WindowOptions, saved: ?native_sdk.WindowState) bool {
-    const state = saved orelse return false;
-    window.applySavedPlacement(state);
-    return true;
-}
-
-/// Restore every opted-in startup window from `store` (anything with the
-/// window-state store's `loadWindow(label, buffer)`). A read failure is a
-/// miss: the window keeps its declared placement. With declared windows,
-/// the first one's restore is mirrored into `main_window`, which hosts
-/// create the primary window from.
-pub fn restoreStartupWindows(app_info: *native_sdk.AppInfo, restored_windows: []native_sdk.WindowOptions, store: anytype, buffer: []u8) void {
-    if (restored_windows.len > 0) {
-        for (restored_windows, 0..) |*window, index| {
-            if (!window.restore_state) continue;
-            const saved = store.loadWindow(window.label, buffer) catch null;
-            if (applySavedWindow(window, saved) and index == 0) {
-                _ = applySavedWindow(&app_info.main_window, saved);
-            }
-        }
-    } else if (app_info.main_window.restore_state) {
-        _ = applySavedWindow(&app_info.main_window, store.loadWindow(app_info.main_window.label, buffer) catch null);
-    }
-}
+const applySavedWindow = native_sdk.window_state.Startup.applySavedWindow;
 
 /// An omitted shell field must not erase the caller's direct-SDK fallback.
 pub fn applyShellRestorePolicy(fallback: native_sdk.WindowRestorePolicy, declared: ?native_sdk.WindowRestorePolicy) native_sdk.WindowRestorePolicy {
@@ -85,7 +58,7 @@ const FakeStore = struct {
     pub fn loadWindow(self: *FakeStore, label: []const u8, buffer: []u8) !?native_sdk.WindowState {
         _ = buffer;
         self.loads += 1;
-        if (self.fail) return error.InvalidState;
+        if (self.fail) return error.AccessDenied;
         for (self.records) |record| {
             if (std.mem.eql(u8, record.label, label)) return record;
         }
@@ -106,8 +79,8 @@ test "startup restore mirrors the first declared window's maximized placement in
         .{ .id = 3, .label = "opted-out", .restore_state = false },
     };
     var app_info: native_sdk.AppInfo = .{ .main_window = windows[0], .windows = &windows };
-    var buffer: [64]u8 = undefined;
-    restoreStartupWindows(&app_info, &windows, &store, &buffer);
+    var startup: native_sdk.window_state.Startup = .{};
+    startup.restore(&app_info, &windows, &store);
 
     try std.testing.expectEqual(normal, windows[0].default_frame);
     try std.testing.expect(windows[0].initial_maximized);
@@ -120,15 +93,16 @@ test "startup restore mirrors the first declared window's maximized placement in
     try std.testing.expectEqual(native_sdk.WindowInitialPlacement.default, windows[2].initial_placement);
     try std.testing.expect(!windows[2].initial_maximized);
     try std.testing.expectEqual(@as(usize, 2), store.loads);
+    try std.testing.expectEqual(0, startup.failure_count);
 }
 
 test "startup restore of a lone main window applies its maximized placement" {
     const normal = native_sdk.geometry.RectF.init(0, 0, 800, 600);
     var store: FakeStore = .{ .records = &.{.{ .label = "main", .frame = normal, .maximized = true }} };
     var app_info: native_sdk.AppInfo = .{};
-    var buffer: [64]u8 = undefined;
+    var startup: native_sdk.window_state.Startup = .{};
     var none: [0]native_sdk.WindowOptions = .{};
-    restoreStartupWindows(&app_info, &none, &store, &buffer);
+    startup.restore(&app_info, &none, &store);
     try std.testing.expectEqual(normal, app_info.main_window.default_frame);
     try std.testing.expect(app_info.main_window.initial_maximized);
 }
@@ -136,9 +110,12 @@ test "startup restore of a lone main window applies its maximized placement" {
 test "startup restore treats a store read failure as a miss" {
     var store: FakeStore = .{ .records = &.{}, .fail = true };
     var app_info: native_sdk.AppInfo = .{ .main_window = .{ .initial_placement = .explicit } };
-    var buffer: [64]u8 = undefined;
+    var startup: native_sdk.window_state.Startup = .{};
     var none: [0]native_sdk.WindowOptions = .{};
-    restoreStartupWindows(&app_info, &none, &store, &buffer);
+    startup.restore(&app_info, &none, &store);
+    try std.testing.expectEqual(1, startup.failure_count);
+    try std.testing.expectEqualStrings("main", startup.failures[0].label);
+    try std.testing.expectEqual(error.AccessDenied, startup.failures[0].err);
     try std.testing.expectEqual(native_sdk.WindowInitialPlacement.explicit, app_info.main_window.initial_placement);
     try std.testing.expect(!app_info.main_window.initial_maximized);
 }

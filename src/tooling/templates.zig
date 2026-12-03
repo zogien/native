@@ -3049,9 +3049,9 @@ fn runnerZig() []const u8 {
     \\}
     \\
     \\fn runNull(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    \\    var buffers: StateBuffers = undefined;
+    \\    var buffers: StateBuffers = .{};
     \\    var app_info = options.appInfo(&buffers);
-    \\    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    \\    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     \\    // Heap wrapper, latch-gated free: worker threads hold this address
     \\    // as the channel wake context and an abandoned wake call may
     \\    // dereference it after this frame unwinds (see
@@ -3103,14 +3103,15 @@ fn runnerZig() []const u8 {
     \\        .environ = init.minimal.environ,
     \\    });
     \\
+    \\    buffers.traceFailures(runtime);
     \\    try runtime.run(app);
     \\}
     \\
     \\fn runMacos(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    \\    var buffers: StateBuffers = undefined;
+    \\    var buffers: StateBuffers = .{};
     \\    var app_info = options.appInfo(&buffers);
     \\    configureUpdates(&app_info, init.environ_map);
-    \\    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    \\    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     \\    // Heap wrapper, latch-gated free: worker threads hold this address
     \\    // as the channel wake context and an abandoned wake call may
     \\    // dereference it after this frame unwinds (see
@@ -3162,14 +3163,15 @@ fn runnerZig() []const u8 {
     \\        .environ = init.minimal.environ,
     \\    });
     \\
+    \\    buffers.traceFailures(runtime);
     \\    try runtime.run(app);
     \\}
     \\
     \\fn runLinux(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    \\    var buffers: StateBuffers = undefined;
+    \\    var buffers: StateBuffers = .{};
     \\    var app_info = options.appInfo(&buffers);
     \\    configureUpdates(&app_info, init.environ_map);
-    \\    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    \\    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     \\    // Heap wrapper, latch-gated free: worker threads hold this address
     \\    // as the channel wake context and an abandoned wake call may
     \\    // dereference it after this frame unwinds (see
@@ -3221,14 +3223,15 @@ fn runnerZig() []const u8 {
     \\        .environ = init.minimal.environ,
     \\    });
     \\
+    \\    buffers.traceFailures(runtime);
     \\    try runtime.run(app);
     \\}
     \\
     \\fn runWindows(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    \\    var buffers: StateBuffers = undefined;
+    \\    var buffers: StateBuffers = .{};
     \\    var app_info = options.appInfo(&buffers);
     \\    configureUpdates(&app_info, init.environ_map);
-    \\    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    \\    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     \\    // Heap wrapper, latch-gated free: worker threads hold this address
     \\    // as the channel wake context and an abandoned wake call may
     \\    // dereference it after this frame unwinds (see
@@ -3280,6 +3283,7 @@ fn runnerZig() []const u8 {
     \\        .environ = init.minimal.environ,
     \\    });
     \\
+    \\    buffers.traceFailures(runtime);
     \\    try runtime.run(app);
     \\}
     \\
@@ -3337,32 +3341,7 @@ fn runnerZig() []const u8 {
     \\    }
     \\}
     \\
-    \\const StateBuffers = struct {
-    \\    state_dir: [1024]u8 = undefined,
-    \\    file_path: [1200]u8 = undefined,
-    \\    read: [8192]u8 = undefined,
-    \\    restored_windows: [native_sdk.platform.max_windows]native_sdk.WindowOptions = undefined,
-    \\};
-    \\
-    \\fn prepareStateStore(io: std.Io, app_data: *const native_sdk.app_dirs.AppData, app_info: *native_sdk.AppInfo, buffers: *StateBuffers) ?native_sdk.window_state.Store {
-    \\    const paths = native_sdk.window_state.pathsIn(&buffers.state_dir, &buffers.file_path, app_data.state orelse return null) catch return null;
-    \\    const store = native_sdk.window_state.Store.init(io, paths.state_dir, paths.file_path);
-    \\    if (app_info.windows.len > 0) {
-    \\        const restored_windows = buffers.restored_windows[0..app_info.windows.len];
-    \\        for (restored_windows, 0..) |*window, index| {
-    \\            if (!window.restore_state) continue;
-    \\            if (store.loadWindow(window.label, &buffers.read) catch null) |saved| {
-    \\                window.applySavedPlacement(saved);
-    \\                if (index == 0) app_info.main_window.applySavedPlacement(saved);
-    \\            }
-    \\        }
-    \\    } else if (app_info.main_window.restore_state) {
-    \\        if (store.loadWindow(app_info.main_window.label, &buffers.read) catch null) |saved| {
-    \\            app_info.main_window.applySavedPlacement(saved);
-    \\        }
-    \\    }
-    \\    return store;
-    \\}
+    \\const StateBuffers = native_sdk.window_state.Startup;
     \\
     ;
 }
@@ -4385,7 +4364,7 @@ test "writeDefaultApp emits Vite project files" {
     // profile through AppInfo.
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "const data = native_sdk.app_dirs.app_data.forLaunch(init, .{") != null);
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".web_profile = if (self.app_data) |data| .resolved(data.isOverride(), data.web_profile) else .unresolved,") != null);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, runner_zig_text, "prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);"));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, runner_zig_text, "buffers.prepare(init.io, options.app_data.?.state, &app_info);"));
     try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, runner_zig_text, "setupLoggingIn(init.io, init.environ_map, options.app_data.?.logs, &log_buffers)"));
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "native_sdk.app_dirs.resolve") == null);
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".file_access = options.file_access") != null);
@@ -4402,9 +4381,8 @@ test "writeDefaultApp emits Vite project files" {
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, runner_zig_text, "configureUpdates(&app_info, init.environ_map);"));
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "fn manifestWindowOptions") != null);
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.windows = windows") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "for (restored_windows, 0..)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "window.applySavedPlacement(saved);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "app_info.main_window.applySavedPlacement(saved);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "const StateBuffers = native_sdk.window_state.Startup;") != null);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, runner_zig_text, "buffers.traceFailures(runtime);"));
     // The generated manifestWindow must thread every declarable window
     // option into WindowOptions — a dropped field is a silent no-op for
     // every `native create` app (the manifest accepts the declaration,

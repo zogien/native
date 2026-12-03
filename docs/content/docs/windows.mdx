@@ -164,7 +164,7 @@ JavaScript creation also accepts `titlebar: "standard" | "hidden_inset" | "hidde
     </tr>
     <tr>
       <td><code>WindowState</code></td>
-      <td>Frame-channel and persisted state: id, label, title, frame, open, focused, maximized, fullscreen, scale. In the store, <code>frame</code> is the normal frame and <code>fullscreen</code> is always false (see <a href="#window-state-persistence">Window state persistence</a>). The type also carries <code>hidden</code>, deliberately session-transient — it never persists, so every launch starts shown</td>
+      <td>Frame-channel and persisted state: id, label, title, frame, open, focused, maximized, fullscreen, scale. In the store, <code>frame</code> is the normal frame and the runtime writes <code>focused</code> and <code>fullscreen</code> as false (see <a href="#window-state-persistence">Window state persistence</a>). The type also carries <code>hidden</code>, deliberately session-transient — it never persists, so every launch starts shown</td>
     </tr>
     <tr>
       <td><code>WindowPlacement</code></td>
@@ -229,7 +229,7 @@ See the [tray page's lifecycle recipe](/docs/tray#the-menu-bar-app-lifecycle) an
 
 The `window_state.Store` persists each window's placement to `windows.zon` in the app's state directory. Startup restore uses the window `label` from the manifest and applies the saved placement, and windows created later restore under their label the same way; titles continue to come from the app manifest or runtime window creation options.
 
-The runtime saves on window frame events, and only when the record changes. The placement comes from the host's `window_placement_fn` service, which answers from settled state, so a drag writes once when it ends rather than on every move; on a host without the service, each frame event's own frame is saved. A close sets `open` to false but keeps the last placement, so the window reopens where it was before it closed.
+The runtime saves on window frame events, and only when the record changes. Switching focus leaves the saved record unchanged. The placement comes from the host's `window_placement_fn` service, which answers from settled state, so a drag writes once when it ends rather than on every move; on a host without the service, each frame event's own frame is saved. A close sets `open` to false but keeps the last placement, so the window reopens where it was before it closed.
 
 <table>
   <thead>
@@ -266,7 +266,7 @@ The runtime saves on window frame events, and only when the record changes. The 
   </tbody>
 </table>
 
-When `saveWindow` is called, the store merges by matching on `label` or `id`, so secondary windows are preserved alongside the main window. Records with missing, malformed, or empty labels are ignored on load and omitted the next time the file is rewritten.
+When `saveWindow` is called, the store merges by matching on `label` or `id`, so secondary windows are preserved alongside the main window. Records with missing or empty labels are skipped. A missing file uses the declared placement silently. If reading or parsing the file fails, the window uses its declared placement and the trace records `window.state.load_failed` with the window label and error name. A save that encounters an I/O error preserves the existing file. After a successful read of damaged content, the next save merges the complete, valid window records and drops malformed records. An empty or truncated file can therefore be repaired by an ordinary window move or close. Readers accept unknown fields in newer files.
 
 ## Declaring windows in app.zon
 

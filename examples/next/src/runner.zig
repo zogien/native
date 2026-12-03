@@ -220,9 +220,9 @@ pub fn runWithOptions(app: native_sdk.App, options: RunOptions, init: std.proces
 }
 
 fn runNull(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    var buffers: StateBuffers = undefined;
+    var buffers: StateBuffers = .{};
     var app_info = options.appInfo(&buffers);
-    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     const null_platform = try native_sdk.NullPlatform.createWithOptions(.{}, webEngine(), app_info);
     defer null_platform.destroy();
     var trace_sink = StdoutTraceSink{};
@@ -257,13 +257,14 @@ fn runNull(app: native_sdk.App, options: RunOptions, init: std.process.Init) !vo
         .window_state_store = store,
     });
 
+    buffers.traceFailures(runtime);
     try runtime.run(app);
 }
 
 fn runMacos(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    var buffers: StateBuffers = undefined;
+    var buffers: StateBuffers = .{};
     var app_info = options.appInfo(&buffers);
-    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     const mac_platform = try native_sdk.platform.macos.MacPlatform.createWithOptions(native_sdk.geometry.SizeF.init(720, 480), webEngine(), app_info);
     defer mac_platform.destroy();
     var trace_sink = StdoutTraceSink{};
@@ -298,13 +299,14 @@ fn runMacos(app: native_sdk.App, options: RunOptions, init: std.process.Init) !v
         .window_state_store = store,
     });
 
+    buffers.traceFailures(runtime);
     try runtime.run(app);
 }
 
 fn runLinux(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    var buffers: StateBuffers = undefined;
+    var buffers: StateBuffers = .{};
     var app_info = options.appInfo(&buffers);
-    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     const linux_platform = try native_sdk.platform.linux.LinuxPlatform.createWithOptions(native_sdk.geometry.SizeF.init(720, 480), webEngine(), app_info);
     defer linux_platform.destroy();
     var trace_sink = StdoutTraceSink{};
@@ -339,13 +341,14 @@ fn runLinux(app: native_sdk.App, options: RunOptions, init: std.process.Init) !v
         .window_state_store = store,
     });
 
+    buffers.traceFailures(runtime);
     try runtime.run(app);
 }
 
 fn runWindows(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    var buffers: StateBuffers = undefined;
+    var buffers: StateBuffers = .{};
     var app_info = options.appInfo(&buffers);
-    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     const windows_platform = try native_sdk.platform.windows.WindowsPlatform.createWithOptions(native_sdk.geometry.SizeF.init(720, 480), webEngine(), app_info);
     defer windows_platform.destroy();
     var trace_sink = StdoutTraceSink{};
@@ -380,6 +383,7 @@ fn runWindows(app: native_sdk.App, options: RunOptions, init: std.process.Init) 
         .window_state_store = store,
     });
 
+    buffers.traceFailures(runtime);
     try runtime.run(app);
 }
 
@@ -395,29 +399,4 @@ fn webEngine() native_sdk.WebEngine {
     return .system;
 }
 
-const StateBuffers = struct {
-    state_dir: [1024]u8 = undefined,
-    file_path: [1200]u8 = undefined,
-    read: [8192]u8 = undefined,
-    restored_windows: [native_sdk.platform.max_windows]native_sdk.WindowOptions = undefined,
-};
-
-fn prepareStateStore(io: std.Io, app_data: *const native_sdk.app_dirs.AppData, app_info: *native_sdk.AppInfo, buffers: *StateBuffers) ?native_sdk.window_state.Store {
-    const paths = native_sdk.window_state.pathsIn(&buffers.state_dir, &buffers.file_path, app_data.state orelse return null) catch return null;
-    const store = native_sdk.window_state.Store.init(io, paths.state_dir, paths.file_path);
-    if (app_info.windows.len > 0) {
-        const restored_windows = buffers.restored_windows[0..app_info.windows.len];
-        for (restored_windows, 0..) |*window, index| {
-            if (!window.restore_state) continue;
-            if (store.loadWindow(window.label, &buffers.read) catch null) |saved| {
-                window.applySavedPlacement(saved);
-                if (index == 0) app_info.main_window.applySavedPlacement(saved);
-            }
-        }
-    } else if (app_info.main_window.restore_state) {
-        if (store.loadWindow(app_info.main_window.label, &buffers.read) catch null) |saved| {
-            app_info.main_window.applySavedPlacement(saved);
-        }
-    }
-    return store;
-}
+const StateBuffers = native_sdk.window_state.Startup;

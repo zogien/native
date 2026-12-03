@@ -281,3 +281,205 @@ test "a failed store write is retried by the next event with the same record" {
     try harness.runtime.dispatchPlatformEvent(app, harness.null_platform.windowFrameEvent(tools.id).?);
     try std.testing.expectEqual(settled, (try temp.load("tools")).?.frame);
 }
+
+test "focus switches perform zero saves and settled placement changes save once each" {
+    const Storage = @import("window_storage.zig").RuntimeWindowStorage(support.Runtime);
+    const Counter = struct {
+        count: usize = 0,
+        last: platform.WindowState = undefined,
+
+        pub fn saveWindow(self: *@This(), record: platform.WindowState) !void {
+            self.count += 1;
+            self.last = record;
+        }
+
+        fn frame(self: *@This(), harness: *TestHarness(), event: platform.Event) !void {
+            try Storage.persistWindowState(&harness.runtime, self, event.window_frame_changed);
+        }
+    };
+
+    const harness = try TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var app_state: PersistApp = .{};
+    try harness.start(app_state.app());
+    const tools = try harness.runtime.createWindow(.{ .label = "tools" });
+    var store: Counter = .{};
+    const ids = [_]platform.WindowId{ 1, tools.id };
+    for (ids) |id| try store.frame(harness, harness.null_platform.windowFrameEvent(id).?);
+    try std.testing.expectEqual(2, store.count);
+    store.count = 0;
+    for (0..10) |i| {
+        try harness.runtime.focusWindow(ids[i % 2]);
+        for (ids) |id| try store.frame(harness, harness.null_platform.windowFrameEvent(id).?);
+    }
+    try std.testing.expectEqual(0, store.count);
+
+    const moved = geometry.RectF.init(10, 20, 850, 620);
+    try store.frame(harness, harness.null_platform.userMoveWindow(tools.id, moved, false).?);
+    try std.testing.expectEqual(0, store.count);
+    try store.frame(harness, harness.null_platform.userMoveWindow(tools.id, moved, true).?);
+    try std.testing.expectEqual(1, store.count);
+    try std.testing.expectEqual(moved, store.last.frame);
+    try std.testing.expect(!store.last.focused);
+
+    try harness.runtime.maximizeWindow(tools.id);
+    try store.frame(harness, harness.null_platform.windowFrameEvent(tools.id).?);
+    try std.testing.expectEqual(2, store.count);
+    try std.testing.expect(store.last.maximized);
+    try harness.runtime.unmaximizeWindow(tools.id);
+    try store.frame(harness, harness.null_platform.windowFrameEvent(tools.id).?);
+    try std.testing.expectEqual(3, store.count);
+    try std.testing.expect(!store.last.maximized);
+    const close = harness.null_platform.userCloseWindow(tools.id).?;
+    try store.frame(harness, close);
+    try store.frame(harness, close);
+    try std.testing.expectEqual(4, store.count);
+    try std.testing.expect(!store.last.open);
+    try std.testing.expectEqual(moved, store.last.frame);
+}
+
+test "missing, denied and corrupt window state preserve declared placement and trace only failures" {
+    const cwd = std.Io.Dir.cwd();
+    const io = std.testing.io;
+    const debug = @import("../debug/root.zig");
+    const Denied = struct {
+        fn open(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir.OpenFileOptions) std.Io.File.OpenError!std.Io.File {
+            return error.AccessDenied;
+        }
+    };
+    var denied_vtable = io.vtable.*;
+    denied_vtable.dirOpenFile = Denied.open;
+    const denied_io: std.Io = .{ .userdata = io.userdata, .vtable = &denied_vtable };
+
+    const frame = geometry.RectF.init(20, 30, 810, 610);
+    const Case = struct { original: ?[]const u8, failure: ?anyerror };
+    for ([_]Case{
+        .{ .original = null, .failure = null },
+        .{ .original = ".{ .windows = .{ .{ .label = \"tools\", .x = 999 } } }", .failure = error.AccessDenied },
+        .{ .original = ".{ .windows = .{ .{ .label = \"tools\", .x = 999 },", .failure = error.ParseZon },
+        .{ .original = "", .failure = error.ParseZon },
+    }) |case| {
+        var temp: TempStore = undefined;
+        try temp.init();
+        defer temp.deinit();
+        const failure = case.failure;
+        const denied = if (failure) |err| err == error.AccessDenied else false;
+        if (case.original) |original| try cwd.writeFile(io, .{ .sub_path = temp.store.file_path, .data = original });
+
+        var startup: window_state.Startup = .{};
+        var info: platform.AppInfo = .{ .main_window = .{ .label = "main", .default_frame = frame, .initial_placement = .explicit } };
+        const store = startup.prepare(if (denied) denied_io else io, temp.store.state_dir, &info).?;
+        try std.testing.expectEqual(frame, info.main_window.default_frame);
+        try std.testing.expectEqual(platform.WindowInitialPlacement.explicit, info.main_window.initial_placement);
+
+        const harness = try TestHarness().create(std.testing.allocator, .{});
+        defer harness.destroy(std.testing.allocator);
+        var log_buffer: [200]u8 = undefined;
+        const log_path = try std.fmt.bufPrint(&log_buffer, "{s}/trace.jsonl", .{temp.store.state_dir});
+        var file_sink = debug.FileTraceSink.init(io, temp.store.state_dir, log_path, .json_lines);
+        defer file_sink.deinit();
+        harness.runtime.options.trace_sink = file_sink.sink();
+        harness.runtime.options.window_state_store = store;
+        startup.traceFailures(&harness.runtime);
+        var app_state: PersistApp = .{};
+        const app = app_state.app();
+        try harness.start(app);
+        const tools = try harness.runtime.createWindow(.{ .label = "tools", .default_frame = frame, .initial_placement = .explicit });
+        try std.testing.expectEqual(frame, tools.frame);
+        try std.testing.expectEqual(platform.WindowInitialPlacement.explicit, harness.null_platform.window_placement[1]);
+
+        const log = try cwd.readFileAlloc(io, log_path, std.testing.allocator, .limited(64 * 1024));
+        defer std.testing.allocator.free(log);
+        var lines = std.mem.tokenizeScalar(u8, log, '\n');
+        var failed_loads: usize = 0;
+        const labels = [_][]const u8{ "\"label\":\"main\"", "\"label\":\"tools\"" };
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, "\"name\":\"window.state.load_failed\"") == null) continue;
+            const err = failure orelse return error.UnexpectedLoadFailure;
+            try std.testing.expect(failed_loads < labels.len);
+            try std.testing.expect(std.mem.indexOf(u8, line, labels[failed_loads]) != null);
+            try std.testing.expect(std.mem.indexOf(u8, line, @errorName(err)) != null);
+            failed_loads += 1;
+        }
+        if (failure != null) {
+            try std.testing.expectEqual(2, failed_loads);
+            try harness.runtime.dispatchPlatformEvent(app, harness.null_platform.windowFrameEvent(tools.id).?);
+            if (denied) {
+                const after = try cwd.readFileAlloc(io, store.file_path, std.testing.allocator, .limited(4096));
+                defer std.testing.allocator.free(after);
+                try std.testing.expectEqualStrings(case.original.?, after);
+            } else {
+                const saved = (try temp.load("tools")).?;
+                try std.testing.expectEqual(frame, saved.frame);
+            }
+        } else try std.testing.expectEqual(0, failed_loads);
+    }
+}
+
+test "a legacy closed and focused window restores its normal frame and maximized mode" {
+    var temp: TempStore = undefined;
+    try temp.init();
+    defer temp.deinit();
+    try temp.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "windows.zon", .data =
+        \\.{ .windows = .{ .{ .id = 7, .label = "main", .title = "Old", .open = false, .focused = true, .x = 35, .y = 60, .width = 800, .height = 650, .scale = 2, .maximized = true, .fullscreen = false } } }
+    });
+    var startup: window_state.Startup = .{};
+    var info: platform.AppInfo = .{};
+    _ = startup.prepare(std.testing.io, temp.store.state_dir, &info);
+    try std.testing.expectEqual(0, startup.failure_count);
+    try std.testing.expectEqual(platform.WindowInitialPlacement.restored, info.main_window.initial_placement);
+    try std.testing.expectEqual(geometry.RectF.init(35, 60, 800, 650), info.main_window.default_frame);
+    try std.testing.expect(info.main_window.initial_maximized);
+}
+
+test "saving after a parse failure recovers valid windows on both sides of a malformed record" {
+    var temp: TempStore = undefined;
+    try temp.init();
+    defer temp.deinit();
+    try temp.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "windows.zon", .data =
+        \\.{ .windows = .{
+        \\    .{ .id = 2, .label = "editor", .title = "Editor }", .width = 810, .height = 620 },
+        \\    .{ .id = 3, .label = "broken", .width = "wide" },
+        \\    .{ .id = 5, .label = "missing brace", .x = 10,
+        \\    .{ .id = 4, .label = "inspector", .x = 95, .maximized = true, .future = .{ .items = .{ .{ .label = "nested" } } } },
+        \\    .{ .label = "cut short",
+    });
+    try std.testing.expectError(error.ParseZon, temp.load("editor"));
+    try temp.store.saveWindow(.{ .id = 1, .label = "main", .frame = geometry.RectF.init(10, 20, 900, 700) });
+
+    var startup: window_state.Startup = .{};
+    var windows = [_]platform.WindowOptions{ .{ .label = "editor" }, .{ .label = "inspector" }, .{ .label = "main" }, .{ .label = "broken" } };
+    var info: platform.AppInfo = .{ .main_window = windows[0], .windows = &windows };
+    startup.restore(&info, &windows, temp.store);
+    try std.testing.expectEqual(0, startup.failure_count);
+    try std.testing.expectEqual(geometry.RectF.init(0, 0, 810, 620), windows[0].default_frame);
+    try std.testing.expectEqual(@as(f32, 95), windows[1].default_frame.x);
+    try std.testing.expect(windows[1].initial_maximized);
+    try std.testing.expectEqual(geometry.RectF.init(10, 20, 900, 700), windows[2].default_frame);
+    try std.testing.expectEqual(platform.WindowInitialPlacement.default, windows[3].initial_placement);
+    try std.testing.expectEqualStrings("Editor }", (try temp.load("editor")).?.title);
+    for ([_][]const u8{ "missing brace", "nested", "cut short" }) |label| {
+        try std.testing.expect(try temp.load(label) == null);
+    }
+}
+
+test "unknown state fields allow restore and preserve other window placements across a save" {
+    var temp: TempStore = undefined;
+    try temp.init();
+    defer temp.deinit();
+    try temp.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "windows.zon", .data =
+        \\.{ .version = 42, .windows = .{
+        \\    .{ .id = 1, .label = "main", .x = 40, .future = .{ .enabled = true } },
+        \\    .{ .id = 2, .label = "other", .y = 175, .future_flag = true },
+        \\} }
+    });
+    var startup: window_state.Startup = .{};
+    var info: platform.AppInfo = .{};
+    _ = startup.prepare(std.testing.io, temp.store.state_dir, &info);
+    try std.testing.expectEqual(0, startup.failure_count);
+    try std.testing.expectEqual(platform.WindowInitialPlacement.restored, info.main_window.initial_placement);
+    try std.testing.expectEqual(@as(f32, 40), info.main_window.default_frame.x);
+    try temp.store.saveWindow(.{ .id = 1, .label = "main", .frame = geometry.RectF.init(55, 80, 950, 670) });
+    try std.testing.expectEqual(@as(f32, 55), (try temp.load("main")).?.frame.x);
+    try std.testing.expectEqual(@as(f32, 175), (try temp.load("other")).?.frame.y);
+}

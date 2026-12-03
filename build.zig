@@ -2240,8 +2240,8 @@ pub fn build(b: *std.Build) void {
     });
     addFileContainsCheckStep(b, file_contains_checker, test_step, "test-owned-runner-window-placement", "Verify owned example runners preserve explicit origins and distinguish successful state restoration", &.{
         .{ .path = "examples/hello/src/runner.zig", .pattern = ".initial_placement = if (@hasField(@TypeOf(window), \"x\") or @hasField(@TypeOf(window), \"y\")) .explicit else .default" },
-        .{ .path = "examples/hello/src/runner.zig", .pattern = "window.applySavedPlacement(saved);" },
-        .{ .path = "examples/hello/src/runner.zig", .pattern = "if (index == 0) app_info.main_window.applySavedPlacement(saved);" },
+        .{ .path = "examples/hello/src/runner.zig", .pattern = "buffers.prepare(init.io, options.app_data.?.state, &app_info);" },
+        .{ .path = "examples/hello/src/runner.zig", .pattern = "buffers.traceFailures(runtime);" },
         .{ .path = "examples/capabilities/src/runner.zig", .pattern = "info.main_window.default_frame = manifestShellStartupFrame(info.main_window.default_frame);" },
         .{ .path = "examples/capabilities/src/runner.zig", .pattern = "info.main_window.restore_state = manifestShellStartupRestoreState(info.main_window.restore_state);" },
         .{ .path = "examples/capabilities/src/runner.zig", .pattern = "info.main_window.restore_policy = manifestShellStartupRestorePolicy(info.main_window.restore_policy);" },
@@ -2965,6 +2965,9 @@ pub fn build(b: *std.Build) void {
     addTestStep(b, "test-canvas", "Run canvas display list tests", canvas_tests);
     addTestStep(b, "test-paragraph-transport", "Reject malformed copied paragraph plans", filteredTestArtifact(b, canvas_tests.root_module, "paragraph-transport-tests", &.{"paragraph copied transport"}));
     addTestStep(b, "test-markdown-image-boundary", "Verify exact registered-image markup boundaries", filteredTestArtifact(b, canvas_tests.root_module, "markdown-image-boundary-tests", &.{"Markdown image boundary"}));
+    addTestStep(b, "test-window-state", "Run window-state file, runtime persistence and restore tests", filteredTestArtifact(b, desktop_mod, "window-state-tests", &.{
+        "window_state.root.test", "runtime.window_persistence_tests.test", "runtime.window_command_bridge_tests.test",
+    }));
     addTestStep(b, "test-desktop", "Run Native SDK framework tests", desktop_tests);
     addTestStep(b, "test-component-consumers", "Verify menu pins recovery fallback and virtual-scroll consumers", filteredTestArtifact(b, desktop_mod, "component-consumer-tests", &.{
         "runtime.ui_app_tests.test.a declared context menu presents",

@@ -7,7 +7,6 @@ const runtime_state = @import("state.zig");
 const runtime_canvas_widget_events = @import("canvas_widget_events.zig");
 const app_manifest = @import("app_manifest");
 const platform = @import("../platform/root.zig");
-const window_state = @import("../window_state/root.zig");
 
 const WindowSourcePolicy = runtime_state.WindowSourcePolicy;
 const copySourceInto = runtime_state.copySourceInto;
@@ -130,11 +129,7 @@ pub fn RuntimeWindowStorage(comptime Runtime: type) type {
             // the authored explicit/default placement unchanged; only an
             // actual record can claim the `.restored` reason.
             if (window_options.restore_state) {
-                if (self.options.window_state_store) |store| {
-                    if (store.loadWindow(window_options.label, &self.window_state_read_scratch) catch null) |saved| {
-                        window_options.applySavedPlacement(saved);
-                    }
-                }
+                if (Self.loadWindowState(self, window_options.label)) |saved| window_options.applySavedPlacement(saved);
             }
             const native_info = try self.options.platform.services.createWindow(window_options);
             native_created = true;
@@ -144,6 +139,14 @@ pub fn RuntimeWindowStorage(comptime Runtime: type) type {
             }
             self.invalidated = true;
             return self.windows[index].info;
+        }
+
+        fn loadWindowState(self: *Runtime, label: []const u8) ?platform.WindowState {
+            const store = self.options.window_state_store orelse return null;
+            return store.loadWindow(label, &self.window_state_read_scratch) catch |err| {
+                self.traceWindowStateLoadFailure(label, err);
+                return null;
+            };
         }
 
         pub fn reserveWindow(self: *Runtime, id: platform.WindowId, label: []const u8, title: []const u8, source: ?platform.WebViewSource, source_reloads_from_app: bool, source_policy: WindowSourcePolicy) !usize {
@@ -291,7 +294,7 @@ pub fn RuntimeWindowStorage(comptime Runtime: type) type {
         /// not change until it settles), focus echoes with nothing new,
         /// and repeated close echoes cost no I/O. A failed write leaves
         /// the digest alone, so the next event retries it.
-        pub fn persistWindowState(self: *Runtime, store: window_state.Store, state: platform.WindowState) !void {
+        pub fn persistWindowState(self: *Runtime, store: anytype, state: platform.WindowState) !void {
             const record = Self.runtimeWindowStateForPersistence(self, state) orelse return;
             const digest = windowRecordDigest(record);
             const index = Self.findWindowIndexById(self, state.id);
@@ -322,6 +325,9 @@ pub fn RuntimeWindowStorage(comptime Runtime: type) type {
         /// event's transient slices.
         pub fn runtimeWindowStateForPersistence(self: *Runtime, state: platform.WindowState) ?platform.WindowState {
             var persisted = state;
+            // Focus belongs to this session. Keep the on-disk field for
+            // compatibility, with one value for all focus transitions.
+            persisted.focused = false;
             persisted.fullscreen = false;
             // A window the table could not take keeps the event's values.
             const index = Self.findWindowIndexById(self, state.id) orelse return persisted;
@@ -338,12 +344,9 @@ pub fn RuntimeWindowStorage(comptime Runtime: type) type {
             } else if (window.last_placement) |known| {
                 persisted.frame = known.frame;
                 persisted.maximized = known.maximized;
-            } else if (self.options.window_state_store) |store| {
-                // A read failure is a miss: the event's values stand.
-                if (store.loadWindow(window.info.label, &self.window_state_read_scratch) catch null) |saved| {
-                    persisted.frame = saved.frame;
-                    persisted.maximized = saved.maximized;
-                }
+            } else if (Self.loadWindowState(self, window.info.label)) |saved| {
+                persisted.frame = saved.frame;
+                persisted.maximized = saved.maximized;
             }
             return persisted;
         }
