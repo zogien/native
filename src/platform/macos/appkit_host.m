@@ -1220,6 +1220,7 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 - (void)presentUpdateAlert:(NSAlert *)alert completionHandler:(void (^)(NSModalResponse responseCode))completionHandler;
 - (void)downloadUpdateVersion:(NSString *)version archiveURL:(NSString *)archiveURL archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 releaseNotes:(NSString *)releaseNotes;
 - (void)installDownloadedUpdate:(NSURL *)downloadURL version:(NSString *)version archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256;
+- (void)reportUpdateCheckFailure:(NSString *)message userInitiated:(BOOL)userInitiated;
 - (void)showUpdateError:(NSString *)message userInitiated:(BOOL)userInitiated;
 - (void)updateFeedLimitTimerFired:(NSTimer *)timer;
 - (void)updateDownloadLimitTimerFired:(NSTimer *)timer;
@@ -10424,16 +10425,26 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
     [self presentUpdateAlert:alert completionHandler:nil];
 }
 
+- (void)reportUpdateCheckFailure:(NSString *)message userInitiated:(BOOL)userInitiated {
+    [self emitEvent:(native_sdk_appkit_event_t){
+        .kind = NATIVE_SDK_APPKIT_EVENT_UPDATE_CHECK_FAILED,
+        .update_error = message.UTF8String,
+        .update_error_len = [message lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+        .update_user_initiated = userInitiated,
+    }];
+    [self showUpdateError:message userInitiated:userInitiated];
+}
+
 - (void)checkForUpdatesUserInitiated:(BOOL)userInitiated {
     if (self.updateFeedURL.length == 0 || self.updatePublicKey.length == 0 || self.updateCheckRunning) return;
     NSString *bundlePath = NSBundle.mainBundle.bundlePath;
     if (![[bundlePath pathExtension].lowercaseString isEqualToString:@"app"]) {
-        [self showUpdateError:@"Update checks run only from a packaged .app bundle." userInitiated:userInitiated];
+        [self reportUpdateCheckFailure:@"Update checks run only from a packaged .app bundle." userInitiated:userInitiated];
         return;
     }
     NSURL *feedURL = [NSURL URLWithString:self.updateFeedURL];
     if (!feedURL || ![feedURL.scheme.lowercaseString isEqualToString:@"https"]) {
-        [self showUpdateError:@"The update feed URL is invalid." userInitiated:userInitiated];
+        [self reportUpdateCheckFailure:@"The update feed URL is invalid." userInitiated:userInitiated];
         return;
     }
     self.updateCheckRunning = YES;
@@ -10452,7 +10463,7 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
                 strongSelf.updateFeedLimitTimer = nil;
                 strongSelf.updateCheckRunning = NO;
                 strongSelf.updateFeedTask = nil;
-                [strongSelf showUpdateError:error.localizedDescription ?: @"The update feed could not be downloaded." userInitiated:userInitiated];
+                [strongSelf reportUpdateCheckFailure:error.localizedDescription ?: @"The update feed could not be downloaded." userInitiated:userInitiated];
             });
             return;
         }
@@ -10488,7 +10499,7 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
                     : verified.error_code == 5 ? @"The update feed belongs to another app."
                     : verified.error_code == 6 ? @"The update feed does not contain a release for this Mac."
                     : @"The update feed is malformed or cannot be verified.";
-                [strongSelf showUpdateError:message userInitiated:userInitiated];
+                [strongSelf reportUpdateCheckFailure:message userInitiated:userInitiated];
                 return;
             }
             NSString *version = [[NSString alloc] initWithBytes:versionData.bytes length:verified.version_len encoding:NSUTF8StringEncoding];
@@ -10496,7 +10507,7 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
             NSString *releaseNotes = [[NSString alloc] initWithBytes:releaseNotesData.bytes length:verified.release_notes_len encoding:NSUTF8StringEncoding] ?: @"";
             NSString *sha256 = [[NSString alloc] initWithBytes:verified.sha256 length:sizeof(verified.sha256) encoding:NSASCIIStringEncoding];
             if (!version || !archiveURL || !sha256) {
-                [strongSelf showUpdateError:@"The verified update metadata could not be decoded." userInitiated:userInitiated];
+                [strongSelf reportUpdateCheckFailure:@"The verified update metadata could not be decoded." userInitiated:userInitiated];
                 return;
             }
             NSAlert *alert = [[NSAlert alloc] init];

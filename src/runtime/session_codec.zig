@@ -293,6 +293,7 @@ fn decode(policy: *const fn ([]const u8, []u8) usize, record: u8, input: []const
 
 pub fn encodeEvent(policy: Policy, value: platform.Event, buffer: []u8) journal.JournalError![]const u8 {
     const callback = policy orelse return reference.encodeEvent(value, buffer);
+    if (value == .update_check_failed) return error.JournalCorrupt; // diagnostic has no wire tag
     return encode(callback, 2, value, buffer);
 }
 pub fn decodeEvent(policy: Policy, bytes: []const u8, storage: *journal.EventDecodeStorage) journal.JournalError!platform.Event {

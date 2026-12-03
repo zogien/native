@@ -40,6 +40,7 @@ typedef enum {
      * (0 the notification itself, 1 its action button). */
     NATIVE_SDK_APPKIT_EVENT_NOTIFICATION_ACTIVATION = 24,
     NATIVE_SDK_APPKIT_EVENT_WEBVIEW_PROCESS_GONE = 25,
+    NATIVE_SDK_APPKIT_EVENT_UPDATE_CHECK_FAILED = 26,
 } native_sdk_appkit_event_kind_t;
 
 /* Wire values shared with platform.WebViewProcessGoneReason. */
@@ -382,6 +383,9 @@ typedef struct {
     int process_gone_reason;
     int has_process_code;
     int64_t process_code;
+    const char *update_error;
+    size_t update_error_len;
+    int update_user_initiated;
 } native_sdk_appkit_event_t;
 
 typedef void (*native_sdk_open_urls_callback_t)(const uint8_t *fields, size_t len, uint64_t received_ms);

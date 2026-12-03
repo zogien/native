@@ -58,6 +58,7 @@ const AppKitEventKind = enum(c_int) {
     /// and `notification_activation` the click kind.
     notification_activation = 24,
     webview_process_gone = 25,
+    update_check_failed = 26,
 };
 
 const AppKitEvent = extern struct {
@@ -166,6 +167,9 @@ const AppKitEvent = extern struct {
     process_gone_reason: c_int,
     has_process_code: c_int,
     process_code: i64,
+    update_error: [*]const u8,
+    update_error_len: usize,
+    update_user_initiated: c_int,
 };
 
 const AppKitCallback = *const fn (context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) void;
@@ -1096,6 +1100,10 @@ fn appkitCallback(context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) 
                 .maximized = event.maximized != 0,
             } });
         },
+        .update_check_failed => state.emit(.{ .update_check_failed = .{
+            .reason = event.update_error[0..event.update_error_len],
+            .user_initiated = event.update_user_initiated != 0,
+        } }),
         .webview_process_gone => state.emit(.{ .webview_process_gone = .{
             .window_id = event.window_id,
             .label = event.view_label[0..event.view_label_len],
