@@ -189,6 +189,15 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             try completeBridgeResponse(self, source.window_id, source.webview_label, response);
         }
 
+        pub fn effectErrorTrace(self: *Runtime) @import("effects.zig").EffectErrorTrace {
+            return .{ .context = self, .write_fn = traceEffectError };
+        }
+
+        fn traceEffectError(context: *anyopaque, name: []const u8, err: anyerror) void {
+            const self: *Runtime = @ptrCast(@alignCast(context));
+            logAt(self, .warn, name, null, &.{trace.string("error", @errorName(err))});
+        }
+
         pub fn tracePlatformEvent(self: *Runtime, event: platform.Event) void {
             if (event != .webview_process_gone) {
                 log(self, "platform.event", null, &.{trace.string("event", event.name())});

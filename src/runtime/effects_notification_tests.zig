@@ -76,22 +76,61 @@ test "notification effect delivers an activation command without an action butto
     try std.testing.expectEqualStrings("inbox.open", null_platform.activateNotification("inbox", .body).?.notification_command.name);
 }
 
-test "notification effect is inert without a service and during fake execution or replay" {
-    var unbound = TestEffects.init(std.testing.allocator);
-    defer unbound.deinit();
-    unbound.showNotification(.{ .title = "No host" });
+test "notification traces distinguish rejection from host failure and stay silent on success, fake and replay" {
+    const Capture = struct {
+        count: usize = 0,
+        name: []const u8 = "",
+        err: ?anyerror = null,
 
+        fn write(context: *anyopaque, name: []const u8, err: anyerror) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.* = .{ .count = self.count + 1, .name = name, .err = err };
+        }
+
+        fn expect(self: @This(), count: usize, name: []const u8, err: anyerror) !void {
+            try std.testing.expectEqual(count, self.count);
+            try std.testing.expectEqualStrings(name, self.name);
+            try std.testing.expectEqual(err, self.err.?);
+        }
+
+        fn refuse(_: ?*anyopaque, _: platform.NotificationOptions) anyerror!void {
+            return error.NotificationDenied;
+        }
+    };
+    var capture: Capture = .{};
     var null_platform = platform.NullPlatform.init(.{});
+    defer null_platform.deinit();
     var host = null_platform.platform();
     var fx = TestEffects.init(std.testing.allocator);
     defer fx.deinit();
-    fx.bindServices(&host.services);
+    fx.error_trace = .{ .context = &capture, .write_fn = Capture.write };
 
+    fx.showNotification(.{ .title = "No host" });
+    try capture.expect(1, "notification.rejected", error.UnsupportedService);
+
+    fx.bindServices(&host.services);
+    const long_title = [_]u8{'x'} ** (platform.max_notification_title_bytes + 1);
+    fx.showNotification(.{ .title = &long_title });
+    try capture.expect(2, "notification.rejected", error.NotificationFieldTooLarge);
+    try std.testing.expectEqual(@as(usize, 0), null_platform.notificationCount());
+
+    const submit = host.services.show_notification_fn;
+    host.services.show_notification_fn = null;
+    fx.showNotification(.{ .title = "Missing service" });
+    try capture.expect(3, "notification.rejected", error.UnsupportedService);
+    host.services.show_notification_fn = Capture.refuse;
+    fx.showNotification(.{ .title = "Host refused" });
+    try capture.expect(4, "notification.failed", error.NotificationDenied);
+    host.services.show_notification_fn = submit;
+
+    fx.showNotification(.{ .title = "Accepted" });
+    try std.testing.expectEqual(@as(usize, 1), null_platform.notificationCount());
     fx.executor = .fake;
     fx.showNotification(.{ .title = "Fake" });
-    try std.testing.expectEqual(@as(usize, 0), null_platform.notificationCount());
-
+    fx.showNotification(.{ .title = "" });
     fx.armReplay();
     fx.showNotification(.{ .title = "Replay" });
-    try std.testing.expectEqual(@as(usize, 0), null_platform.notificationCount());
+    fx.showNotification(.{ .title = "" });
+    try std.testing.expectEqual(@as(usize, 4), capture.count);
+    try std.testing.expectEqual(@as(usize, 1), null_platform.notificationCount());
 }
