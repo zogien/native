@@ -396,6 +396,16 @@ pub const WindowActionBinding = struct {
     quit_fn: *const fn (context: *anyopaque) bool,
 };
 
+/// Loop-thread diagnostics for effects without a result message.
+pub const EffectErrorTrace = struct {
+    context: *anyopaque,
+    write_fn: *const fn (*anyopaque, []const u8, anyerror) void,
+
+    fn write(self: EffectErrorTrace, name: []const u8, err: anyerror) void {
+        self.write_fn(self.context, name, err);
+    }
+};
+
 /// Runtime-owned platform-service entry points used by the intrinsic
 /// `native-sdk.*` named commands. Binding the Runtime methods—not the raw
 /// PlatformServices table—keeps validation and external-link policy in the
@@ -4996,6 +5006,7 @@ pub fn Effects(comptime Msg: type) type {
         /// Intrinsic platform commands use this binding; generic host calls
         /// continue to use `host_calls` below.
         system_services: ?SystemServiceBinding = null,
+        error_trace: ?EffectErrorTrace = null,
         /// The embedding host's named-command services (`hostSend` /
         /// `hostRequest`), bound by whoever hosts a transpiled app core
         /// (loop-thread only). Null means no host services: sends drop,
@@ -8920,9 +8931,15 @@ pub fn Effects(comptime Msg: type) type {
         /// user-visible side effect.
         pub fn showNotification(self: *Self, options: platform.NotificationOptions) void {
             if (self.executor == .fake or self.replay) return;
-            @import("system_admission_policy.zig").notification(self.system_admission_policy, options) catch return;
-            const services = self.services orelse return;
-            services.showNotification(options) catch {};
+            @import("system_admission_policy.zig").notification(self.system_admission_policy, options) catch |err| {
+                if (self.error_trace) |sink| sink.write("notification.rejected", err);
+                return;
+            };
+            const services = self.services orelse &platform.PlatformServices{};
+            services.showNotification(options) catch |err| {
+                const name = if (services.show_notification_fn == null) "notification.rejected" else "notification.failed";
+                if (self.error_trace) |sink| sink.write(name, err);
+            };
         }
 
         /// Put text on the system clipboard through the platform

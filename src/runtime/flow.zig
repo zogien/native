@@ -189,7 +189,21 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             try completeBridgeResponse(self, source.window_id, source.webview_label, response);
         }
 
+        pub fn effectErrorTrace(self: *Runtime) @import("effects.zig").EffectErrorTrace {
+            return .{ .context = self, .write_fn = traceEffectError };
+        }
+
+        fn traceEffectError(context: *anyopaque, name: []const u8, err: anyerror) void {
+            const self: *Runtime = @ptrCast(@alignCast(context));
+            logAt(self, .warn, name, null, &.{trace.string("error", @errorName(err))});
+        }
+
         pub fn tracePlatformEvent(self: *Runtime, event: platform.Event) void {
+            if (event == .update_check_failed) {
+                const failure = event.update_check_failed;
+                logAt(self, .warn, "update.check_failed", failure.reason, &.{trace.boolean("user_initiated", failure.user_initiated)});
+                return;
+            }
             if (event != .webview_process_gone) {
                 log(self, "platform.event", null, &.{trace.string("event", event.name())});
                 return;
@@ -246,6 +260,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
 
         pub fn dispatchPlatformEvent(self: *Runtime, app: App, event_value: platform.Event) anyerror!void {
             const policy = app.host_flow_policy orelse return native_reference.RuntimeFlow(Runtime).dispatchPlatformEvent(self, app, event_value);
+            if (event_value == .update_check_failed) return self.tracePlatformEvent(event_value);
             const kind = host_flow.eventKind(event_value);
             const entry = host_flow.plan(policy, .journal_enter, .{ .kind = kind, .a = @intFromBool(self.options.session_recorder != null), .b = @intFromBool(self.invalidated) });
             for (entry) |action| switch (action) {

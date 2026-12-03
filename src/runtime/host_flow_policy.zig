@@ -122,6 +122,7 @@ pub fn eventKind(value: platform.Event) u8 {
         .audio => 27,
         .video => 28,
         .webview_process_gone => 29,
+        .update_check_failed => 30,
     };
 }
 pub fn appKind(value: api.Event) u8 {

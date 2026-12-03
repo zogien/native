@@ -1243,3 +1243,36 @@ test "the dispatch-error ring owns its event name" {
     try std.testing.expectEqualStrings(name, errors[errors.len - 1].event());
     try std.testing.expectEqualStrings("OutOfMemory", errors[errors.len - 1].error_name);
 }
+
+test "update check failures produce one diagnostic without calling the app" {
+    const Probe = struct {
+        records: usize = 0,
+        line: [512]u8 = undefined,
+        len: usize = 0,
+
+        fn write(context: *anyopaque, record: trace.Record) trace.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.records += 1;
+            self.len = trace.formatJsonLineBounded(record, &self.line).len;
+        }
+        fn appEvent(_: *anyopaque, _: *Runtime, _: Event) !void {
+            return error.UnexpectedAppEvent;
+        }
+    };
+    const harness = try TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var probe: Probe = .{};
+    harness.runtime.options.trace_sink = .{ .context = &probe, .write_fn = Probe.write };
+    const app: App = .{ .name = "updater", .context = &probe, .event_fn = Probe.appEvent };
+    for ([_]bool{ false, true }, 1..) |manual, count| {
+        try harness.runtime.dispatchPlatformEvent(app, .{ .update_check_failed = .{
+            .reason = "Invalid feed signature",
+            .user_initiated = manual,
+        } });
+        try std.testing.expectEqual(count, probe.records);
+        const line = probe.line[0..probe.len];
+        try std.testing.expect(std.mem.indexOf(u8, line, "\"name\":\"update.check_failed\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "\"message\":\"Invalid feed signature\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, if (manual) "\"user_initiated\":true" else "\"user_initiated\":false") != null);
+    }
+}

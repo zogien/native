@@ -1380,7 +1380,11 @@ fn shouldTrace(record: native_sdk.trace.Record) bool {
     if (comptime std.mem.eql(u8, build_options.trace, "off")) return false;
     if (comptime std.mem.eql(u8, build_options.trace, "all")) return true;
     if (comptime std.mem.eql(u8, build_options.trace, "events")) {
-        return std.mem.eql(u8, record.name, "runtime.event") or std.mem.eql(u8, record.name, "window.state.load_failed");
+        return std.mem.eql(u8, record.name, "runtime.event") or
+            std.mem.eql(u8, record.name, "window.state.load_failed") or
+            std.mem.eql(u8, record.name, "notification.rejected") or
+            std.mem.eql(u8, record.name, "notification.failed") or
+            std.mem.eql(u8, record.name, "update.check_failed");
     }
     return std.mem.indexOf(u8, record.name, build_options.trace) != null;
 }

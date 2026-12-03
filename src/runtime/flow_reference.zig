@@ -213,6 +213,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
         }
 
         pub fn dispatchPlatformEvent(self: *Runtime, app: App, event_value: platform.Event) anyerror!void {
+            if (event_value == .update_check_failed) return self.tracePlatformEvent(event_value);
             // Session recording: stage the event on entry, commit it on
             // exit — so effect results drained DURING dispatch precede
             // the event record in the journal (replay feeds them before
@@ -382,6 +383,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     if (WindowViewMethods().findWindowIndexById(self, window_id)) |index| try WindowViewMethods().setFocusedIndex(self, index);
                     self.invalidated = true;
                 },
+                .update_check_failed => unreachable, // traced before session recording
                 .webview_process_gone => |gone| try self.handleWebViewProcessGone(app, gone),
                 .view_focused => |focus| {
                     // Native children (notably embedded webviews) own

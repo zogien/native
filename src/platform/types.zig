@@ -2863,6 +2863,8 @@ pub const Event = union(enum) {
     /// Video player reports — the same shape, plus the stream's decoded
     /// dimensions on `.loaded`. Pixels never ride here.
     video: VideoEvent,
+    /// Host diagnostic only. The runtime consumes it before app dispatch and recording.
+    update_check_failed: struct { reason: []const u8, user_initiated: bool },
 
     pub fn name(self: Event) []const u8 {
         return switch (self) {
@@ -2876,6 +2878,7 @@ pub const Event = union(enum) {
             .window_frame_changed => "window_frame_changed",
             .window_focused => "window_focused",
             .webview_process_gone => "webview_process_gone",
+            .update_check_failed => "update_check_failed",
             .view_focused => "view_focused",
             .bridge_message => "bridge_message",
             .tray_action => "tray_action",

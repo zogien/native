@@ -210,6 +210,7 @@ fn readRect(cursor: *ReadCursor) JournalError!geometry.RectF {
 pub fn encodeEvent(event: platform.Event, buffer: []u8) JournalError![]const u8 {
     var cursor = WriteCursor{ .buffer = buffer };
     switch (event) {
+        .update_check_failed => return error.JournalCorrupt, // trace-only, no wire tag
         .app_start => try cursor.writeEnum(EventTag.app_start),
         .app_activated => try cursor.writeEnum(EventTag.app_activated),
         .app_deactivated => try cursor.writeEnum(EventTag.app_deactivated),

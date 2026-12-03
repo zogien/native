@@ -1680,6 +1680,7 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
         fn bindEffectsChannel(self: *Self, runtime: *Runtime) void {
             self.effects.defer_desktop_capabilities = true;
             self.effects.system_admission_policy = self.options.system_admission_policy;
+            self.effects.error_trace = @import("flow.zig").RuntimeFlow(Runtime).effectErrorTrace(runtime);
             self.effects.bindServices(&runtime.options.platform.services);
             self.effects.bindEnviron(runtime.options.environ);
             if (runtime.options.record_store) |binding| {
