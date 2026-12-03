@@ -684,7 +684,6 @@ void native_sdk_appkit_wake(native_sdk_appkit_host_t *host);
  * backgrounded and its NSTimers are being coalesced. */
 void native_sdk_appkit_request_frame(native_sdk_appkit_host_t *host);
 int native_sdk_appkit_update_widget_accessibility(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, const native_sdk_appkit_widget_accessibility_node_t *nodes, size_t node_count);
-size_t native_sdk_appkit_clipboard_read(native_sdk_appkit_host_t *host, char *buffer, size_t buffer_len);
 double native_sdk_appkit_measure_text(uint64_t font_id, double size, const char *text, size_t text_len);
 
 /* Batched measurement: fill advances[text_len] with per-cluster
@@ -734,7 +733,6 @@ int native_sdk_appkit_unregister_font(uint64_t font_id, uint64_t token);
  * `out_height` still report the decoded dimensions). It retains no AppKit
  * state, needs no host, and is main-thread independent. */
 int native_sdk_appkit_decode_image(const uint8_t *bytes, size_t bytes_len, uint8_t *pixels, size_t pixels_len, size_t max_pixels, size_t *out_width, size_t *out_height);
-void native_sdk_appkit_clipboard_write(native_sdk_appkit_host_t *host, const char *text, size_t text_len);
 size_t native_sdk_appkit_clipboard_read_data(native_sdk_appkit_host_t *host, const char *mime_type, size_t mime_type_len, char *buffer, size_t buffer_len);
 int native_sdk_appkit_clipboard_write_data(native_sdk_appkit_host_t *host, const char *mime_type, size_t mime_type_len, const char *bytes, size_t bytes_len);
 /* 1 when this process can show notifications: it runs from an app bundle

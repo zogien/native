@@ -1655,6 +1655,35 @@ static UINT clipboardFormatForMime(const char *mime_type, size_t mime_type_len) 
     return 0;
 }
 
+// What a clipboard read returns when the clipboard could not be read, as
+// opposed to 0 for nothing in the requested format (the Zig side's
+// clipboard_read_failed).
+constexpr size_t kClipboardReadFailed = static_cast<size_t>(-1);
+constexpr int kClipboardOpenRetries = 5;
+constexpr DWORD kClipboardOpenRetryMs = 5;
+
+// Open the clipboard owned by the host's loop window. With a NULL owner,
+// EmptyClipboard leaves the clipboard without an owner, which the docs say
+// makes SetClipboardData fail. Measured on Windows 10, the write succeeds,
+// but a read on the same thread right after it gets NULL from
+// GetClipboardData (100 ms later it works). Chromium owns the clipboard
+// with a message window too.
+//
+// OpenClipboard fails while another program has the clipboard open, and
+// programs open it for a moment all the time: clipboard managers and the
+// clipboard history service reading each new copy, Remote Desktop syncing
+// it. So keep trying for about 25 ms, 5 ms apart, as Chromium's
+// ScopedClipboard and Tauri's arboard do, before calling the clipboard
+// unavailable.
+static bool openClipboardForHost(Host *host) {
+    HWND owner = loopWindow(host);
+    for (int retry = 0;; ++retry) {
+        if (OpenClipboard(owner)) return true;
+        if (retry == kClipboardOpenRetries) return false;
+        Sleep(kClipboardOpenRetryMs);
+    }
+}
+
 static bool patchCfHtmlOffset(std::string &header, const char *key, size_t value) {
     size_t index = header.find(key);
     if (index == std::string::npos) return false;
@@ -10348,27 +10377,28 @@ int native_sdk_windows_close_webview(Host *host, uint64_t window_id, const char 
     return 1;
 }
 
-size_t native_sdk_windows_clipboard_read(Host *host, char *buffer, size_t buffer_len) {
-    return native_sdk_windows_clipboard_read_data(host, "text/plain", strlen("text/plain"), buffer, buffer_len);
-}
-
-void native_sdk_windows_clipboard_write(Host *host, const char *text, size_t text_len) {
-    (void)native_sdk_windows_clipboard_write_data(host, "text/plain", strlen("text/plain"), text, text_len);
-}
-
+// The content's length (past `buffer_len` when it does not fit), 0 when
+// the clipboard holds nothing in the format, or kClipboardReadFailed when
+// the clipboard could not be read.
 size_t native_sdk_windows_clipboard_read_data(Host *host, const char *mime_type, size_t mime_type_len, char *buffer, size_t buffer_len) {
-    (void)host;
     UINT format = clipboardFormatForMime(mime_type, mime_type_len);
-    if (!format || !buffer || buffer_len == 0 || !OpenClipboard(nullptr)) return 0;
+    if (!format || !buffer || buffer_len == 0) return 0;
+    // Nothing in this format is an empty read, and asking needs no open.
+    if (!IsClipboardFormatAvailable(format)) return 0;
+    if (!openClipboardForHost(host)) return kClipboardReadFailed;
     HANDLE handle = GetClipboardData(format);
     if (!handle) {
+        // Still advertised means its owner did not deliver it (a delayed
+        // render from a process that exited or failed); gone in the
+        // meantime means the clipboard changed under us and is empty.
+        const bool advertised = IsClipboardFormatAvailable(format) != 0;
         CloseClipboard();
-        return 0;
+        return advertised ? kClipboardReadFailed : 0;
     }
     void *locked = GlobalLock(handle);
     if (!locked) {
         CloseClipboard();
-        return 0;
+        return kClipboardReadFailed;
     }
     std::string bytes;
     if (format == CF_UNICODETEXT) {
@@ -10388,10 +10418,12 @@ size_t native_sdk_windows_clipboard_read_data(Host *host, const char *mime_type,
     return copied;
 }
 
+// 1 when written, 0 for a format this host does not take, -1 when the
+// clipboard could not be written.
 int native_sdk_windows_clipboard_write_data(Host *host, const char *mime_type, size_t mime_type_len, const char *bytes, size_t bytes_len) {
-    (void)host;
     UINT format = clipboardFormatForMime(mime_type, mime_type_len);
-    if (!format || (!bytes && bytes_len > 0) || !OpenClipboard(nullptr)) return 0;
+    if (!format || (!bytes && bytes_len > 0)) return 0;
+    if (!openClipboardForHost(host)) return -1;
     EmptyClipboard();
 
     HGLOBAL handle = nullptr;
@@ -10418,16 +10450,16 @@ int native_sdk_windows_clipboard_write_data(Host *host, const char *mime_type, s
         }
     }
 
-    int ok = 0;
+    int status = -1;
     if (handle) {
         if (SetClipboardData(format, handle)) {
-            ok = 1;
+            status = 1;
             handle = nullptr;
         }
     }
     if (handle) GlobalFree(handle);
     CloseClipboard();
-    return ok;
+    return status;
 }
 
 /* Audio entry points (see the audio section above). All loop-thread

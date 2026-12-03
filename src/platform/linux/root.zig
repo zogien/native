@@ -190,8 +190,6 @@ extern fn native_sdk_gtk_audio_pause(host: *GtkHost) c_int;
 extern fn native_sdk_gtk_audio_stop(host: *GtkHost) c_int;
 extern fn native_sdk_gtk_audio_seek(host: *GtkHost, position_ms: u64) c_int;
 extern fn native_sdk_gtk_audio_set_volume(host: *GtkHost, volume: f64) c_int;
-extern fn native_sdk_gtk_clipboard_read(host: *GtkHost, buffer: [*]u8, buffer_len: usize) usize;
-extern fn native_sdk_gtk_clipboard_write(host: *GtkHost, text: [*]const u8, text_len: usize) void;
 extern fn native_sdk_gtk_clipboard_read_data(host: *GtkHost, mime_type: [*]const u8, mime_type_len: usize, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_gtk_clipboard_write_data(host: *GtkHost, mime_type: [*]const u8, mime_type_len: usize, bytes: [*]const u8, bytes_len: usize) c_int;
 extern fn native_sdk_gtk_show_context_menu(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, x: f64, y: f64, token: u64, items: [*]const GtkContextMenuItem, count: usize) c_int;
@@ -806,27 +804,21 @@ fn gtkBridgeCallback(context: ?*anyopaque, window_id: u64, webview_label: [*]con
 }
 
 fn readClipboard(context: ?*anyopaque, buffer: []u8) anyerror![]const u8 {
-    const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
-    const len = native_sdk_gtk_clipboard_read(self.host, buffer.ptr, buffer.len);
-    if (len > buffer.len) return error.NoSpaceLeft;
-    return buffer[0..len];
+    return readClipboardData(context, "text/plain", buffer);
 }
 
 fn writeClipboard(context: ?*anyopaque, text: []const u8) anyerror!void {
-    const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
-    native_sdk_gtk_clipboard_write(self.host, text.ptr, text.len);
+    return writeClipboardData(context, .{ .mime_type = "text/plain", .bytes = text });
 }
 
 fn readClipboardData(context: ?*anyopaque, mime_type: []const u8, buffer: []u8) anyerror![]const u8 {
     const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
-    const len = native_sdk_gtk_clipboard_read_data(self.host, mime_type.ptr, mime_type.len, buffer.ptr, buffer.len);
-    if (len > buffer.len) return error.NoSpaceLeft;
-    return buffer[0..len];
+    return platform_mod.clipboardReadResult(native_sdk_gtk_clipboard_read_data(self.host, mime_type.ptr, mime_type.len, buffer.ptr, buffer.len), buffer);
 }
 
 fn writeClipboardData(context: ?*anyopaque, data: platform_mod.ClipboardData) anyerror!void {
     const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
-    if (native_sdk_gtk_clipboard_write_data(self.host, data.mime_type.ptr, data.mime_type.len, data.bytes.ptr, data.bytes.len) == 0) return error.UnsupportedService;
+    return platform_mod.clipboardWriteResult(native_sdk_gtk_clipboard_write_data(self.host, data.mime_type.ptr, data.mime_type.len, data.bytes.ptr, data.bytes.len));
 }
 
 fn loadWebView(context: ?*anyopaque, source: platform_mod.WebViewSource) anyerror!void {

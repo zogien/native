@@ -602,19 +602,6 @@ int native_sdk_gtk_delete_credential(Host *host, const char *service, size_t ser
     return 0;
 }
 
-size_t native_sdk_gtk_clipboard_read(Host *host, char *buffer, size_t buffer_len) {
-    (void)host;
-    (void)buffer;
-    (void)buffer_len;
-    return 0;
-}
-
-void native_sdk_gtk_clipboard_write(Host *host, const char *text, size_t text_len) {
-    (void)host;
-    (void)text;
-    (void)text_len;
-}
-
 size_t native_sdk_gtk_clipboard_read_data(Host *host, const char *mime_type, size_t mime_type_len, char *buffer, size_t buffer_len) {
     (void)host;
     (void)mime_type;

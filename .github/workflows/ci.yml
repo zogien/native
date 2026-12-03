@@ -274,6 +274,11 @@ jobs:
       # associated with (no "How do you want to open this?" prompt) and
       # unregistered classes.
       - run: zig build test-windows-open-path
+      # The clipboard in the same host while another thread holds it open,
+      # as clipboard managers and Remote Desktop do: a brief hold is waited
+      # out, a long one fails the read and the write instead of reporting
+      # empty text or success.
+      - run: zig build test-windows-clipboard
       # The loop, session-end and toast harnesses again for the MSVC ABI in
       # Debug, the build an MSVC app's `native dev` runs. Only that ABI
       # compiles the UCRT and MSVC STL inline functions into the host under
@@ -500,6 +505,12 @@ jobs:
       # paths and unknown app ids, with nothing launched.
       - name: Linux open-path harness
         run: zig build test-linux-open-path
+      # The clipboard against the same host under Xvfb (see
+      # src/platform/linux/clipboard_test.c): an unowned clipboard and a
+      # missing type read empty rather than failed, and written text and
+      # data read back.
+      - name: Linux clipboard harness
+        run: GTK_A11Y=none GDK_BACKEND=x11 xvfb-run -a zig build test-linux-clipboard
       # Durable receipt that gtk_host.c needs nothing newer than GLib
       # 2.72, GTK 4.10's own GLib floor: no stock image
       # pairs an old glib with GTK >= 4.10 (only backport distros do),
