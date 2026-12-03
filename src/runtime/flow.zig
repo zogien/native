@@ -1417,6 +1417,10 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             try emitWindowEvent(self, drop.window_id, "drop:files", writer.buffered());
         }
 
+        pub fn traceWindowStateLoadFailure(self: *Runtime, label: []const u8, err: anyerror) void {
+            logAt(self, .warn, "window.state.load_failed", @errorName(err), &.{trace.string("label", label)});
+        }
+
         /// Trace logging never fails dispatch: a full or failing
         /// sink drops the record and counts the loss where snapshots can
         /// see it (`dropped_trace_records`).

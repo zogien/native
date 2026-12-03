@@ -729,6 +729,7 @@ pub const Runtime = struct {
     pub const run = FlowMethods.run;
     pub const emitWindowEvent = FlowMethods.emitWindowEvent;
     pub const respondToBridge = FlowMethods.respondToBridge;
+    pub const traceWindowStateLoadFailure = FlowMethods.traceWindowStateLoadFailure;
     pub const tracePlatformEvent = FlowMethods.tracePlatformEvent;
     pub const handleWebViewProcessGone = FlowMethods.handleWebViewProcessGone;
     pub const dispatchPlatformEvent = FlowMethods.dispatchPlatformEvent;

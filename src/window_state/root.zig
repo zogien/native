@@ -19,6 +19,51 @@ const has_filesystem = switch (@import("builtin").os.tag) {
     else => true,
 };
 
+/// Startup placement is resolved before the host and runtime exist. Keep
+/// failures with the manifest windows until the runtime trace sink is ready.
+pub const Startup = struct {
+    state_dir: [1024]u8 = undefined,
+    file_path: [1200]u8 = undefined,
+    restored_windows: [platform.max_windows]platform.WindowOptions = undefined,
+    failures: [platform.max_windows]struct { label: []const u8, err: anyerror } = undefined,
+    failure_count: usize = 0,
+
+    pub fn prepare(self: *Startup, io: std.Io, state_dir: ?[]const u8, info: *platform.AppInfo) ?Store {
+        const paths = pathsIn(&self.state_dir, &self.file_path, state_dir orelse return null) catch return null;
+        const store = Store.init(io, paths.state_dir, paths.file_path);
+        self.restore(info, self.restored_windows[0..info.windows.len], store);
+        return store;
+    }
+
+    pub fn restore(self: *Startup, info: *platform.AppInfo, windows: []platform.WindowOptions, store: anytype) void {
+        const targets = if (windows.len > 0) windows else (&info.main_window)[0..1];
+        var buffer: [max_serialized_bytes]u8 = undefined;
+        self.failure_count = 0;
+        for (targets, 0..) |*window, index| {
+            if (!window.restore_state) continue;
+            const saved = store.loadWindow(window.label, &buffer) catch |err| {
+                self.failures[self.failure_count] = .{ .label = window.label, .err = err };
+                self.failure_count += 1;
+                continue;
+            };
+            if (applySavedWindow(window, saved) and index == 0 and windows.len > 0) {
+                _ = applySavedWindow(&info.main_window, saved);
+            }
+        }
+    }
+
+    pub fn applySavedWindow(window: *platform.WindowOptions, saved: ?platform.WindowState) bool {
+        window.applySavedPlacement(saved orelse return false);
+        return true;
+    }
+
+    pub fn traceFailures(self: *const Startup, runtime: anytype) void {
+        for (self.failures[0..self.failure_count]) |failure| {
+            runtime.traceWindowStateLoadFailure(failure.label, failure.err);
+        }
+    }
+};
+
 pub const Store = struct {
     io: std.Io,
     state_dir: []const u8,
@@ -29,13 +74,46 @@ pub const Store = struct {
     }
 
     pub fn loadWindow(self: Store, label: []const u8, buffer: []u8) !?platform.WindowState {
-        const bytes = readPath(self.io, self.file_path, buffer) catch return null;
-        return parseWindowInto(bytes, label, buffer[bytes.len..]);
+        var records: [platform.max_windows]platform.WindowState = undefined;
+        for (try self.loadWindows(&records, buffer)) |record| {
+            if (std.mem.eql(u8, record.label, label)) return record;
+        }
+        return null;
     }
 
     pub fn loadWindows(self: Store, output: []platform.WindowState, buffer: []u8) ![]platform.WindowState {
-        const bytes = readPath(self.io, self.file_path, buffer) catch return output[0..0];
-        return parseWindowsInto(bytes, output, buffer[bytes.len..]);
+        if (!has_filesystem) return output[0..0];
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const source = std.Io.Dir.cwd().readFileAllocOptions(self.io, self.file_path, allocator, .limited(max_serialized_bytes), .of(u8), 0) catch |err| switch (err) {
+            error.FileNotFound => return output[0..0],
+            else => return err,
+        };
+        // Validate the entire document before returning a placement or
+        // merging a replacement. The best-effort parse helpers below can
+        // recover individual records, which could lose data on a rewrite.
+        const file = try std.zon.parse.fromSliceAlloc(struct { windows: []DiskWindow }, allocator, source, null, .{});
+        if (file.windows.len > platform.max_windows) return error.InvalidState;
+        var strings = std.heap.FixedBufferAllocator.init(buffer);
+        var count: usize = 0;
+        for (file.windows) |window| {
+            if (window.label.len == 0) continue;
+            if (count == output.len) break;
+            output[count] = .{
+                .id = window.id,
+                .label = strings.allocator().dupe(u8, window.label) catch return error.NoSpaceLeft,
+                .title = strings.allocator().dupe(u8, window.title) catch return error.NoSpaceLeft,
+                .open = window.open,
+                .focused = window.focused,
+                .frame = geometry.RectF.init(window.x, window.y, window.width, window.height),
+                .scale_factor = window.scale,
+                .maximized = window.maximized,
+                .fullscreen = window.fullscreen,
+            };
+            count += 1;
+        }
+        return output[0..count];
     }
 
     pub fn saveWindow(self: Store, state: platform.WindowState) !void {
@@ -49,11 +127,7 @@ pub const Store = struct {
         // disk. Only a missing file is an empty merge: any other read
         // failure (a sharing violation, a transient I/O error) aborts the
         // save, which would otherwise drop every other window's record.
-        const existing = readPath(self.io, self.file_path, &read_buffer) catch |err| switch (err) {
-            error.FileNotFound => read_buffer[0..0],
-            else => return err,
-        };
-        var windows = parseWindowsInto(existing, &windows_buffer, read_buffer[existing.len..]);
+        const windows = try self.loadWindows(&windows_buffer, &read_buffer);
         var found = false;
         for (windows) |*window| {
             if ((state.label.len > 0 and std.mem.eql(u8, window.label, state.label)) or (state.id != 0 and window.id == state.id)) {
@@ -62,17 +136,14 @@ pub const Store = struct {
                 break;
             }
         }
-        var merged: [platform.max_windows]platform.WindowState = undefined;
-        const existing_count = @min(windows.len, merged.len);
-        @memcpy(merged[0..existing_count], windows[0..existing_count]);
-        var count = existing_count;
-        if (!found and count < merged.len) {
-            merged[count] = state;
+        var count = windows.len;
+        if (!found and count < windows_buffer.len) {
+            windows_buffer[count] = state;
             count += 1;
         }
         var buffer: [max_serialized_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try writeWindows(merged[0..count], &writer);
+        try writeWindows(windows_buffer[0..count], &writer);
         try cwd.writeFile(self.io, .{ .sub_path = self.file_path, .data = writer.buffered() });
     }
 };
@@ -396,12 +467,20 @@ fn hexValue(ch: u8) ?u8 {
     };
 }
 
-fn readPath(io: std.Io, path: []const u8, buffer: []u8) ![]const u8 {
-    if (!has_filesystem) return error.InvalidState;
-    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    return buffer[0..try file.readPositionalAll(io, buffer, 0)];
-}
+const DiskWindow = struct {
+    id: platform.WindowId = 0,
+    label: []const u8 = "",
+    title: []const u8 = "",
+    open: bool = true,
+    focused: bool = false,
+    x: f32 = 0,
+    y: f32 = 0,
+    width: f32 = 720,
+    height: f32 = 480,
+    scale: f32 = 1,
+    maximized: bool = false,
+    fullscreen: bool = false,
+};
 
 test "window state store paths sit in the resolved state directory" {
     var dir_buffer: [64]u8 = undefined;

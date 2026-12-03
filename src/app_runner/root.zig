@@ -859,9 +859,9 @@ pub fn runWithOptions(app: native_sdk.App, options: RunOptions, init: std.proces
 }
 
 fn runNull(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    var buffers: StateBuffers = undefined;
+    var buffers: StateBuffers = .{};
     var app_info = options.appInfo(&buffers);
-    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     const session_recorder = setupSessionRecorder(init, app_info, app.recording_policy, app.blob_policy);
     // Heap wrapper, latch-gated free: worker threads hold this address
     // as the channel wake context and an abandoned wake call may
@@ -926,6 +926,7 @@ fn runNull(app: native_sdk.App, options: RunOptions, init: std.process.Init) !vo
         .session_recorder = session_recorder,
     });
 
+    buffers.traceFailures(runtime);
     try runtime.run(app);
     finishSessionRecorder(session_recorder);
 }
@@ -934,10 +935,10 @@ fn runMacos(app: native_sdk.App, options: RunOptions, init: std.process.Init) !v
     // Launch-to-glass laps (NATIVE_SDK_WINDOW_TIMING): runner entry is the
     // first in-process stamp — spawn-to-here is exec + dyld + zig init.
     native_sdk.runtime.launch_timing.lap("runner_main");
-    var buffers: StateBuffers = undefined;
+    var buffers: StateBuffers = .{};
     var app_info = options.appInfo(&buffers);
     configureUpdates(&app_info, init.environ_map);
-    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     const session_recorder = setupSessionRecorder(init, app_info, app.recording_policy, app.blob_policy);
     // Heap wrapper, latch-gated free: worker threads hold this address
     // as the channel wake context and an abandoned wake call may
@@ -1004,15 +1005,16 @@ fn runMacos(app: native_sdk.App, options: RunOptions, init: std.process.Init) !v
     });
     native_sdk.runtime.launch_timing.lap("runtime_ready");
 
+    buffers.traceFailures(runtime);
     try runtime.run(app);
     finishSessionRecorder(session_recorder);
 }
 
 fn runLinux(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    var buffers: StateBuffers = undefined;
+    var buffers: StateBuffers = .{};
     var app_info = options.appInfo(&buffers);
     configureUpdates(&app_info, init.environ_map);
-    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     const session_recorder = setupSessionRecorder(init, app_info, app.recording_policy, app.blob_policy);
     // Heap wrapper, latch-gated free: worker threads hold this address
     // as the channel wake context and an abandoned wake call may
@@ -1077,6 +1079,7 @@ fn runLinux(app: native_sdk.App, options: RunOptions, init: std.process.Init) !v
         .session_recorder = session_recorder,
     });
 
+    buffers.traceFailures(runtime);
     try runtime.run(app);
     finishSessionRecorder(session_recorder);
 }
@@ -1094,10 +1097,10 @@ fn configureUpdates(app_info: *native_sdk.platform.AppInfo, environ_map: *std.pr
 }
 
 fn runWindows(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    var buffers: StateBuffers = undefined;
+    var buffers: StateBuffers = .{};
     var app_info = options.appInfo(&buffers);
     configureUpdates(&app_info, init.environ_map);
-    const store = prepareStateStore(init.io, options.app_data.?, &app_info, &buffers);
+    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
     const session_recorder = setupSessionRecorder(init, app_info, app.recording_policy, app.blob_policy);
     // Heap wrapper, latch-gated free: worker threads hold this address
     // as the channel wake context and an abandoned wake call may
@@ -1162,6 +1165,7 @@ fn runWindows(app: native_sdk.App, options: RunOptions, init: std.process.Init) 
         .session_recorder = session_recorder,
     });
 
+    buffers.traceFailures(runtime);
     try runtime.run(app);
     finishSessionRecorder(session_recorder);
 }
@@ -1257,7 +1261,7 @@ fn runSessionReplay(app: native_sdk.App, options: RunOptions, init: std.process.
         return err;
     };
 
-    var buffers: StateBuffers = undefined;
+    var buffers: StateBuffers = .{};
     const app_info = options.appInfo(&buffers);
     // Heap wrapper, latch-gated free: worker threads hold this address
     // as the channel wake context and an abandoned wake call may
@@ -1375,7 +1379,9 @@ fn readSessionJournal(io: std.Io, path: []const u8) ![]const u8 {
 fn shouldTrace(record: native_sdk.trace.Record) bool {
     if (comptime std.mem.eql(u8, build_options.trace, "off")) return false;
     if (comptime std.mem.eql(u8, build_options.trace, "all")) return true;
-    if (comptime std.mem.eql(u8, build_options.trace, "events")) return std.mem.eql(u8, record.name, "runtime.event");
+    if (comptime std.mem.eql(u8, build_options.trace, "events")) {
+        return std.mem.eql(u8, record.name, "runtime.event") or std.mem.eql(u8, record.name, "window.state.load_failed");
+    }
     return std.mem.indexOf(u8, record.name, build_options.trace) != null;
 }
 
@@ -1483,19 +1489,7 @@ test "RunOptions explicit command menu and shortcut slices override manifest val
     try std.testing.expectEqual(@as(usize, 0), empty_options.resolvedShortcuts(&shortcut_storage).len);
 }
 
-const StateBuffers = struct {
-    state_dir: [1024]u8 = undefined,
-    file_path: [1200]u8 = undefined,
-    read: [8192]u8 = undefined,
-    restored_windows: [native_sdk.platform.max_windows]native_sdk.WindowOptions = undefined,
-};
-
-fn prepareStateStore(io: std.Io, app_data: *const native_sdk.app_dirs.AppData, app_info: *native_sdk.AppInfo, buffers: *StateBuffers) ?native_sdk.window_state.Store {
-    const paths = native_sdk.window_state.pathsIn(&buffers.state_dir, &buffers.file_path, app_data.state orelse return null) catch return null;
-    const store = native_sdk.window_state.Store.init(io, paths.state_dir, paths.file_path);
-    window_placement.restoreStartupWindows(app_info, buffers.restored_windows[0..app_info.windows.len], store, &buffers.read);
-    return store;
-}
+const StateBuffers = native_sdk.window_state.Startup;
 
 test "runner inspection capability follows the app build mode and explicit override" {
     var buffers: StateBuffers = .{};
