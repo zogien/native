@@ -272,6 +272,13 @@ pub fn build(b: *std.Build) void {
     gtk_pixels_test_run.expectExitCode(0);
     const gtk_pixels_test_step = b.step("test-gtk-pixels", "Run GTK software pixel conversion tests");
     gtk_pixels_test_step.dependOn(&gtk_pixels_test_run.step);
+    // Only GLib is required, so the GTK text and shared button layout can
+    // also be checked on a development host without GTK or a display.
+    const message_dialog_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+    message_dialog_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/message_dialog_test.c") });
+    message_dialog_mod.linkSystemLibrary("glib-2.0", .{ .use_pkg_config = .force });
+    const message_dialog_test = b.addExecutable(.{ .name = "message-dialog-layout", .root_module = message_dialog_mod });
+    b.step("test-message-dialog-layout", "Verify message dialog button roles and GTK text layout (requires GLib)").dependOn(&b.addRunArtifact(message_dialog_test).step);
     if (b.graph.host.result.os.tag == .linux) {
         // Window placement against the production GTK host, compiled into
         // the harness (see src/platform/linux/window_placement_test.c):
@@ -947,6 +954,8 @@ pub fn build(b: *std.Build) void {
             probe_run.addFileArg(b.path(b.fmt("src/platform/macos/{s}", .{probe.file})));
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.m"));
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
+            probe_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
+            probe_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_path.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
             probe_run.addFileInput(b.path("src/platform/macos/user_notifications.h"));
@@ -971,6 +980,8 @@ pub fn build(b: *std.Build) void {
         placement_run.addFileArg(b.path("src/platform/macos/window_placement_test.m"));
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.m"));
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
+        placement_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
+        placement_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
         placement_run.addFileInput(b.path("src/platform/macos/open_path.h"));
         placement_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
         placement_run.addFileInput(b.path("src/platform/macos/user_notifications.h"));

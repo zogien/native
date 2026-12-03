@@ -217,6 +217,8 @@ jobs:
           version: 0.16.0
       - name: Install WebKitGTK dependencies
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
+      - name: Test message dialog button roles and GTK text layout
+        run: zig build test-message-dialog-layout
       - run: zig build test-webview-system-link -Dplatform=linux
       # Declare-to-use, proven on real Linux executables WITH the
       # WebKitGTK dev package installed — the seam, not the environment:

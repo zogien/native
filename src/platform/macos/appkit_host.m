@@ -1,4 +1,5 @@
 #import "appkit_host.h"
+#import "alert_buttons.h"
 #import "open_path.h"
 #import "open_urls.h"
 #import "user_notifications.h"
@@ -878,6 +879,7 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 @property(nonatomic, assign) uint64_t parentWindowId;
 @property(nonatomic, strong) NSSavePanel *panel;
 @property(nonatomic, strong) NSAlert *alert;
+@property(nonatomic, assign) native_sdk_dialog_buttons_t buttons;
 /* The sheet's window, when the dialog is attached to one. */
 @property(nonatomic, weak) NSWindow *sheetParent;
 /* A parentless alert runs modally from the next loop turn. */
@@ -14743,11 +14745,6 @@ static void NativeSdkConfigurePanelExtensions(NSSavePanel *panel, NSArray<NSStri
     }
 }
 
-static NSString *NativeSdkDialogString(const char *bytes, size_t len) {
-    if (!bytes || len == 0) return nil;
-    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
-}
-
 static NSOpenPanel *NativeSdkMakeOpenPanel(const native_sdk_appkit_open_dialog_opts_t *opts) {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     NSString *title = NativeSdkDialogString(opts->title, opts->title_len);
@@ -14773,7 +14770,7 @@ static NSSavePanel *NativeSdkMakeSavePanel(const native_sdk_appkit_save_dialog_o
     return panel;
 }
 
-static NSAlert *NativeSdkMakeAlert(const native_sdk_appkit_message_dialog_opts_t *opts) {
+static NSAlert *NativeSdkMakeAlert(const native_sdk_appkit_message_dialog_opts_t *opts, native_sdk_dialog_buttons_t *buttons) {
     NSAlert *alert = [[NSAlert alloc] init];
     switch (opts->style) {
         case 1: alert.alertStyle = NSAlertStyleWarning; break;
@@ -14794,12 +14791,7 @@ static NSAlert *NativeSdkMakeAlert(const native_sdk_appkit_message_dialog_opts_t
     if (opts->message && opts->message_len > 0) {
         alert.window.title = title.length > 0 ? title : @"";
     }
-    NSString *primary = NativeSdkDialogString(opts->primary_button, opts->primary_button_len);
-    [alert addButtonWithTitle:primary ?: @"OK"];
-    NSString *secondary = NativeSdkDialogString(opts->secondary_button, opts->secondary_button_len);
-    if (secondary) [alert addButtonWithTitle:secondary];
-    NSString *tertiary = NativeSdkDialogString(opts->tertiary_button, opts->tertiary_button_len);
-    if (tertiary) [alert addButtonWithTitle:tertiary];
+    *buttons = NativeSdkAddAlertButtons(alert, opts);
     return alert;
 }
 
@@ -14850,11 +14842,9 @@ size_t native_sdk_appkit_show_save_dialog(native_sdk_appkit_host_t *host, const 
 int native_sdk_appkit_show_message_dialog(native_sdk_appkit_host_t *host, const native_sdk_appkit_message_dialog_opts_t *opts) {
     (void)host;
     @autoreleasepool {
-        NSAlert *alert = NativeSdkMakeAlert(opts);
-        NSModalResponse response = [alert runModal];
-        if (response == NSAlertFirstButtonReturn) return 0;
-        if (response == NSAlertSecondButtonReturn) return 1;
-        return 2;
+        native_sdk_dialog_buttons_t buttons;
+        NSAlert *alert = NativeSdkMakeAlert(opts, &buttons);
+        return NativeSdkRunModalAlert(alert, buttons);
     }
 }
 
@@ -14868,9 +14858,10 @@ static void NativeSdkFinishDialog(NativeSdkAppKitHost *host, NativeSdkDialog *di
     [host.dialogs removeObjectForKey:key];
     dialog.outcome = NATIVE_SDK_APPKIT_DIALOG_CANCELLED;
     if (dialog.alert) {
-        if (response >= NSAlertFirstButtonReturn && response <= NSAlertThirdButtonReturn) {
+        int role = NativeSdkAlertButtonRole(dialog.buttons, response);
+        if (role >= 0) {
             dialog.outcome = NATIVE_SDK_APPKIT_DIALOG_SELECTED;
-            dialog.button = (int)(response - NSAlertFirstButtonReturn);
+            dialog.button = role;
         }
     } else if (response == NSModalResponseOK) {
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
@@ -14988,10 +14979,13 @@ int native_sdk_appkit_request_dialog(native_sdk_appkit_host_t *host, const nativ
                 if (!request->save_opts) return 0;
                 dialog.panel = NativeSdkMakeSavePanel(request->save_opts);
                 break;
-            case NATIVE_SDK_APPKIT_DIALOG_MESSAGE:
+            case NATIVE_SDK_APPKIT_DIALOG_MESSAGE: {
                 if (!request->message_opts) return 0;
-                dialog.alert = NativeSdkMakeAlert(request->message_opts);
+                native_sdk_dialog_buttons_t buttons;
+                dialog.alert = NativeSdkMakeAlert(request->message_opts, &buttons);
+                dialog.buttons = buttons;
                 break;
+            }
             default:
                 return 0;
         }

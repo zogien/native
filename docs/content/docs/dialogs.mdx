@@ -238,9 +238,11 @@ Returns an optional path string.
   </tbody>
 </table>
 
-**MessageDialogStyle**: `info`, `warning`, `critical`
+GTK uses `title` as the heading, or `message` when the title is empty. When a title is present, `message` starts the detail. Nonempty `informative_text` follows in the detail, with a blank line between the two paragraphs when both are present.
 
-**MessageDialogResult**: `primary`, `secondary`, `tertiary`
+`MessageDialogStyle` accepts `info`, `warning` and `critical`. GTK displays all three styles alike.
+
+`MessageDialogResult` returns `primary`, `secondary` or `tertiary` according to the role of the button the user clicked. For example, when only `primary_button` and `tertiary_button` have labels, clicking the latter returns `tertiary`.
 
 On Windows, a message dialog that the end of the session cancels (logoff, shutdown, or a Restart Manager close) fails with `error.SessionEnding` instead of returning a button, so no button stands in for an answer the user never gave. See the [close policy](/docs/windows#close-policy) notes on session end.
 
