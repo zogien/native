@@ -15,6 +15,7 @@ pub const CodesignArgs = struct {
     hardened_runtime: bool = false,
     secure_timestamp: bool = false,
     deep: bool = true,
+    identifier: ?[]const u8 = null,
 };
 
 pub const NotarizeArgs = struct {
@@ -28,7 +29,7 @@ pub const NotarizeArgs = struct {
 // replaced split `My App.app` into two arguments, codesign signed
 // nothing, and the failure never surfaced.
 
-pub const sign_argv_capacity = 11;
+pub const sign_argv_capacity = 13;
 
 pub fn signArgv(buffer: *[sign_argv_capacity][]const u8, args: CodesignArgs) []const []const u8 {
     var len: usize = 0;
@@ -53,6 +54,10 @@ pub fn signArgv(buffer: *[sign_argv_capacity][]const u8, args: CodesignArgs) []c
     if (args.secure_timestamp) {
         buffer[len] = "--timestamp";
         len += 1;
+    }
+    if (args.identifier) |identifier| {
+        buffer[len..][0..2].* = .{ "--identifier", identifier };
+        len += 2;
     }
     if (args.entitlements) |ent| {
         buffer[len] = "--entitlements";
@@ -191,7 +196,7 @@ fn failedStep(allocator: std.mem.Allocator, step: []const u8, result: SignResult
     return .{ .ok = false, .message = try std.fmt.allocPrint(allocator, "{s} failed:\n{s}", .{ step, result.message }) };
 }
 
-fn runSign(allocator: std.mem.Allocator, io: std.Io, args: CodesignArgs) !SignResult {
+pub fn runSign(allocator: std.mem.Allocator, io: std.Io, args: CodesignArgs) !SignResult {
     var buffer: [sign_argv_capacity][]const u8 = undefined;
     return runTool(allocator, io, signArgv(&buffer, args));
 }

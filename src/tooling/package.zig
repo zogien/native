@@ -412,6 +412,47 @@ pub fn createLocalPackage(io: std.Io, output_path: []const u8) !PackageStats {
     });
 }
 
+const update_helper_path = "Contents/Helpers/native-update";
+
+/// Use the SDK source installed with the CLI, including direct native package
+/// invocations that did not run the generated app's Zig build graph.
+fn packageUpdateHelper(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options: PackageOptions) !void {
+    if (!options.metadata.updates.enabled()) {
+        dir.deleteFile(io, update_helper_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        return;
+    }
+    const sdk_root = if (options.env_map) |env| try buildgraph.resolveFrameworkRoot(allocator, io, env) else null;
+    defer if (sdk_root) |path| allocator.free(path);
+    const source = try std.fs.path.join(allocator, &.{ sdk_root orelse ".", "src/platform/macos/update/helper.m" });
+    defer allocator.free(source);
+    try dir.createDirPath(io, "Contents/Helpers");
+    const output = try std.fs.path.join(allocator, &.{ options.output_path, update_helper_path });
+    defer allocator.free(output);
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(allocator);
+    try args.appendSlice(allocator, &.{ "/usr/bin/xcrun", "clang", "-Os", "-fobjc-arc", "-mmacosx-version-min=11.0", "-framework", "Foundation", "-framework", "Security" });
+    const slices = if (options.binary_path) |binary|
+        try std.process.run(allocator, io, .{ .argv = &.{ "/usr/bin/lipo", "-archs", binary } })
+    else
+        null;
+    defer if (slices) |result| {
+        allocator.free(result.stdout);
+        allocator.free(result.stderr);
+    };
+    if (slices) |result| {
+        if (result.term != .exited or result.term.exited != 0) return error.InvalidMacosBinary;
+        var names = std.mem.tokenizeAny(u8, result.stdout, " \r\n\t");
+        const first = args.items.len;
+        while (names.next()) |arch| try args.appendSlice(allocator, &.{ "-arch", arch });
+        if (args.items.len == first) return error.InvalidMacosBinary;
+    }
+    try args.appendSlice(allocator, &.{ source, "-o", output });
+    if (!runArchiveCommand(io, args.items, null)) return error.UpdateHelperBuildFailed;
+}
+
 pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) !PackageStats {
     var cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, options.output_path);
@@ -458,6 +499,7 @@ pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: Package
         try cef.ensureLayout(io, options.cef_dir);
         try copyMacosCefRuntime(allocator, io, package_dir, options.cef_dir);
     }
+    try packageUpdateHelper(allocator, io, package_dir, options);
     const signing_verified = try runSigning(allocator, io, package_dir, options);
 
     return .{
@@ -1956,6 +1998,37 @@ fn runSigning(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options
                 return error.SigningFailed;
             }
         },
+    }
+    if (options.metadata.updates.enabled()) {
+        const helper = try std.fs.path.join(allocator, &.{ options.output_path, update_helper_path });
+        defer allocator.free(helper);
+        const identifier = try std.fmt.allocPrint(allocator, "{s}.native-update", .{options.metadata.id});
+        defer allocator.free(identifier);
+        const distribution = options.signing.mode == .identity;
+        var sign: codesign.CodesignArgs = .{
+            .identity = if (distribution) options.signing.identity.? else "-",
+            .app_path = helper,
+            .identifier = identifier,
+            .deep = false,
+            .hardened_runtime = true,
+            .secure_timestamp = distribution,
+        };
+        const helper_result = try codesign.runSign(allocator, io, sign);
+        defer allocator.free(helper_result.message);
+        if (!helper_result.ok) {
+            std.debug.print("error: update helper signing failed: {s}\n", .{helper_result.message});
+            return error.SigningFailed;
+        }
+        sign.identifier = null;
+        sign.app_path = options.output_path;
+        sign.hardened_runtime = distribution;
+        sign.entitlements = if (distribution) options.signing.entitlements else null;
+        const outer = try codesign.runSign(allocator, io, sign);
+        defer allocator.free(outer.message);
+        if (!outer.ok) {
+            std.debug.print("error: outer bundle signing failed: {s}\n", .{outer.message});
+            return error.SigningFailed;
+        }
     }
     // The signature just applied must actually hold — the same strict
     // deep check an Apple silicon launch effectively runs. A bundle that

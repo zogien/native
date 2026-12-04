@@ -6,7 +6,9 @@
 //! process exits. This file checks the archive's signed size and SHA-256
 //! and maps results onto the engine's.
 //!
-//! A release stages beside the app as `.<App.app>.native-update/` and
+//! Administrator-assisted installs keep the verified ZIP for this launch and
+//! request approval on an explicit restart. A user-writable release stages
+//! beside the app as `.<App.app>.native-update/` and
 //! installs when the app restarts into it or quits; the version that
 //! starts next reports `last updated`.
 
@@ -19,7 +21,12 @@ extern fn native_sdk_macos_updates_staged_version(bundle_id: [*]const u8, bundle
 extern fn native_sdk_macos_updates_take_last(bundle_id: [*]const u8, bundle_id_len: usize, output: [*]u8, capacity: usize) usize;
 extern fn native_sdk_macos_updates_fetch(url: [*]const u8, url_len: usize, allow_loopback_http: c_int, output: [*]u8, capacity: usize, output_len: *usize) c_int;
 extern fn native_sdk_macos_updates_download(url: [*]const u8, url_len: usize, allow_loopback_http: c_int, limit: u64, path_output: [*]u8, path_capacity: usize, path_len: *usize, context: ?*anyopaque, progress: *const fn (?*anyopaque, u64) callconv(.c) void, cancelled: *const fn (?*anyopaque) callconv(.c) c_int) c_int;
-extern fn native_sdk_macos_updates_stage(archive_path: [*]const u8, archive_path_len: usize, bundle_id: [*]const u8, bundle_id_len: usize, version: [*]const u8, version_len: usize) c_int;
+extern fn native_sdk_macos_updates_stage_release(archive_path: [*]const u8, archive_path_len: usize, bundle_id: [*]const u8, bundle_id_len: usize, version: [*]const u8, version_len: usize, size: u64, digest: [*]const u8) c_int;
+extern fn native_sdk_macos_updates_verify_zip(path: [*]const u8, len: usize, size: u64, digest: [*]const u8) c_int;
+extern fn native_sdk_macos_updates_restart_check() c_int;
+extern fn native_sdk_macos_updates_authorize() ?*anyopaque;
+extern fn native_sdk_macos_updates_free_right(auth: *anyopaque) void;
+extern fn native_sdk_macos_updates_submit(auth: *anyopaque) c_int;
 extern fn native_sdk_macos_updates_discard() void;
 extern fn native_sdk_macos_updates_install(bundle_id: [*]const u8, bundle_id_len: usize, from_version: [*]const u8, from_version_len: usize, relaunch: c_int) c_int;
 
@@ -30,6 +37,7 @@ const transfer_too_large = 3;
 const transfer_cancelled = 4;
 
 const Install = struct {
+    mode: c_int = 0,
     bundle_buffer: [128]u8 = undefined,
     bundle_len: usize = 0,
     version_buffer: [64]u8 = undefined,
@@ -48,11 +56,12 @@ var install: Install = .{};
 /// The backend for this app; `version` is the running version, which the
 /// install records as the one it replaced.
 pub fn backend(bundle_id: []const u8, version: []const u8) engine.Backend {
-    install = .{};
+    install = .{ .mode = native_sdk_macos_updates_eligibility() };
     install.bundle_len = copyInto(&install.bundle_buffer, bundle_id);
     install.version_len = copyInto(&install.version_buffer, version);
     return .{
         .context = &install,
+        .authorization = if (install.mode == 3) .{ .validate = validate, .acquire = authorize, .release = freeRight, .submit = submit } else null,
         .eligibility = eligibility,
         .staged_version = stagedVersion,
         .take_last_update = takeLastUpdate,
@@ -69,9 +78,8 @@ fn get(context: *anyopaque) *Install {
 }
 
 fn eligibility(context: *anyopaque) ?engine.Unsupported {
-    _ = context;
-    return switch (native_sdk_macos_updates_eligibility()) {
-        0 => null,
+    return switch (get(context).mode) {
+        0, 3 => null,
         1 => .not_installed,
         else => .read_only,
     };
@@ -118,37 +126,28 @@ fn stage(context: *anyopaque, release: *const engine.Release, policy: feed.UrlPo
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
-    try verifyArchive(io, path, release);
+    var retain = false;
+    defer if (!retain) {
+        if (self.mode == 3) native_sdk_macos_updates_discard();
+        std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    };
+    switch (native_sdk_macos_updates_verify_zip(path.ptr, path.len, release.archive_bytes, &release.sha256)) {
+        0 => {},
+        2 => return error.ArchiveSize,
+        3 => return error.ArchiveDigest,
+        else => return error.Disk,
+    }
 
     const version = release.version();
     const bundle_id = self.bundleId();
-    return switch (native_sdk_macos_updates_stage(path.ptr, path.len, bundle_id.ptr, bundle_id.len, version.ptr, version.len)) {
+    return switch (native_sdk_macos_updates_stage_release(path.ptr, path.len, bundle_id.ptr, bundle_id.len, version.ptr, version.len, release.archive_bytes, &release.sha256)) {
         0 => {},
+        3 => {
+            retain = true;
+        },
         1 => error.ArchiveInvalid,
         else => error.Disk,
     };
-}
-
-/// The archive must be exactly the size and SHA-256 the signed feed named.
-fn verifyArchive(io: std.Io, path: []const u8, release: *const engine.Release) engine.StageError!void {
-    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return error.Disk;
-    defer file.close(io);
-    const size = (file.stat(io) catch return error.Disk).size;
-    if (size != release.archive_bytes) return error.ArchiveSize;
-    var buffer: [64 * 1024]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var chunk: [64 * 1024]u8 = undefined;
-    while (true) {
-        const count = reader.interface.readSliceShort(&chunk) catch return error.Disk;
-        if (count == 0) break;
-        hasher.update(chunk[0..count]);
-    }
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    const actual = std.fmt.bytesToHex(digest, .lower);
-    if (!std.crypto.timing_safe.eql([64]u8, actual, release.sha256)) return error.ArchiveDigest;
 }
 
 fn discard(context: *anyopaque) void {
@@ -184,4 +183,24 @@ fn copyInto(buffer: []u8, value: []const u8) usize {
     const length = @min(buffer.len, value.len);
     @memcpy(buffer[0..length], value[0..length]);
     return length;
+}
+
+fn validate(_: *anyopaque) engine.RestartValidation {
+    return switch (native_sdk_macos_updates_restart_check()) {
+        0 => .ready,
+        1 => .missing,
+        else => .changed,
+    };
+}
+
+fn authorize(_: *anyopaque) ?*anyopaque {
+    return native_sdk_macos_updates_authorize();
+}
+
+fn freeRight(right: *anyopaque) void {
+    native_sdk_macos_updates_free_right(right);
+}
+
+fn submit(_: *anyopaque, right: *anyopaque) bool {
+    return native_sdk_macos_updates_submit(right) != 0;
 }

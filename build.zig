@@ -973,6 +973,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&gtk_pixels_test_run.step);
     test_step.dependOn(&spectrum_bins_test_run.step);
     if (b.graph.host.result.os.tag == .macos) {
+        const update_install = b.addSystemCommand(&.{"bash"});
+        update_install.addFileArg(b.path("tests/macos-update/run.sh"));
+        b.step("test-macos-update-install", "Exercise the signed updater's file and process operations").dependOn(&update_install.step);
+        test_step.dependOn(&update_install.step);
         for ([_]struct { file: []const u8, step: []const u8, description: []const u8 }{
             .{ .file = "widget_focus_test.m", .step = "test-macos-widget-focus", .description = "Verify native accessibility publication preserves keyboard focus without assistive feedback" },
             .{ .file = "scroll_driver_test.m", .step = "test-macos-scroll-drivers", .description = "Verify native scroll resize reports settle after driver reconciliation" },
