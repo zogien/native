@@ -16,14 +16,14 @@ Who runs the update depends on the platform:
   <tbody>
     <tr>
       <td>macOS</td>
-      <td>By default the host runs it: <strong>Check for Updates…</strong> in the application menu, optional background checks after launch, an update prompt with release notes, download progress, in-place replacement with rollback, and relaunch into the new version. With <code>"mode": "app"</code> the app runs it instead, as on Windows; user-writable installs apply on restart or quit. Protected installs request administrator approval on restart. Apps using the system host (<code>web_engine: "system"</code>).</td>
+      <td>By default the host runs it: <strong>Check for Updates…</strong> in the application menu, optional background checks after launch, an update prompt with release notes, download progress, in-place replacement with rollback, and relaunch into the new version. With <code>"mode": "app"</code> the app runs it instead, as on Windows; user-writable installs apply on restart or quit. Protected installs request administrator approval on restart. Both the system and Chromium hosts support these flows.</td>
     </tr>
     <tr>
       <td>Windows</td>
       <td>The app runs it: it asks the updater to check, download, and restart, follows its progress, and shows its own UI (see <a href="#drive-updates-from-the-app">Drive updates from the app</a>). Apps installed by the SDK's <a href="/docs/packaging#per-user-installer">per-user setup program</a>. A downloaded release is staged beside the installed one and moves into place when the app restarts or next launches.</td>
     </tr>
     <tr>
-      <td>Linux, macOS Chromium host</td>
+      <td>Linux</td>
       <td>Not supported yet.</td>
     </tr>
   </tbody>
@@ -413,6 +413,6 @@ Unsigned and ad-hoc apps can use the Ed25519 trust path for development. Public 
 - macOS requests administrator approval when the bundle or its parent is not writable, or the bundle belongs to another user. Authorized installs require a canonical path on the writable system Data volume, a Developer ID app without the App Sandbox entitlement, and its same-team helper. Translocated apps, external or network volumes, and read-only disks cannot use authorization.
 - The system job starts the bundled helper by path using the deprecated `SMJobSubmit` API. For this launch, each path component must belong to root or an administrator. Group write access is allowed only for wheel or admin. World write access and ACL entries that grant write access prevent the launch. A standard user can update an administrator-installed app in `/Applications` when these checks pass. If that user dragged the app there with Finder and owns the bundle, the protected update currently reports `read_only` and requires a manual install. A path another standard user can modify also reports `read_only`.
 - Windows: only apps installed per user by the SDK's setup program update; a development build or a copied folder reports `not_installed`. The updater does not check the Authenticode signature of a release, and the previous version stays in `app.prev\` without an automatic rollback.
-- The macOS Chromium host and Linux are pending.
+- Linux support is pending.
 - Full ZIP releases are supported. Delta updates, channels, phased rollout, skipped-version preferences, and automatic background installation are not implemented yet.
 - An app renamed in Finder is supported; the update ZIP may keep its original bundle filename.
