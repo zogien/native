@@ -238,9 +238,21 @@ public:
     }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
-        (void)process_type;
         command_line->AppendSwitchWithValue("password-store", "basic");
         command_line->AppendSwitch("use-mock-keychain");
+        if (process_type.empty()) {
+            NSString *updater = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Contents/Helpers/native-update"];
+            if ([NSFileManager.defaultManager isExecutableFileAtPath:updater]) {
+                // The SDK replaces this bundle after exit. Chromium's clone
+                // serves in-place updates and launches our executable again
+                // at shutdown, racing Launch Services when it opens v2.
+                std::string disabled = command_line->GetSwitchValue("disable-features").ToString();
+                if (!disabled.empty()) disabled += ",";
+                disabled += "MacAppCodeSignClone";
+                command_line->RemoveSwitch("disable-features");
+                command_line->AppendSwitchWithValue("disable-features", disabled);
+            }
+        }
     }
 
     CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler() override {
