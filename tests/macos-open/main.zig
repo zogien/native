@@ -22,7 +22,7 @@ const Probe = struct {
         try runtime.options.platform.services.startTimer(1, 100 * std.time.ns_per_ms, self.heartbeat != null);
     }
 
-    fn event(context: *anyopaque, _: *sdk.Runtime, value: sdk.Event) !void {
+    fn event(context: *anyopaque, runtime: *sdk.Runtime, value: sdk.Event) !void {
         const self: *Probe = @ptrCast(@alignCast(context));
         switch (value) {
             .timer => |timer| {
@@ -42,6 +42,9 @@ const Probe = struct {
                 try self.dir.writeFile(self.io, .{ .sub_path = "next.tmp", .data = msg.launch.bytes });
                 try self.dir.rename("next.tmp", self.dir, path, self.io);
                 self.records += 1;
+                if (std.mem.endsWith(u8, msg.launch.bytes, "://quit")) {
+                    try runtime.options.platform.services.quitApp();
+                }
             },
             else => {},
         }

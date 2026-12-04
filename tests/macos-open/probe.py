@@ -171,6 +171,13 @@ def exercise(work, engine, single):
             assert record(logs, 0) == b"\0" + url.encode()
             pid, = processes(bundle)
             assert pid > 0
+            if engine == "chromium":
+                # Exercise a queued quit while CEF is pumping, before session
+                # cleanup can signal the process and hide a stalled run loop.
+                quit_url = f"{scheme}://quit"
+                send(quit_url)
+                assert record(logs, 1) == b"\0" + quit_url.encode()
+                wait(lambda: not processes(bundle), "Chromium to honor quitApp")
 
         if engine == "system" and single:
             with session(bundle, work / "confirm", confirm=True) as send:
