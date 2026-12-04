@@ -10547,10 +10547,12 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
     if (self.updateFeedTask.countOfBytesReceived > 64 * 1024) [self.updateFeedTask cancel];
 }
 
+static NSString *const NativeSdkManualUpdateMessage = @"This copy of the app can’t be updated automatically. Download and install the new version manually.";
+
 - (void)downloadUpdateVersion:(NSString *)version archiveURL:(NSString *)archiveURL archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 releaseNotes:(NSString *)releaseNotes {
     (void)releaseNotes;
     if (NativeUpdateModeForBundle(NSBundle.mainBundle.bundlePath) == NativeUpdateReadOnly) {
-        [self showUpdateError:@"The installed app cannot be replaced here. Move it to Applications or install the update manually." userInitiated:YES];
+        [self showUpdateError:NativeSdkManualUpdateMessage userInitiated:YES];
         return;
     }
     NSURL *url = [NSURL URLWithString:archiveURL];
@@ -10691,7 +10693,7 @@ static NSString *NativeSdkSigningTeamIdentifier(NSString *bundlePath) {
         if (mode == NativeUpdateReadOnly || mode == NativeUpdateNotInstalled) {
             [manager removeItemAtURL:downloadURL error:nil];
             dispatch_async(dispatch_get_main_queue(), ^{
-                [strongSelf showUpdateError:@"The app’s containing folder is not writable. Move the app to a user-writable Applications folder or install the update manually." userInitiated:YES];
+                [strongSelf showUpdateError:NativeSdkManualUpdateMessage userInitiated:YES];
             });
             return;
         }
