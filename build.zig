@@ -2578,7 +2578,7 @@ pub fn build(b: *std.Build) void {
         // macOS (AppKit and CEF hosts): the main-queue hop, with the
         // pre-run-loop inline fallback the failed-START precedent needs.
         .{ .path = "src/platform/macos/appkit_host.m", .pattern = "if (!NSApp.running) {" },
-        .{ .path = "src/platform/macos/cef_host.mm", .pattern = "if (!NSApp.running) {" },
+        .{ .path = "src/platform/macos/cef_host.mm", .pattern = "if (!object.cefLoopRunning) {" },
         // Linux: the idle hop — the same seam the wake and
         // frame-request paths ride.
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static gboolean native_sdk_stop_idle(gpointer data)" },

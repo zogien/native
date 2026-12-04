@@ -758,7 +758,8 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @property(nonatomic, assign) void *context;
 @property(nonatomic, assign) void *bridgeContext;
 @property(nonatomic, assign) BOOL didShutdown;
-/* A quit verb that arrived before [NSApp run] (see
+@property(nonatomic, assign) BOOL cefLoopRunning;
+/* A quit verb that arrived before the CEF loop (see
  * native_sdk_appkit_request_stop): parked here, drained at top level
  * by runWithCallback's drainPendingPreRunStop calls once the pre-run
  * dispatch that carried it has returned. */
@@ -1001,6 +1002,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     NSApplicationActivationPolicy policy = dockVisible ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory;
     [NSApp setActivationPolicy:policy];
     ensureCefInitialized();
+    if (!g_cef_initialized) return nil;
     self.appName = appName.length > 0 ? appName : @"native-sdk";
     self.displayName = displayName.length > 0 ? displayName : self.appName;
     self.appVersion = version ?: @"";
@@ -1445,7 +1447,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     // the start record commits and replay refuses the recording).
     [self drainPendingPreRunStop];
     // A failed START handler requests shutdown synchronously, before the
-    // run loop exists — [NSApp stop:] is a no-op there. Honor the request
+    // CEF loop exists. Honor the request
     // here instead of stranding a live app behind a blank window. (That
     // request is the HOST side's native_sdk_appkit_stop, which keeps its
     // inline pre-run emit — distinct from the quit verb's pending flag
@@ -1459,7 +1461,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     // The resize/window-frame emits above are pre-run dispatches too —
     // a boot command's update can return the quit verb during either.
     // Drain the parked quit here at top level before the run-loop
-    // machinery arms; when it drains, the app never enters [NSApp run].
+    // machinery arms; when it drains, the app never enters the CEF loop.
     if ([self drainPendingPreRunStop]) {
         shutdownCefIfNeeded();
         return;
@@ -1471,7 +1473,12 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
                                                userInfo:nil
                                                 repeats:YES];
     [self.updates checkOnStartIfConfigured];
-    [NSApp run];
+    // CEF owns the outer message loop. Pumping it from a frame timer
+    // nests event dispatch inside AppKit and lets a CEF turn consume the
+    // event intended to wake AppKit after a stop request.
+    self.cefLoopRunning = YES;
+    CefRunMessageLoop();
+    self.cefLoopRunning = NO;
     shutdownCefIfNeeded();
 }
 
@@ -1491,17 +1498,10 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     } else if (self.browser) {
         self.browser->GetHost()->CloseBrowser(true);
     }
-    [NSApp stop:nil];
-    NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                        location:NSZeroPoint
-                                   modifierFlags:0
-                                       timestamp:0
-                                    windowNumber:0
-                                         context:nil
-                                         subtype:0
-                                           data1:0
-                                           data2:0];
-    [NSApp postEvent:event atStart:NO];
+    if (self.cefLoopRunning) {
+        self.cefLoopRunning = NO;
+        CefQuitMessageLoop();
+    }
 }
 
 /* Drain the quit verb a pre-run dispatch parked (see
@@ -1631,7 +1631,6 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 }
 
 - (void)emitFrame {
-    CefDoMessageLoopWork();
     [self emitEvent:(native_sdk_appkit_event_t){ .kind = NATIVE_SDK_APPKIT_EVENT_FRAME }];
 }
 
@@ -2705,7 +2704,7 @@ void native_sdk_appkit_stop(native_sdk_appkit_host_t *host) {
      * the run loop exists (a failed START handler requests shutdown
      * synchronously — runWithCallback's didShutdown check) the inline
      * emit stays, or the request would strand. */
-    if (!NSApp.running) {
+    if (!object.cefLoopRunning) {
         [object emitShutdown];
         [object stop];
         return;
@@ -2725,14 +2724,14 @@ void native_sdk_appkit_request_stop(native_sdk_appkit_host_t *host) {
      * requesting command's — the session recorder seals the journal on
      * the nested commit and loses the command record (replay
      * diverges). While the run loop is live the main-queue hop defers
-     * the emit to the next turn. Before [NSApp run] a quit from
+     * the emit to the next turn. Before the CEF loop a quit from
      * App.start's update must NOT fall back to an inline emit (the
      * same nesting bug, just pre-run) — the request parks in
      * pendingPreRunStop and runWithCallback drains it at top level
      * once the pre-run dispatch that carried it returns. (The inline
      * pre-run emit lives only in native_sdk_appkit_stop above, for the
      * host-side failed-START request.) */
-    if (!NSApp.running) {
+    if (!object.cefLoopRunning) {
         object.pendingPreRunStop = YES;
         return;
     }
@@ -3287,7 +3286,7 @@ void native_sdk_appkit_request_frame(native_sdk_appkit_host_t *host) {
     // The AppKit host pauses FRAME events when idle, so a cross-thread
     // frame request is how the automation arrival watcher wakes it. The
     // Chromium host pumps FRAME unconditionally at 60Hz from its
-    // message-loop timer (see emitFrame), so the next tick is never more
+    // frame timer (see emitFrame), so the next tick is never more
     // than ~16 ms away and a request has nothing to add.
     (void)host;
 }
