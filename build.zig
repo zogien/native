@@ -4460,7 +4460,7 @@ pub fn build(b: *std.Build) void {
     gpu_components_smoke_step.dependOn(&gpu_components_smoke_run.step);
 
     const webview_cef_smoke_step = b.step("test-webview-cef-smoke", "Run macOS Chromium WebView automation smoke test");
-    const webview_cef_smoke_build = b.addSystemCommand(&.{ "zig", "build", "-Dplatform=macos", "-Dweb-engine=chromium", b.fmt("-Dcef-dir={s}", .{exampleCefDir(b, cef_dir)}), "-Dautomation=true", "-Djs-bridge=true" });
+    const webview_cef_smoke_build = b.addSystemCommand(&.{ "zig", "build", "install", "prepare-cef-runtime", "-Dplatform=macos", "-Dweb-engine=chromium", b.fmt("-Dcef-dir={s}", .{exampleCefDir(b, cef_dir)}), "-Dautomation=true", "-Djs-bridge=true" });
     webview_cef_smoke_build.setCwd(b.path("examples/webview"));
     const webview_cef_smoke_run = b.addSystemCommand(&.{
         "sh", "-c",

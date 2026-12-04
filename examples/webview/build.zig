@@ -382,6 +382,7 @@ fn addCefRuntimeRunFiles(b: *std.Build, target: std.Build.ResolvedTarget, run: *
         , .{ cef_dir, cef_dir, cef_dir, cef_dir, cef_dir, cef_dir, cef_dir }),
     });
     copy.addFileArg(exe.getEmittedBin());
+    b.step("prepare-cef-runtime", "Stage the framework for running the macOS Chromium example").dependOn(&copy.step);
     run.step.dependOn(&copy.step);
 }
 
