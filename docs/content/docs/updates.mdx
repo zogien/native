@@ -16,7 +16,7 @@ Who runs the update depends on the platform:
   <tbody>
     <tr>
       <td>macOS</td>
-      <td>By default the host runs it: <strong>Check for Updates…</strong> in the application menu, optional background checks after launch, an update prompt with release notes, download progress, in-place replacement with rollback, and relaunch into the new version. With <code>"mode": "app"</code> the app runs it instead, as on Windows; a downloaded release is staged beside the app and replaces it when the app restarts or quits. Apps using the system host (<code>web_engine: "system"</code>).</td>
+      <td>By default the host runs it: <strong>Check for Updates…</strong> in the application menu, optional background checks after launch, an update prompt with release notes, download progress, in-place replacement with rollback, and relaunch into the new version. With <code>"mode": "app"</code> the app runs it instead, as on Windows; user-writable installs apply on restart or quit. Protected installs request administrator approval on restart. Apps using the system host (<code>web_engine: "system"</code>).</td>
     </tr>
     <tr>
       <td>Windows</td>
@@ -187,7 +187,7 @@ The runtime consumes this command as a host action. Do not map it through a Type
 
 ## Drive updates from the app
 
-On Windows, and on macOS with `"mode": "app"`, the updater shows no UI and never quits the app on its own. The app sends requests and follows a channel; what to show, when to download, and when to restart are the app's decisions.
+On Windows, and on macOS with `"mode": "app"`, the app controls the update UI. On protected macOS installs, an explicit restart request can show the system administrator prompt. The app sends requests and follows a channel; what to show, when to download, and when to restart are the app's decisions.
 
 <table>
   <thead>
@@ -219,7 +219,7 @@ On Windows, and on macOS with `"mode": "app"`, the updater shows no UI and never
     </tr>
     <tr>
       <td><code>native-sdk.updates.restart</code></td>
-      <td>Starts a helper and quits the app; once the app has exited, the helper moves the staged release into place and starts it</td>
+      <td>Requests installation and relaunch. On protected macOS installs it answers <code>ok</code> while the app stays open for administrator approval. After successful submission the host quits, even when the updates channel is closed.</td>
     </tr>
     <tr>
       <td><code>native-sdk.updates.notes</code></td>
@@ -262,11 +262,15 @@ The `native-sdk.updates` channel source, opened with empty arguments, delivers t
     </tr>
     <tr>
       <td><code>reason</code></td>
-      <td>Why updates are unsupported: <code>not_configured</code> (no <code>updates</code> block), <code>platform</code> (this platform's updater is not app-driven, as on macOS without <code>"mode": "app"</code>), <code>not_installed</code> (not running from an installation: on Windows a development build or a copied folder, on macOS a binary outside a <code>.app</code> bundle), or <code>read_only</code> (the folder holding the app is not writable, or macOS runs a quarantined app from a translocated copy until the user moves it)</td>
+      <td>Why updates are unsupported: <code>not_configured</code> (no <code>updates</code> block), <code>platform</code> (this platform's updater is not app-driven, as on macOS without <code>"mode": "app"</code>), <code>not_installed</code> (not running from an installation: on Windows a development build or a copied folder, on macOS a binary outside a <code>.app</code> bundle), or <code>read_only</code> (this installation cannot be replaced by the current user or the authorized helper; see Current limits)</td>
     </tr>
     <tr>
       <td><code>error</code></td>
       <td>Why the last check or download failed: <code>network</code>, <code>http_status</code>, <code>feed_invalid</code>, <code>signature_invalid</code>, <code>wrong_app</code>, <code>wrong_target</code>, <code>archive_size</code>, <code>archive_digest</code>, <code>archive_invalid</code>, or <code>disk</code></td>
+    </tr>
+    <tr>
+      <td><code>authorization</code></td>
+      <td>On protected macOS installs, <code>required</code> or <code>pending</code>. During approval another restart returns <code>ok</code> and discard returns <code>busy</code>. Cancellation, denial or submission failure returns to <code>ready</code> with <code>required</code>.</td>
     </tr>
     <tr>
       <td><code>last updated</code></td>
@@ -354,9 +358,11 @@ export function updateVersion(model: Model): Uint8Array {
 A staged release waits in `ready` until the app asks to restart, and otherwise:
 
 - On Windows it applies at the next launch: the launcher the setup program installed moves it into place before it starts the app, whichever way the app is opened (Start menu, a document, a link).
-- On macOS it installs when the app quits normally: a helper replaces the `.app` once the process has exited, without reopening it. A release staged before a crash or a forced quit stays `ready` at the next launch and installs at the next quit.
+- On a user-writable macOS install it installs when the app quits normally: a helper replaces the `.app` once the process has exited, without reopening it. A release staged before a crash or a forced quit stays `ready` at the next launch and installs at the next quit.
 
-After `restart`, the helper waits up to a minute for the app to exit; an app that does not quit keeps running, and its release applies as above.
+Protected macOS installs keep the verified ZIP in the current user’s temporary directory for this launch. Quitting before submitting a restart discards that release at the next launch. If its ZIP disappears or changes size, restart returns `restart_failed` and the app can download again. The next launch reports `last updated` only if the submitted target version is running. Installation failures have no separate result record.
+
+For a user-writable install, after `restart` the helper waits up to a minute for the app to exit; an app that does not quit keeps running, and its release applies as above.
 
 ## Test an update locally
 
@@ -391,7 +397,9 @@ On macOS it then:
 7. For Developer ID apps, requires the update to retain the installed app's bundle identifier and Apple signing team.
 8. Exits the app, replaces it in the containing directory, retains the old bundle as rollback, and relaunches.
 
-With `"mode": "app"`, steps 6 and 7 run when the release is staged, beside the app in a hidden `.<App>.app.native-update` folder. Step 8 runs when the app restarts into the release, or, without relaunching, when it quits.
+For a user-writable install with `"mode": "app"`, steps 6 and 7 run when the release is staged, beside the app in a hidden `.<App>.app.native-update` folder. Step 8 runs when the app restarts into the release, or, without relaunching, when it quits.
+
+A macOS package with updates includes a same-architecture executable in `Contents/Helpers/native-update`. When administrator approval is needed, the host verifies the candidate in temporary storage. After explicit approval, a system job makes a private copy, checks the signed size and SHA-256, and verifies the installed app’s designated requirement and Developer ID signatures across all architectures and nested code. It waits up to ten minutes for processes in the bundle to exit, checks once more and atomically exchanges the bundles. The helper restores ownership and permissions and relaunches in the initiating user’s session after dropping privileges.
 
 On Windows it then:
 
@@ -402,7 +410,8 @@ Unsigned and ad-hoc apps can use the Ed25519 trust path for development. Public 
 
 ## Current limits
 
-- macOS: the containing directory must be writable by the current user. The updater does not request administrator privileges or install into an administrator-owned location. A quarantined app running from a translocated copy updates only after the user moves it, for example into Applications.
+- macOS requests administrator approval when the bundle or its parent is not writable, or the bundle belongs to another user. Authorized installs require a canonical path on the writable system Data volume, a Developer ID app without the App Sandbox entitlement, and its same-team helper. Translocated apps, external or network volumes, and read-only disks cannot use authorization.
+- For system jobs launched from the app, the helper and its path must be under administrative control. A path an ordinary account can replace reports `read_only`. The implementation uses the deprecated `SMJobSubmit` API.
 - Windows: only apps installed per user by the SDK's setup program update; a development build or a copied folder reports `not_installed`. The updater does not check the Authenticode signature of a release, and the previous version stays in `app.prev\` without an automatic rollback.
 - The macOS Chromium host and Linux are pending.
 - Full ZIP releases are supported. Delta updates, channels, phased rollout, skipped-version preferences, and automatic background installation are not implemented yet.
