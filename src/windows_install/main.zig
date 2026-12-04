@@ -3,25 +3,40 @@
 //!
 //!   setup.exe            this program with an install payload appended:
 //!                        installs the app for the current user, under
-//!                        %LOCALAPPDATA%\Programs\<display name>.
+//!                        %LOCALAPPDATA%\Programs\<display name>, or, when
+//!                        the payload's scope is `machine`, for every user
+//!                        under %ProgramFiles%\<display name>, relaunching
+//!                        itself through the UAC prompt.
 //!   <root>\<name>.exe    the launcher at a stable path: finishes a staged
 //!                        version switch while the app is not running, then
 //!                        starts app\bin\<executable> with the same
 //!                        arguments. The Start menu shortcut, file
-//!                        associations and URL schemes point here.
+//!                        associations and URL schemes point here. An
+//!                        installation for all users never switches here:
+//!                        its root is not writable by the user.
 //!   <name>.exe --uninstall [--silent]
 //!                        removes the shortcut, the registry entries and the
 //!                        install folder. User data under the app's data
 //!                        directories stays.
+//!   <name>.exe --apply-elevated <app pid> <staging dir>
+//!                        started with administrator approval when an app
+//!                        installed for all users restarts into a release
+//!                        it staged per user: installs it once the app has
+//!                        exited (elevated_apply.zig). It never starts the
+//!                        app; the user's own launcher does, as the user.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const feed = @import("update_feed");
 const install_config = @import("config.zig");
+const elevated_apply = @import("elevated_apply.zig");
+const machine = @import("machine.zig");
 const payload = @import("payload.zig");
 const install_switch = @import("switch.zig");
 const win = @import("win32.zig");
 
 const InstallConfig = install_config.InstallConfig;
+const Scope = install_config.Scope;
 
 pub const launcher_file_in_image = "native-launcher.exe";
 const setup_zip_name = ".native-setup.zip";
@@ -55,6 +70,9 @@ pub fn main(init: std.process.Init) u8 {
     if (args.len >= 1 and std.mem.eql(u8, args[0], "--apply-after")) {
         return applyAfter(&context, own_path, args[1..]) catch |err| fail(&context, "The update could not be installed ({s}).", .{@errorName(err)});
     }
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "--apply-elevated")) {
+        return applyElevated(&context, own_path, args[1..]) catch |err| fail(&context, "The update could not be installed ({s}).", .{@errorName(err)});
+    }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "--uninstall-finish")) {
         return uninstallFinish(&context, args[1..]) catch |err| fail(&context, "The app could not be removed completely ({s}).", .{@errorName(err)});
     }
@@ -80,10 +98,23 @@ fn launch(context: *Context, own_path: []const u8) !u8 {
 }
 
 /// The app asked to restart into a staged version: wait for it to exit,
-/// switch, and start the new version.
+/// switch, and start the new version. With `--after-elevated <pid>` (an
+/// installation for all users), that elevated launcher installs the
+/// release; this one waits for it, up to ten minutes, and then starts the
+/// app as the user.
 fn applyAfter(context: *Context, own_path: []const u8, args: []const []const u8) !u8 {
     if (args.len < 1) return error.InvalidArguments;
     const pid = std.fmt.parseInt(win.DWORD, args[0], 10) catch return error.InvalidArguments;
+    const elevated_pid: ?win.DWORD = if (args.len >= 3 and std.mem.eql(u8, args[1], "--after-elevated"))
+        std.fmt.parseInt(win.DWORD, args[2], 10) catch return error.InvalidArguments
+    else
+        null;
+    // Opened before anything else, while the elevated launcher still
+    // waits for the app, so its process id cannot have been reused.
+    const elevated: ?win.HANDLE = if (elevated_pid) |id| win.OpenProcess(win.SYNCHRONIZE, 0, id) else null;
+    defer if (elevated) |handle| {
+        _ = win.CloseHandle(handle);
+    };
     if (win.OpenProcess(win.SYNCHRONIZE, 0, pid)) |handle| {
         const exited = win.WaitForSingleObject(handle, 60_000) == win.WAIT_OBJECT_0;
         _ = win.CloseHandle(handle);
@@ -91,6 +122,7 @@ fn applyAfter(context: *Context, own_path: []const u8, args: []const []const u8)
         // waits for the next launch.
         if (!exited) return exit_ok;
     }
+    if (elevated_pid) |id| _ = waitForExit(elevated, id, 10 * 60 * 1000);
     const root_path = std.fs.path.dirname(own_path) orelse return error.InvalidInstallRoot;
     var root = try std.Io.Dir.cwd().openDir(context.io, root_path, .{});
     defer root.close(context.io);
@@ -106,6 +138,9 @@ fn applyAfter(context: *Context, own_path: []const u8, args: []const []const u8)
 /// the switch for the new version's updater to report.
 fn applyPending(context: *Context, root: std.Io.Dir, root_path: []const u8) void {
     const installed = readInstalledConfig(context, root) catch null;
+    // The user cannot write an installation for all users; its releases
+    // switch in the elevated launcher.
+    if (installed) |config| if (machine.isMachineInstall(config.bundle_id, root_path)) return;
     // Launchers starting together (a restart and a click on the shortcut)
     // take turns, so only one of them switches.
     const lock = if (installed) |config| switchLock(context.gpa, config.bundle_id) else null;
@@ -143,6 +178,93 @@ fn startApp(context: *Context, root: std.Io.Dir, root_path: []const u8, argument
     _ = win.CloseHandle(process.hThread);
     _ = win.CloseHandle(process.hProcess);
     return exit_ok;
+}
+
+/// `--apply-elevated <app pid> <staging dir>`: installs a release an app
+/// installed for all users staged per user, with the administrator
+/// approval this process was started with. Refuses to run unelevated or
+/// from any root but the installation for all users the registry records.
+fn applyElevated(context: *Context, own_path: []const u8, args: []const []const u8) !u8 {
+    if (args.len < 2) return error.InvalidArguments;
+    const pid = std.fmt.parseInt(win.DWORD, args[0], 10) catch return error.InvalidArguments;
+    const staging_path = args[1];
+    if (!std.fs.path.isAbsolute(staging_path)) return error.InvalidArguments;
+    if (!win.isElevated()) return error.NotElevated;
+    const root_path = std.fs.path.dirname(own_path) orelse return error.InvalidInstallRoot;
+    var root = try std.Io.Dir.cwd().openDir(context.io, root_path, .{});
+    defer root.close(context.io);
+    const installed = try readInstalledConfig(context, root);
+    context.title = installed.display_name;
+    if (!machine.isMachineInstall(installed.bundle_id, root_path)) return error.NotInstalledForAllUsers;
+    const target = comptime feed.currentTarget() orelse @compileError("the launcher targets a Windows architecture the updater supports");
+
+    const app = win.OpenProcess(win.SYNCHRONIZE, 0, pid);
+    defer if (app) |handle| {
+        _ = win.CloseHandle(handle);
+    };
+    // An app that did not quit keeps running; its release stays staged.
+    if (!waitForExit(app, pid, 60_000)) return exit_app_running;
+    var waited: usize = 0;
+    while (waited < 40 and try appRunning(context, root_path)) : (waited += 1) win.Sleep(250);
+    // Someone (another user, too) still runs the app from app\.
+    if (try appRunning(context, root_path)) return exit_app_running;
+
+    const lock = switchLock(context.gpa, installed.bundle_id);
+    defer if (lock) |handle| {
+        _ = win.ReleaseMutex(handle);
+        _ = win.CloseHandle(handle);
+    };
+    var staging = try std.Io.Dir.cwd().openDir(context.io, staging_path, .{});
+    defer staging.close(context.io);
+    try elevated_apply.apply(context.gpa, context.io, root, staging, target);
+    refreshRunningLauncher(context, root, root_path, installed.name);
+    return exit_ok;
+}
+
+/// Waits up to `timeout_ms` for process `pid`, opened as `handle`, to
+/// exit; true once it has. A process this one may not open (an elevated
+/// one, or another account's when an administrator approved with their
+/// own credentials) is watched in the process list instead, which needs
+/// no access to it.
+fn waitForExit(handle: ?win.HANDLE, pid: win.DWORD, timeout_ms: u32) bool {
+    if (handle) |opened| return win.WaitForSingleObject(opened, timeout_ms) == win.WAIT_OBJECT_0;
+    var waited: u32 = 0;
+    while (processListed(pid)) : (waited += 250) {
+        if (waited >= timeout_ms) return false;
+        win.Sleep(250);
+    }
+    return true;
+}
+
+fn processListed(pid: win.DWORD) bool {
+    var pids: [4096]win.DWORD = undefined;
+    var needed: win.DWORD = 0;
+    if (win.K32EnumProcesses(&pids, @sizeOf(@TypeOf(pids)), &needed) == 0) return false;
+    return std.mem.indexOfScalar(win.DWORD, pids[0 .. needed / @sizeOf(win.DWORD)], pid) != null;
+}
+
+/// A release can ship a newer launcher than the installed one. The
+/// installed one is running (this process, and the user's launcher
+/// waiting to restart the app), and Windows renames a running executable
+/// but does not delete it: it moves aside to `<name>.exe.old`, which goes
+/// now, or at the next restart of Windows.
+fn refreshRunningLauncher(context: *Context, root: std.Io.Dir, root_path: []const u8, name: []const u8) void {
+    const launcher_name = std.fmt.allocPrint(context.gpa, "{s}.exe", .{name}) catch return;
+    const limit: std.Io.Limit = .limited(16 * 1024 * 1024);
+    const bundled = root.readFileAlloc(context.io, install_switch.current ++ "/" ++ launcher_file_in_image, context.gpa, limit) catch return;
+    const installed = root.readFileAlloc(context.io, launcher_name, context.gpa, limit) catch return;
+    if (std.mem.eql(u8, bundled, installed)) return;
+    const launcher = launcherPath(context.gpa, root_path, name) catch return;
+    const launcher_w = wide(context.gpa, launcher) catch return;
+    const old_w = wide(context.gpa, std.fmt.allocPrint(context.gpa, "{s}.old", .{launcher}) catch return) catch return;
+    const bundled_w = wide(context.gpa, std.fs.path.join(context.gpa, &.{ root_path, install_switch.current, launcher_file_in_image }) catch return) catch return;
+    _ = win.DeleteFileW(old_w);
+    if (win.MoveFileExW(launcher_w, old_w, win.MOVEFILE_REPLACE_EXISTING) == 0) return;
+    if (win.CopyFileW(bundled_w, launcher_w, 0) == 0) {
+        _ = win.MoveFileExW(old_w, launcher_w, win.MOVEFILE_REPLACE_EXISTING);
+        return;
+    }
+    if (win.DeleteFileW(old_w) == 0) _ = win.MoveFileExW(old_w, null, win.MOVEFILE_DELAY_UNTIL_REBOOT);
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +321,25 @@ fn install(context: *Context, own_path: []const u8, setup: Setup) !u8 {
 
     var uninstall_key_buffer: [512]u8 = undefined;
     const uninstall_key = try install_config.uninstallKey(&uninstall_key_buffer, config.bundle_id);
-    const root_path = try installRoot(context, config, uninstall_key);
+    if (config.scope == .machine) {
+        // The user's own copy would shadow an installation for all users:
+        // its HKCU classes win over HKLM's, and its shortcut sits beside
+        // the common one.
+        if (machine.userInstallExists(config.bundle_id)) {
+            if (!context.silent) {
+                const text = try std.fmt.allocPrint(context.gpa, "{s} is already installed for your account only. Uninstall it from Settings > Apps, then run this installer again to install it for all users.", .{config.display_name});
+                _ = messageBox(context, text, win.MB_OK | win.MB_ICONERROR);
+            }
+            return exit_failed;
+        }
+        if (!win.isElevated()) {
+            const code = try relaunchElevated(context, own_path);
+            if (code == exit_ok and !context.silent) startInstalledApp(context, config, uninstall_key);
+            return code;
+        }
+    }
+    const hive = hiveFor(config.scope);
+    const root_path = try installRoot(context, config, hive, uninstall_key);
     try std.Io.Dir.cwd().createDirPath(context.io, root_path);
     var root = try std.Io.Dir.cwd().openDir(context.io, root_path, .{});
     defer root.close(context.io);
@@ -228,11 +368,15 @@ fn install(context: *Context, own_path: []const u8, setup: Setup) !u8 {
     } else |_| {}
 
     const launcher_path = try launcherPath(context.gpa, root_path, config.name);
+    // A launcher an update moved aside (refreshRunningLauncher).
+    deleteFileIfPresent(context.gpa, try std.fmt.allocPrint(context.gpa, "{s}.old", .{launcher_path}));
     try installLauncher(context, root_path, launcher_path);
-    const shortcut_path = try registerInstall(context, config, root, root_path, launcher_path, uninstall_key);
+    const shortcut_path = try registerInstall(context, config, hive, root, root_path, launcher_path, uninstall_key);
     _ = shortcut_path;
 
-    if (!context.silent) {
+    // This process is elevated for an installation for all users; the
+    // user's own process that relaunched it starts the app instead.
+    if (!context.silent and config.scope == .user) {
         const process = try startProcess(context.gpa, launcher_path, &.{});
         _ = win.AllowSetForegroundWindow(process.dwProcessId);
         _ = win.CloseHandle(process.hThread);
@@ -241,10 +385,54 @@ fn install(context: *Context, own_path: []const u8, setup: Setup) !u8 {
     return exit_ok;
 }
 
+/// Runs this program again with the same arguments through the UAC
+/// prompt, waits for it, and answers its exit code. A declined prompt
+/// cancels without a message.
+fn relaunchElevated(context: *Context, own_path: []const u8) !u8 {
+    const tail = commandLineTail(std.mem.span(win.GetCommandLineW()));
+    const parameters = try context.gpa.allocSentinel(u16, tail.len, 0);
+    @memcpy(parameters, tail);
+    const process = win.startElevated(try wide(context.gpa, own_path), parameters.ptr) catch |err| switch (err) {
+        error.ElevationCancelled => return exit_cancelled,
+        error.ElevationFailed => return err,
+    };
+    defer _ = win.CloseHandle(process);
+    _ = win.WaitForSingleObject(process, win.INFINITE);
+    var code: win.DWORD = exit_failed;
+    if (win.GetExitCodeProcess(process, &code) == 0) return exit_failed;
+    return std.math.cast(u8, code) orelse exit_failed;
+}
+
+/// Starts an app the elevated setup program just installed for all
+/// users, from this unelevated process, so the app runs as the user.
+fn startInstalledApp(context: *Context, config: InstallConfig, uninstall_key: []const u8) void {
+    const location = (queryRegistryString(context.gpa, win.HKEY_LOCAL_MACHINE, uninstall_key, "InstallLocation") catch return) orelse return;
+    const launcher = launcherPath(context.gpa, location, config.name) catch return;
+    const process = startProcess(context.gpa, launcher, &.{}) catch return;
+    _ = win.AllowSetForegroundWindow(process.dwProcessId);
+    _ = win.CloseHandle(process.hThread);
+    _ = win.CloseHandle(process.hProcess);
+}
+
+fn hiveFor(scope: Scope) win.HKEY {
+    return switch (scope) {
+        .user => win.HKEY_CURRENT_USER,
+        .machine => win.HKEY_LOCAL_MACHINE,
+    };
+}
+
+/// The scope of the installation at `root_path`, as the registry records
+/// it. The installed configuration does not say: an update replaces it
+/// with the update archive's, which is the same for both scopes.
+fn installedScope(bundle_id: []const u8, root_path: []const u8) Scope {
+    return if (machine.isMachineInstall(bundle_id, root_path)) .machine else .user;
+}
+
 /// Where the app installs: the folder its existing installation recorded,
-/// or %LOCALAPPDATA%\Programs\<display name> for a first install.
-fn installRoot(context: *Context, config: InstallConfig, uninstall_key: []const u8) ![]const u8 {
-    if (try queryRegistryString(context.gpa, uninstall_key, "InstallLocation")) |location| {
+/// or, for a first install, %LOCALAPPDATA%\Programs\<display name> (for
+/// the current user) or %ProgramFiles%\<display name> (for all users).
+fn installRoot(context: *Context, config: InstallConfig, hive: win.HKEY, uninstall_key: []const u8) ![]const u8 {
+    if (try queryRegistryString(context.gpa, hive, uninstall_key, "InstallLocation")) |location| {
         if (std.fs.path.isAbsolute(location)) {
             if (std.Io.Dir.cwd().openDir(context.io, location, .{})) |dir_value| {
                 var dir = dir_value;
@@ -255,10 +443,14 @@ fn installRoot(context: *Context, config: InstallConfig, uninstall_key: []const 
             } else |_| {}
         }
     }
-    const local_app_data = try knownFolder(context.gpa, &win.FOLDERID_LocalAppData);
     var folder_buffer: [install_config.max_text_bytes]u8 = undefined;
     const folder = try install_config.installFolderName(&folder_buffer, config.display_name, config.bundle_id);
-    return std.fs.path.join(context.gpa, &.{ local_app_data, "Programs", folder });
+    return switch (config.scope) {
+        .user => std.fs.path.join(context.gpa, &.{ try knownFolder(context.gpa, &win.FOLDERID_LocalAppData), "Programs", folder }),
+        // The setup program is built for the app's architecture, so this
+        // is the Program Files folder of the app's architecture.
+        .machine => std.fs.path.join(context.gpa, &.{ try knownFolder(context.gpa, &win.FOLDERID_ProgramFiles), folder }),
+    };
 }
 
 fn extractImage(context: *Context, own_path: []const u8, trailer: payload.Trailer, root: std.Io.Dir) !void {
@@ -306,14 +498,18 @@ fn installLauncher(context: *Context, root_path: []const u8, launcher_path: []co
     }
 }
 
-/// Writes the shortcut, the uninstall entry and the app's registry values.
-/// Returns the shortcut path.
-fn registerInstall(context: *Context, config: InstallConfig, root: std.Io.Dir, root_path: []const u8, launcher_path: []const u8, uninstall_key: []const u8) ![]const u8 {
-    const programs = try knownFolder(context.gpa, &win.FOLDERID_Programs);
+/// Writes the shortcut, the uninstall entry and the app's registry values,
+/// in `hive` and the Start menu of the current user (HKCU) or of every
+/// user (HKLM). Returns the shortcut path.
+fn registerInstall(context: *Context, config: InstallConfig, hive: win.HKEY, root: std.Io.Dir, root_path: []const u8, launcher_path: []const u8, uninstall_key: []const u8) ![]const u8 {
+    const programs = try knownFolder(context.gpa, switch (config.scope) {
+        .user => &win.FOLDERID_Programs,
+        .machine => &win.FOLDERID_CommonPrograms,
+    });
     var folder_buffer: [install_config.max_text_bytes]u8 = undefined;
     const shortcut_name = try install_config.installFolderName(&folder_buffer, config.display_name, config.bundle_id);
     const shortcut_path = try std.fmt.allocPrint(context.gpa, "{s}\\{s}.lnk", .{ programs, shortcut_name });
-    if (try queryRegistryString(context.gpa, uninstall_key, "NativeSdkShortcut")) |previous| {
+    if (try queryRegistryString(context.gpa, hive, uninstall_key, "NativeSdkShortcut")) |previous| {
         if (!std.ascii.eqlIgnoreCase(previous, shortcut_path)) deleteFileIfPresent(context.gpa, previous);
     }
     const icon_path = if (config.icon.len > 0)
@@ -324,22 +520,22 @@ fn registerInstall(context: *Context, config: InstallConfig, root: std.Io.Dir, r
 
     const uninstall_command = try std.fmt.allocPrint(context.gpa, "\"{s}\" --uninstall", .{launcher_path});
     const quiet_command = try std.fmt.allocPrint(context.gpa, "\"{s}\" --uninstall --silent", .{launcher_path});
-    try setRegistryString(context.gpa, uninstall_key, "DisplayName", config.display_name);
-    try setRegistryString(context.gpa, uninstall_key, "DisplayVersion", config.version);
-    if (config.publisher.len > 0) try setRegistryString(context.gpa, uninstall_key, "Publisher", config.publisher);
-    try setRegistryString(context.gpa, uninstall_key, "DisplayIcon", icon_path);
-    try setRegistryString(context.gpa, uninstall_key, "InstallLocation", root_path);
-    try setRegistryString(context.gpa, uninstall_key, "UninstallString", uninstall_command);
-    try setRegistryString(context.gpa, uninstall_key, "QuietUninstallString", quiet_command);
-    try setRegistryString(context.gpa, uninstall_key, "NativeSdkShortcut", shortcut_path);
-    try setRegistryDword(context.gpa, uninstall_key, "NoModify", 1);
-    try setRegistryDword(context.gpa, uninstall_key, "NoRepair", 1);
-    try setRegistryDword(context.gpa, uninstall_key, "EstimatedSize", @intCast(@min(try directorySizeKiB(context, root), std.math.maxInt(u32))));
+    try setRegistryString(context.gpa, hive, uninstall_key, "DisplayName", config.display_name);
+    try setRegistryString(context.gpa, hive, uninstall_key, "DisplayVersion", config.version);
+    if (config.publisher.len > 0) try setRegistryString(context.gpa, hive, uninstall_key, "Publisher", config.publisher);
+    try setRegistryString(context.gpa, hive, uninstall_key, "DisplayIcon", icon_path);
+    try setRegistryString(context.gpa, hive, uninstall_key, "InstallLocation", root_path);
+    try setRegistryString(context.gpa, hive, uninstall_key, "UninstallString", uninstall_command);
+    try setRegistryString(context.gpa, hive, uninstall_key, "QuietUninstallString", quiet_command);
+    try setRegistryString(context.gpa, hive, uninstall_key, "NativeSdkShortcut", shortcut_path);
+    try setRegistryDword(context.gpa, hive, uninstall_key, "NoModify", 1);
+    try setRegistryDword(context.gpa, hive, uninstall_key, "NoRepair", 1);
+    try setRegistryDword(context.gpa, hive, uninstall_key, "EstimatedSize", @intCast(@min(try directorySizeKiB(context, root), std.math.maxInt(u32))));
 
     for (config.registry) |entry| {
         const with_launcher = try std.mem.replaceOwned(u8, context.gpa, entry.value, install_config.launcher_placeholder, launcher_path);
         const value = try std.mem.replaceOwned(u8, context.gpa, with_launcher, install_config.install_placeholder, root_path);
-        try setRegistryString(context.gpa, entry.key, entry.name, value);
+        try setRegistryString(context.gpa, hive, entry.key, entry.name, value);
     }
     if (config.registry.len > 0) win.SHChangeNotify(win.SHCNE_ASSOCCHANGED, win.SHCNF_IDLIST, null, null);
     return shortcut_path;
@@ -367,6 +563,9 @@ fn uninstall(context: *Context, own_path: []const u8) !u8 {
     defer root.close(context.io);
     const config = try readInstalledConfig(context, root);
     context.title = config.display_name;
+    // Removing an installation for all users takes an administrator; the
+    // elevated copy asks the question below.
+    if (installedScope(config.bundle_id, root_path) == .machine and !win.isElevated()) return relaunchElevated(context, own_path);
 
     if (!context.silent) {
         const text = try std.fmt.allocPrint(context.gpa, "Remove {s} from this computer? Your documents and app data are kept.", .{config.display_name});
@@ -412,18 +611,20 @@ fn uninstallFinish(context: *Context, args: []const []const u8) !u8 {
 
     var uninstall_key_buffer: [512]u8 = undefined;
     const uninstall_key = try install_config.uninstallKey(&uninstall_key_buffer, config.bundle_id);
-    if (try queryRegistryString(context.gpa, uninstall_key, "NativeSdkShortcut")) |shortcut| deleteFileIfPresent(context.gpa, shortcut);
+    // Read before the uninstall entry that records it goes.
+    const hive = hiveFor(installedScope(config.bundle_id, root_path));
+    if (try queryRegistryString(context.gpa, hive, uninstall_key, "NativeSdkShortcut")) |shortcut| deleteFileIfPresent(context.gpa, shortcut);
     for (config.registry_cleanup) |entry| {
         if (entry.name) |name| {
             if (entry.if_value) |expected| {
-                if (try queryRegistryString(context.gpa, entry.key, name)) |current| {
-                    if (std.mem.eql(u8, current, expected)) deleteRegistryValue(context.gpa, entry.key, name);
+                if (try queryRegistryString(context.gpa, hive, entry.key, name)) |current| {
+                    if (std.mem.eql(u8, current, expected)) deleteRegistryValue(context.gpa, hive, entry.key, name);
                 }
-            } else deleteRegistryValue(context.gpa, entry.key, name);
-        } else deleteRegistryTree(context.gpa, entry.key);
+            } else deleteRegistryValue(context.gpa, hive, entry.key, name);
+        } else deleteRegistryTree(context.gpa, hive, entry.key);
     }
     if (config.registry_cleanup.len > 0) win.SHChangeNotify(win.SHCNE_ASSOCCHANGED, win.SHCNF_IDLIST, null, null);
-    deleteRegistryTree(context.gpa, uninstall_key);
+    deleteRegistryTree(context.gpa, hive, uninstall_key);
 
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
@@ -566,9 +767,9 @@ fn deleteFileIfPresent(allocator: std.mem.Allocator, path: []const u8) void {
     _ = win.DeleteFileW(path_w);
 }
 
-fn setRegistryString(allocator: std.mem.Allocator, key_path: []const u8, name: []const u8, value: []const u8) !void {
+fn setRegistryString(allocator: std.mem.Allocator, hive: win.HKEY, key_path: []const u8, name: []const u8, value: []const u8) !void {
     var key: win.HKEY = undefined;
-    if (win.RegCreateKeyExW(win.HKEY_CURRENT_USER, try wide(allocator, key_path), 0, null, 0, win.KEY_WRITE, null, &key, null) != win.ERROR_SUCCESS) return error.RegistryWriteFailed;
+    if (win.RegCreateKeyExW(hive, try wide(allocator, key_path), 0, null, 0, win.KEY_WRITE, null, &key, null) != win.ERROR_SUCCESS) return error.RegistryWriteFailed;
     defer _ = win.RegCloseKey(key);
     const value_w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, value);
     const bytes = std.mem.sliceAsBytes(value_w[0 .. value_w.len + 1]);
@@ -576,17 +777,17 @@ fn setRegistryString(allocator: std.mem.Allocator, key_path: []const u8, name: [
     if (win.RegSetValueExW(key, name_w, 0, win.REG_SZ, bytes.ptr, @intCast(bytes.len)) != win.ERROR_SUCCESS) return error.RegistryWriteFailed;
 }
 
-fn setRegistryDword(allocator: std.mem.Allocator, key_path: []const u8, name: []const u8, value: u32) !void {
+fn setRegistryDword(allocator: std.mem.Allocator, hive: win.HKEY, key_path: []const u8, name: []const u8, value: u32) !void {
     var key: win.HKEY = undefined;
-    if (win.RegCreateKeyExW(win.HKEY_CURRENT_USER, try wide(allocator, key_path), 0, null, 0, win.KEY_WRITE, null, &key, null) != win.ERROR_SUCCESS) return error.RegistryWriteFailed;
+    if (win.RegCreateKeyExW(hive, try wide(allocator, key_path), 0, null, 0, win.KEY_WRITE, null, &key, null) != win.ERROR_SUCCESS) return error.RegistryWriteFailed;
     defer _ = win.RegCloseKey(key);
     const bytes = std.mem.asBytes(&value);
     if (win.RegSetValueExW(key, try wide(allocator, name), 0, win.REG_DWORD, bytes.ptr, bytes.len) != win.ERROR_SUCCESS) return error.RegistryWriteFailed;
 }
 
-fn queryRegistryString(allocator: std.mem.Allocator, key_path: []const u8, name: []const u8) !?[]const u8 {
+fn queryRegistryString(allocator: std.mem.Allocator, hive: win.HKEY, key_path: []const u8, name: []const u8) !?[]const u8 {
     var key: win.HKEY = undefined;
-    if (win.RegOpenKeyExW(win.HKEY_CURRENT_USER, try wide(allocator, key_path), 0, win.KEY_READ, &key) != win.ERROR_SUCCESS) return null;
+    if (win.RegOpenKeyExW(hive, try wide(allocator, key_path), 0, win.KEY_READ, &key) != win.ERROR_SUCCESS) return null;
     defer _ = win.RegCloseKey(key);
     const name_w: ?[*:0]const u16 = if (name.len == 0) null else try wide(allocator, name);
     var kind: win.DWORD = 0;
@@ -602,10 +803,10 @@ fn queryRegistryString(allocator: std.mem.Allocator, key_path: []const u8, name:
 
 /// Deletes one value, and then the key itself when nothing is left in it
 /// (an extension key the app created only for its association).
-fn deleteRegistryValue(allocator: std.mem.Allocator, key_path: []const u8, name: []const u8) void {
+fn deleteRegistryValue(allocator: std.mem.Allocator, hive: win.HKEY, key_path: []const u8, name: []const u8) void {
     const key_w = wide(allocator, key_path) catch return;
     var key: win.HKEY = undefined;
-    if (win.RegOpenKeyExW(win.HKEY_CURRENT_USER, key_w, 0, win.KEY_READ | win.KEY_WRITE, &key) != win.ERROR_SUCCESS) return;
+    if (win.RegOpenKeyExW(hive, key_w, 0, win.KEY_READ | win.KEY_WRITE, &key) != win.ERROR_SUCCESS) return;
     const name_w: ?[*:0]const u16 = if (name.len == 0) null else (wide(allocator, name) catch {
         _ = win.RegCloseKey(key);
         return;
@@ -615,12 +816,12 @@ fn deleteRegistryValue(allocator: std.mem.Allocator, key_path: []const u8, name:
     var values: win.DWORD = 1;
     const queried = win.RegQueryInfoKeyW(key, null, null, null, &subkeys, null, null, &values, null, null, null, null);
     _ = win.RegCloseKey(key);
-    if (queried == win.ERROR_SUCCESS and subkeys == 0 and values == 0) _ = win.RegDeleteKeyW(win.HKEY_CURRENT_USER, key_w);
+    if (queried == win.ERROR_SUCCESS and subkeys == 0 and values == 0) _ = win.RegDeleteKeyW(hive, key_w);
 }
 
-fn deleteRegistryTree(allocator: std.mem.Allocator, key_path: []const u8) void {
+fn deleteRegistryTree(allocator: std.mem.Allocator, hive: win.HKEY, key_path: []const u8) void {
     const key_w = wide(allocator, key_path) catch return;
-    _ = win.RegDeleteTreeW(win.HKEY_CURRENT_USER, key_w);
+    _ = win.RegDeleteTreeW(hive, key_w);
 }
 
 fn createShortcut(allocator: std.mem.Allocator, link_path: []const u8, target: []const u8, working_directory: []const u8, icon: []const u8, description: []const u8, app_user_model_id: []const u8) !void {

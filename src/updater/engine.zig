@@ -91,6 +91,8 @@ pub const Release = struct {
     notes_len: usize = 0,
     archive_bytes: u64 = 0,
     sha256: [64]u8 = undefined,
+    envelope_buffer: [feed.max_envelope_bytes]u8 = undefined,
+    envelope_len: usize = 0,
 
     pub fn version(self: *const Release) []const u8 {
         return self.version_buffer[0..self.version_len];
@@ -101,13 +103,21 @@ pub const Release = struct {
     pub fn notes(self: *const Release) []const u8 {
         return self.notes_buffer[0..self.notes_len];
     }
+    /// The signed feed the check verified, byte for byte, so a backend
+    /// can hand it to an installer that verifies it again (Windows
+    /// installations for all users). Empty for a release an earlier
+    /// launch staged.
+    pub fn envelope(self: *const Release) []const u8 {
+        return self.envelope_buffer[0..self.envelope_len];
+    }
 
-    fn set(self: *Release, release: feed.Release) void {
+    fn set(self: *Release, release: feed.Release, envelope_bytes: []const u8) void {
         self.version_len = copyInto(&self.version_buffer, release.version);
         self.url_len = copyInto(&self.url_buffer, release.archive_url);
         self.notes_len = copyInto(&self.notes_buffer, release.release_notes);
         self.archive_bytes = release.archive_bytes;
         @memcpy(&self.sha256, release.sha256[0..64]);
+        self.envelope_len = copyInto(&self.envelope_buffer, envelope_bytes);
     }
 };
 
@@ -154,7 +164,8 @@ pub const Backend = struct {
     stage: *const fn (context: *anyopaque, release: *const Release, policy: feed.UrlPolicy, progress: *Progress) StageError!void,
     discard: *const fn (context: *anyopaque) void,
     /// Starts the helper that installs the staged release once this
-    /// process exits, then starts it.
+    /// process exits, then starts it. On a Windows installation for all
+    /// users this blocks while the user answers the UAC prompt.
     prepare_restart: *const fn (context: *anyopaque) bool,
     /// Starts the helper that installs the staged release once this
     /// process exits, without starting it; called as the app quits with
@@ -553,7 +564,7 @@ fn checkMain() void {
         } };
         if (!applies) break :outcome .up_to_date;
         engine.mutex.lock();
-        engine.release.set(verified.release);
+        engine.release.set(verified.release, envelope);
         engine.mutex.unlock();
         break :outcome .{ .available = verified.release };
     };
@@ -742,6 +753,8 @@ const FakeBackend = struct {
     fetch_error: ?FetchError = null,
     stage_error: ?StageError = null,
     stage_calls: usize = 0,
+    /// Whether the last stage received the envelope the check verified.
+    staged_envelope_matches: bool = false,
     discarded: bool = false,
     restart_calls: usize = 0,
     exit_installs: usize = 0,
@@ -815,6 +828,7 @@ const FakeBackend = struct {
         _ = policy;
         const self = get(context);
         self.stage_calls += 1;
+        self.staged_envelope_matches = std.mem.eql(u8, release.envelope(), self.envelope);
         progress.report(release.archive_bytes / 2);
         if (self.wait_for_cancel) {
             while (!progress.cancelled()) std.atomic.spinLoopHint();
@@ -922,6 +936,8 @@ test "a check finds a release, a download stages it and a restart asks the app t
     try std.testing.expect(handleRequest("native-sdk.updates.download", "", &output).ok);
     join();
     try std.testing.expectEqual(@as(usize, 1), fake.stage_calls);
+    // The backend receives the signed feed as the check verified it.
+    try std.testing.expect(fake.staged_envelope_matches);
     try std.testing.expectEqualStrings("state ready\ninstalled 1.0.0\nversion 1.1.0\nsize 1000\n", sink.status());
     try std.testing.expectEqualStrings("idle checking available downloading downloading ready ", sink.states());
 

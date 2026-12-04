@@ -1,5 +1,5 @@
 //! The Windows half of the updater (engine.zig) for apps installed by
-//! the SDK's per-user setup program (src/windows_install):
+//! the SDK's setup program (src/windows_install):
 //!
 //!   <root>\<name>.exe    the launcher
 //!   <root>\app\          the running version (this executable is app\bin\<name>.exe)
@@ -8,9 +8,16 @@
 //! Fetches and downloads go through WinHTTP with the user's proxy
 //! settings. A staged release must carry this app's bundle id and
 //! executable, the version its signed feed named, and an executable for
-//! this architecture; the launcher moves it into place at the next
-//! launch, or right after this process exits when the app asks to
-//! restart.
+//! this architecture (windows_install/release_check.zig); the launcher
+//! moves it into place at the next launch, or right after this process
+//! exits when the app asks to restart.
+//!
+//! An installation for all users (windows_install/machine.zig) lives in a
+//! root the user cannot write. Its release stages per user, under
+//! %LOCALAPPDATA%\native-sdk-updates\<bundle id>\, with the signed feed
+//! that named it, and installs only on an explicit restart: a launcher
+//! started through the UAC prompt verifies and installs it once this
+//! process exits, and the user's own launcher then starts the new version.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -18,10 +25,11 @@ const engine = @import("engine.zig");
 const feed = @import("feed.zig");
 const install_config = @import("../windows_install/config.zig");
 const install_switch = @import("../windows_install/switch.zig");
+const machine = @import("../windows_install/machine.zig");
+const release_check = @import("../windows_install/release_check.zig");
 const win = @import("../windows_install/win32.zig");
 
 const download_name = ".native-update.zip";
-const launcher_in_image = "native-launcher.exe";
 
 const Layout = struct {
     root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined,
@@ -32,6 +40,12 @@ const Layout = struct {
     executable_len: usize = 0,
     bundle_buffer: [128]u8 = undefined,
     bundle_len: usize = 0,
+    version_buffer: [install_config.max_text_bytes]u8 = undefined,
+    version_len: usize = 0,
+    /// An installation for all users: releases stage in `staging()`.
+    for_all_users: bool = false,
+    staging_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    staging_len: usize = 0,
     unsupported: ?engine.Unsupported = .not_installed,
 
     fn root(self: *const Layout) []const u8 {
@@ -45,6 +59,15 @@ const Layout = struct {
     }
     fn bundleId(self: *const Layout) []const u8 {
         return self.bundle_buffer[0..self.bundle_len];
+    }
+    fn installedVersion(self: *const Layout) []const u8 {
+        return self.version_buffer[0..self.version_len];
+    }
+    fn staging(self: *const Layout) []const u8 {
+        return self.staging_buffer[0..self.staging_len];
+    }
+    fn expected(self: *const Layout, version: []const u8) release_check.Expected {
+        return .{ .bundle_id = self.bundleId(), .name = self.name(), .executable = self.executable(), .version = version };
     }
 };
 
@@ -97,6 +120,20 @@ fn detect(bundle_id: []const u8) !void {
     layout.name_len = copyInto(&layout.name_buffer, config.name);
     layout.executable_len = copyInto(&layout.executable_buffer, config.executable);
     layout.bundle_len = copyInto(&layout.bundle_buffer, config.bundle_id);
+    layout.version_len = copyInto(&layout.version_buffer, config.version);
+
+    if (machine.isMachineInstall(config.bundle_id, root)) {
+        layout.for_all_users = true;
+        setStagingPath(config.bundle_id) catch {
+            layout.unsupported = .read_only;
+            return;
+        };
+        // A version whose image carries no update keys (an app without
+        // updates, or one packaged by an earlier SDK) gives the elevated
+        // launcher nothing to verify a release with.
+        layout.unsupported = if (config.update_public_keys.len == 0) .read_only else null;
+        return;
+    }
     layout.unsupported = null;
 
     // Writing beside app\ is how a release gets staged.
@@ -108,12 +145,29 @@ fn detect(bundle_id: []const u8) !void {
     refreshLauncher(io, root_dir, launcher);
 }
 
+/// %LOCALAPPDATA%\native-sdk-updates\<bundle id>
+fn setStagingPath(bundle_id: []const u8) !void {
+    var path: ?[*:0]u16 = null;
+    if (win.SHGetKnownFolderPath(&win.FOLDERID_LocalAppData, 0, null, &path) < 0) return error.KnownFolderUnavailable;
+    defer win.CoTaskMemFree(path);
+    const local = std.mem.span(path.?);
+    if (local.len * 3 + machine.staging_parent.len + bundle_id.len + 2 > layout.staging_buffer.len) return error.NameTooLong;
+    const local_len = std.unicode.wtf16LeToWtf8(&layout.staging_buffer, local);
+    const rest = try std.fmt.bufPrint(layout.staging_buffer[local_len..], "\\{s}\\{s}", .{ machine.staging_parent, bundle_id });
+    layout.staging_len = local_len + rest.len;
+}
+
+fn openStaging(io: std.Io, self: *const Layout, create: bool) !std.Io.Dir {
+    if (create) try std.Io.Dir.cwd().createDirPath(io, self.staging());
+    return std.Io.Dir.cwd().openDir(io, self.staging(), .{});
+}
+
 /// A release can ship a newer launcher than the one setup installed.
 /// The launcher exits as soon as it has started the app, so the app
 /// replaces it here when the copies differ; a launcher still exiting
 /// keeps its place until the next launch.
 fn refreshLauncher(io: std.Io, root_dir: std.Io.Dir, launcher: []const u8) void {
-    const bundled = root_dir.readFileAlloc(io, install_switch.current ++ "\\" ++ launcher_in_image, std.heap.page_allocator, .limited(16 * 1024 * 1024)) catch return;
+    const bundled = root_dir.readFileAlloc(io, install_switch.current ++ "\\" ++ release_check.launcher_in_image, std.heap.page_allocator, .limited(16 * 1024 * 1024)) catch return;
     defer std.heap.page_allocator.free(bundled);
     const installed = root_dir.readFileAlloc(io, launcher, std.heap.page_allocator, .limited(16 * 1024 * 1024)) catch return;
     defer std.heap.page_allocator.free(installed);
@@ -137,17 +191,32 @@ fn stagedVersion(context: *anyopaque, output: []u8) ?[]const u8 {
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    var root_dir = std.Io.Dir.cwd().openDir(io, self.root(), .{}) catch return null;
-    defer root_dir.close(io);
-    root_dir.access(io, install_switch.staged ++ "\\" ++ install_switch.staged_marker, .{}) catch return null;
+    var dir = (if (self.for_all_users) openStaging(io, self, false) else std.Io.Dir.cwd().openDir(io, self.root(), .{})) catch return null;
+    defer dir.close(io);
+    dir.access(io, install_switch.staged ++ "\\" ++ install_switch.staged_marker, .{}) catch return null;
     var config_buffer: [install_config.max_config_bytes]u8 = undefined;
-    const config_bytes = root_dir.readFile(io, install_switch.staged ++ "\\" ++ install_config.file_name, &config_buffer) catch return null;
+    const config_bytes = dir.readFile(io, install_switch.staged ++ "\\" ++ install_config.file_name, &config_buffer) catch return null;
     var parsed = install_config.parse(std.heap.page_allocator, config_bytes) catch return null;
     defer parsed.deinit();
     if (!std.mem.eql(u8, parsed.value.bundle_id, self.bundleId())) return null;
+    if (self.for_all_users) {
+        // The elevated launcher installs from these two.
+        const complete = exists(io, dir, machine.staging_archive) and exists(io, dir, machine.staging_feed);
+        // A release the elevated launcher has since installed, or one this
+        // version already passed, is done with.
+        const newer = (feed.versionOrder(self.installedVersion(), parsed.value.version) catch .eq) == .lt;
+        if (!complete or !newer) {
+            discardStaging(io, dir);
+            return null;
+        }
+    }
     return output[0..copyInto(output, parsed.value.version)];
 }
 
+/// The previous launch's switch, `<from> <to>`. The launcher (or, for all
+/// users, the elevated launcher) leaves it in the root; a root the user
+/// can write loses it once read, and for all users a per-user note of
+/// the record last reported keeps it from being reported again.
 fn takeLastUpdate(context: *anyopaque, output: []u8) ?[]const u8 {
     const self: *Layout = @ptrCast(@alignCast(context));
     if (self.root_len == 0) return null;
@@ -158,8 +227,19 @@ fn takeLastUpdate(context: *anyopaque, output: []u8) ?[]const u8 {
     defer root_dir.close(io);
     var buffer: [256]u8 = undefined;
     const text = root_dir.readFile(io, install_switch.update_result, &buffer) catch return null;
-    root_dir.deleteFile(io, install_switch.update_result) catch {};
     const line = std.mem.trim(u8, text, " \r\n");
+    if (self.for_all_users) {
+        if (self.staging_len == 0) return null;
+        var staging = openStaging(io, self, true) catch return null;
+        defer staging.close(io);
+        var reported_buffer: [256]u8 = undefined;
+        if (staging.readFile(io, machine.staging_reported, &reported_buffer)) |reported| {
+            if (std.mem.eql(u8, reported, line)) return null;
+        } else |_| {}
+        staging.writeFile(io, .{ .sub_path = machine.staging_reported, .data = line }) catch return null;
+    } else {
+        root_dir.deleteFile(io, install_switch.update_result) catch {};
+    }
     const prefix = "updated ";
     if (!std.mem.startsWith(u8, line, prefix)) return null;
     return output[0..copyInto(output, line[prefix.len..])];
@@ -170,9 +250,28 @@ fn discard(context: *anyopaque) void {
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    if (self.for_all_users) {
+        var staging = openStaging(io, self, false) catch return;
+        defer staging.close(io);
+        discardStaging(io, staging);
+        return;
+    }
     var root_dir = std.Io.Dir.cwd().openDir(io, self.root(), .{}) catch return;
     defer root_dir.close(io);
     install_switch.clearStaged(root_dir, io) catch {};
+}
+
+fn exists(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) bool {
+    dir.access(io, sub_path, .{}) catch return false;
+    return true;
+}
+
+/// Removes a release staged for all users, keeping the note of the last
+/// update reported.
+fn discardStaging(io: std.Io, staging: std.Io.Dir) void {
+    install_switch.clearStaged(staging, io) catch {};
+    staging.deleteFile(io, machine.staging_archive) catch {};
+    staging.deleteFile(io, machine.staging_feed) catch {};
 }
 
 fn prepareRestart(context: *anyopaque) bool {
@@ -180,7 +279,27 @@ fn prepareRestart(context: *anyopaque) bool {
     var launcher_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const launcher = std.fmt.bufPrint(&launcher_buffer, "{s}\\{s}.exe", .{ self.root(), self.name() }) catch return false;
     var arguments_buffer: [64]u8 = undefined;
-    const arguments = std.fmt.bufPrint(&arguments_buffer, "--apply-after {d}", .{win.GetCurrentProcessId()}) catch return false;
+    if (!self.for_all_users) {
+        const arguments = std.fmt.bufPrint(&arguments_buffer, "--apply-after {d}", .{win.GetCurrentProcessId()}) catch return false;
+        return startDetached(launcher, arguments);
+    }
+    // Only on this explicit request, never at a launch: the UAC prompt
+    // for a launcher that installs the release once this process exits.
+    // Declining it answers `restart_failed`, and the release stays staged.
+    const allocator = std.heap.page_allocator;
+    const launcher_w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, launcher) catch return false;
+    defer allocator.free(launcher_w);
+    const parameters = std.fmt.allocPrint(allocator, "--apply-elevated {d} \"{s}\"", .{ win.GetCurrentProcessId(), self.staging() }) catch return false;
+    defer allocator.free(parameters);
+    const parameters_w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, parameters) catch return false;
+    defer allocator.free(parameters_w);
+    const elevated = win.startElevated(launcher_w, parameters_w) catch return false;
+    defer _ = win.CloseHandle(elevated);
+    const elevated_pid = win.GetProcessId(elevated);
+    if (elevated_pid == 0) return false;
+    // This user's launcher starts the new version once the elevated one
+    // is done, so the app does not run as administrator.
+    const arguments = std.fmt.bufPrint(&arguments_buffer, "--apply-after {d} --after-elevated {d}", .{ win.GetCurrentProcessId(), elevated_pid }) catch return false;
     return startDetached(launcher, arguments);
 }
 
@@ -226,81 +345,72 @@ fn stage(context: *anyopaque, release: *const engine.Release, policy: feed.UrlPo
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    if (self.for_all_users) {
+        // The elevated launcher verifies the feed again; a release with
+        // none to hand it cannot be installed.
+        if (release.envelope().len == 0) return error.ArchiveInvalid;
+        var staging = openStaging(io, self, true) catch return error.Disk;
+        defer staging.close(io);
+        discardStaging(io, staging);
+        errdefer discardStaging(io, staging);
+        try download(io, staging, machine.staging_archive, release, policy, progress);
+        try unpack(io, staging, machine.staging_archive, self, release);
+        staging.writeFile(io, .{ .sub_path = machine.staging_feed, .data = release.envelope() }) catch return error.Disk;
+        install_switch.markStaged(staging, io) catch return error.Disk;
+        return;
+    }
     var root_dir = std.Io.Dir.cwd().openDir(io, self.root(), .{}) catch return error.Disk;
     defer root_dir.close(io);
     defer root_dir.deleteFile(io, download_name) catch {};
+    try download(io, root_dir, download_name, release, policy, progress);
+    try unpack(io, root_dir, download_name, self, release);
+    install_switch.markStaged(root_dir, io) catch return error.Disk;
+}
 
-    {
-        var file = root_dir.createFile(io, download_name, .{ .truncate = true }) catch return error.Disk;
-        defer file.close(io);
-        var buffer: [64 * 1024]u8 = undefined;
-        var writer = file.writer(io, &buffer);
-        var sink: FileSink = .{ .file_writer = &writer, .limit = release.archive_bytes, .progress = progress };
-        get(release.url(), policy, sink.writer(), progress) catch |err| return switch (err) {
-            error.HttpStatus => error.HttpStatus,
-            error.TooLarge => error.ArchiveSize,
-            error.Cancelled => error.Cancelled,
-            error.Disk => error.Disk,
-            else => error.Network,
-        };
-        writer.interface.flush() catch return error.Disk;
-        if (sink.received != release.archive_bytes) return error.ArchiveSize;
-        var digest: [32]u8 = undefined;
-        sink.hasher.final(&digest);
-        const actual = std.fmt.bytesToHex(digest, .lower);
-        if (!std.crypto.timing_safe.eql([64]u8, actual, release.sha256)) return error.ArchiveDigest;
-    }
+/// Downloads the release's archive to `dir\name`, holding it to the size
+/// and SHA-256 its signed feed named.
+fn download(io: std.Io, dir: std.Io.Dir, name: []const u8, release: *const engine.Release, policy: feed.UrlPolicy, progress: *engine.Progress) engine.StageError!void {
+    var file = dir.createFile(io, name, .{ .truncate = true }) catch return error.Disk;
+    defer file.close(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var writer = file.writer(io, &buffer);
+    var sink: FileSink = .{ .file_writer = &writer, .limit = release.archive_bytes, .progress = progress };
+    get(release.url(), policy, sink.writer(), progress) catch |err| return switch (err) {
+        error.HttpStatus => error.HttpStatus,
+        error.TooLarge => error.ArchiveSize,
+        error.Cancelled => error.Cancelled,
+        error.Disk => error.Disk,
+        else => error.Network,
+    };
+    writer.interface.flush() catch return error.Disk;
+    if (sink.received != release.archive_bytes) return error.ArchiveSize;
+    var digest: [32]u8 = undefined;
+    sink.hasher.final(&digest);
+    const actual = std.fmt.bytesToHex(digest, .lower);
+    if (!std.crypto.timing_safe.eql([64]u8, actual, release.sha256)) return error.ArchiveDigest;
+}
 
-    install_switch.clearStaged(root_dir, io) catch return error.Disk;
-    root_dir.createDirPath(io, install_switch.staged) catch return error.Disk;
+/// Unpacks `dir\archive_name` into `dir\app.next\` and checks it is the
+/// release the feed named.
+fn unpack(io: std.Io, dir: std.Io.Dir, archive_name: []const u8, self: *const Layout, release: *const engine.Release) engine.StageError!void {
+    install_switch.clearStaged(dir, io) catch return error.Disk;
+    dir.createDirPath(io, install_switch.staged) catch return error.Disk;
     {
-        var staged = root_dir.openDir(io, install_switch.staged, .{}) catch return error.Disk;
+        var staged = dir.openDir(io, install_switch.staged, .{}) catch return error.Disk;
         defer staged.close(io);
-        var archive = root_dir.openFile(io, download_name, .{}) catch return error.Disk;
+        var archive = dir.openFile(io, archive_name, .{}) catch return error.Disk;
         defer archive.close(io);
         var buffer: [64 * 1024]u8 = undefined;
         var reader = archive.reader(io, &buffer);
         std.zip.extract(staged, &reader, .{}) catch {
-            install_switch.clearStaged(root_dir, io) catch {};
+            install_switch.clearStaged(dir, io) catch {};
             return error.ArchiveInvalid;
         };
     }
-    validateStaged(io, root_dir, self, release) catch {
-        install_switch.clearStaged(root_dir, io) catch {};
+    release_check.checkStaged(io, dir, self.expected(release.version())) catch {
+        install_switch.clearStaged(dir, io) catch {};
         return error.ArchiveInvalid;
     };
-    install_switch.markStaged(root_dir, io) catch return error.Disk;
-}
-
-/// A staged release must be this app, at the version the signed feed
-/// named, with its executable built for this architecture.
-fn validateStaged(io: std.Io, root_dir: std.Io.Dir, self: *const Layout, release: *const engine.Release) !void {
-    var config_buffer: [install_config.max_config_bytes]u8 = undefined;
-    const config_bytes = try root_dir.readFile(io, install_switch.staged ++ "\\" ++ install_config.file_name, &config_buffer);
-    var parsed = try install_config.parse(std.heap.page_allocator, config_bytes);
-    defer parsed.deinit();
-    const config = parsed.value;
-    if (!std.mem.eql(u8, config.bundle_id, self.bundleId())) return error.WrongApp;
-    if (!std.mem.eql(u8, config.version, release.version())) return error.WrongVersion;
-    if (!std.mem.eql(u8, config.name, self.name()) or !std.ascii.eqlIgnoreCase(config.executable, self.executable())) return error.WrongExecutable;
-    try root_dir.access(io, install_switch.staged ++ "\\" ++ launcher_in_image, .{});
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const executable = try std.fmt.bufPrint(&path_buffer, "{s}\\bin\\{s}", .{ install_switch.staged, config.executable });
-    var header: [4096]u8 = undefined;
-    const header_len = (try root_dir.readFile(io, executable, &header)).len;
-    if (peMachine(header[0..header_len]) != expected_machine) return error.WrongArchitecture;
-}
-
-const expected_machine: u16 = switch (builtin.cpu.arch) {
-    .aarch64 => 0xaa64,
-    else => 0x8664,
-};
-
-pub fn peMachine(header: []const u8) ?u16 {
-    if (header.len < 0x40 or header[0] != 'M' or header[1] != 'Z') return null;
-    const pe_offset: usize = std.mem.readInt(u32, header[0x3c..0x40], .little);
-    if (pe_offset + 6 > header.len or !std.mem.eql(u8, header[pe_offset..][0..4], "PE\x00\x00")) return null;
-    return std.mem.readInt(u16, header[pe_offset + 4 ..][0..2], .little);
 }
 
 const Sink = struct {
@@ -456,15 +566,4 @@ fn copyInto(buffer: []u8, value: []const u8) usize {
 
 test "the backend compiles for every Windows build" {
     if (comptime builtin.os.tag == .windows) _ = &backend;
-}
-
-test "the PE machine field names the executable's architecture" {
-    var header = [_]u8{0} ** 0x100;
-    header[0] = 'M';
-    header[1] = 'Z';
-    std.mem.writeInt(u32, header[0x3c..0x40], 0x80, .little);
-    @memcpy(header[0x80..0x84], "PE\x00\x00");
-    std.mem.writeInt(u16, header[0x84..0x86], 0xaa64, .little);
-    try std.testing.expectEqual(@as(?u16, 0xaa64), peMachine(&header));
-    try std.testing.expectEqual(@as(?u16, null), peMachine("MZ-short"));
 }

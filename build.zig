@@ -236,6 +236,9 @@ pub fn build(b: *std.Build) void {
     const json_mod = module(b, target, optimize, "src/primitives/json/root.zig");
     const app_runner_assets_mod = module(b, target, optimize, "src/app_runner/app_assets.zig");
     const windows_install_mod = module(b, target, optimize, "src/windows_install/tests.zig");
+    // The elevated install of an app installed for all users verifies the
+    // signed feed again (src/windows_install/elevated_apply.zig).
+    windows_install_mod.addImport("update_feed", module(b, target, optimize, "src/updater/feed.zig"));
     const canvas_mod = module(b, target, optimize, "src/primitives/canvas/root.zig");
     canvas_mod.addImport("geometry", geometry_mod);
     canvas_mod.addImport("json", json_mod);
@@ -4882,15 +4885,22 @@ fn cliBuildCommit(b: *std.Build) []const u8 {
 /// The Windows setup program, launcher and uninstaller of installed apps
 /// (src/windows_install), built for one Windows architecture.
 fn windowsLauncher(b: *std.Build, arch: std.Target.Cpu.Arch) *std.Build.Step.Compile {
+    const target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .windows });
     const launcher = b.addExecutable(.{
         .name = "native-launcher",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/windows_install/main.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .windows }),
+            .target = target,
             .optimize = .ReleaseSmall,
             .strip = true,
         }),
     });
+    launcher.root_module.addImport("update_feed", b.createModule(.{
+        .root_source_file = b.path("src/updater/feed.zig"),
+        .target = target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+    }));
     launcher.subsystem = .windows;
     return launcher;
 }

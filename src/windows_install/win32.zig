@@ -79,19 +79,50 @@ pub const PROPVARIANT = extern struct {
 pub const MAX_PATH_WIDE: usize = 32768;
 
 pub const HKEY_CURRENT_USER: HKEY = @ptrFromInt(0x80000001);
+pub const HKEY_LOCAL_MACHINE: HKEY = @ptrFromInt(0x80000002);
 pub const KEY_READ: DWORD = 0x20019;
 pub const KEY_WRITE: DWORD = 0x20006;
 pub const REG_SZ: DWORD = 1;
 pub const REG_DWORD: DWORD = 4;
 pub const ERROR_SUCCESS: i32 = 0;
 pub const ERROR_FILE_NOT_FOUND: i32 = 2;
+/// The user declined the UAC prompt.
+pub const ERROR_CANCELLED: DWORD = 1223;
 
 pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 pub const SYNCHRONIZE: DWORD = 0x0010_0000;
 pub const WAIT_OBJECT_0: DWORD = 0;
 pub const WAIT_ABANDONED: DWORD = 0x80;
+pub const INFINITE: DWORD = 0xFFFF_FFFF;
 pub const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x400;
 pub const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
+pub const TOKEN_QUERY: DWORD = 0x0008;
+/// TOKEN_INFORMATION_CLASS TokenElevation.
+pub const TokenElevation: i32 = 20;
+
+pub const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
+pub const SEE_MASK_NOASYNC: u32 = 0x100;
+pub const SW_SHOWNORMAL: i32 = 1;
+
+/// SHELLEXECUTEINFOW, natural alignment (shellapi.h packs it only for
+/// 32-bit x86, which the SDK does not build).
+pub const SHELLEXECUTEINFOW = extern struct {
+    cbSize: DWORD = @sizeOf(SHELLEXECUTEINFOW),
+    fMask: u32 = 0,
+    hwnd: ?HWND = null,
+    lpVerb: ?[*:0]const u16 = null,
+    lpFile: ?[*:0]const u16 = null,
+    lpParameters: ?[*:0]const u16 = null,
+    lpDirectory: ?[*:0]const u16 = null,
+    nShow: i32 = 0,
+    hInstApp: ?*anyopaque = null,
+    lpIDList: ?*anyopaque = null,
+    lpClass: ?[*:0]const u16 = null,
+    hkeyClass: ?HKEY = null,
+    dwHotKey: DWORD = 0,
+    hIconOrMonitor: ?HANDLE = null,
+    hProcess: ?HANDLE = null,
+};
 
 pub const MB_OK: u32 = 0x0;
 pub const MB_RETRYCANCEL: u32 = 0x5;
@@ -103,16 +134,22 @@ pub const IDYES: i32 = 6;
 pub const IDRETRY: i32 = 4;
 
 pub const COINIT_APARTMENTTHREADED: DWORD = 0x2;
+pub const COINIT_DISABLE_OLE1DDE: DWORD = 0x4;
 pub const CLSCTX_INPROC_SERVER: DWORD = 0x1;
 pub const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
 pub const SHCNF_IDLIST: u32 = 0;
 pub const VT_LPWSTR: u16 = 31;
 pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x1;
+pub const MOVEFILE_DELAY_UNTIL_REBOOT: DWORD = 0x4;
 pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x8;
 
 pub const FOLDERID_LocalAppData = GUID.parse("F1B32785-6FBA-4FCF-9D55-7B8E7F157091");
 /// The current user's Start menu Programs folder.
 pub const FOLDERID_Programs = GUID.parse("A77F5D77-2E2B-44C3-A6A2-ABA601054A51");
+/// Every user's Start menu Programs folder.
+pub const FOLDERID_CommonPrograms = GUID.parse("0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8");
+/// %ProgramFiles% for this process's architecture.
+pub const FOLDERID_ProgramFiles = GUID.parse("905E63B6-C1BF-494E-B29C-65B732D3D21A");
 pub const CLSID_ShellLink = GUID.parse("00021401-0000-0000-C000-000000000046");
 pub const IID_IShellLinkW = GUID.parse("000214F9-0000-0000-C000-000000000046");
 pub const IID_IPersistFile = GUID.parse("0000010B-0000-0000-C000-000000000046");
@@ -191,6 +228,9 @@ pub extern "kernel32" fn CreateProcessW(
     lpProcessInformation: *PROCESS_INFORMATION,
 ) callconv(.winapi) BOOL;
 pub extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+pub extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *DWORD) callconv(.winapi) BOOL;
+pub extern "kernel32" fn GetProcessId(Process: HANDLE) callconv(.winapi) DWORD;
 pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
 pub extern "kernel32" fn CreateMutexW(lpMutexAttributes: ?*anyopaque, bInitialOwner: BOOL, lpName: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
 pub extern "kernel32" fn ReleaseMutex(hMutex: HANDLE) callconv(.winapi) BOOL;
@@ -209,6 +249,7 @@ pub extern "user32" fn MessageBoxW(hWnd: ?HWND, lpText: [*:0]const u16, lpCaptio
 pub extern "user32" fn AllowSetForegroundWindow(dwProcessId: DWORD) callconv(.winapi) BOOL;
 
 pub extern "shell32" fn SHGetKnownFolderPath(rfid: *const GUID, dwFlags: DWORD, hToken: ?HANDLE, ppszPath: *?[*:0]u16) callconv(.winapi) HRESULT;
+pub extern "shell32" fn ShellExecuteExW(pExecInfo: *SHELLEXECUTEINFOW) callconv(.winapi) BOOL;
 pub extern "shell32" fn SHChangeNotify(wEventId: i32, uFlags: u32, dwItem1: ?*const anyopaque, dwItem2: ?*const anyopaque) callconv(.winapi) void;
 
 pub extern "ole32" fn CoInitializeEx(pvReserved: ?*anyopaque, dwCoInit: DWORD) callconv(.winapi) HRESULT;
@@ -238,6 +279,36 @@ pub extern "advapi32" fn RegQueryInfoKeyW(
     lpftLastWriteTime: ?*anyopaque,
 ) callconv(.winapi) i32;
 pub extern "advapi32" fn RegCloseKey(hKey: HKEY) callconv(.winapi) i32;
+pub extern "advapi32" fn OpenProcessToken(ProcessHandle: HANDLE, DesiredAccess: DWORD, TokenHandle: *HANDLE) callconv(.winapi) BOOL;
+pub extern "advapi32" fn GetTokenInformation(TokenHandle: HANDLE, TokenInformationClass: i32, TokenInformation: ?*anyopaque, TokenInformationLength: DWORD, ReturnLength: *DWORD) callconv(.winapi) BOOL;
+
+/// Whether this process runs with an elevated (administrator) token.
+pub fn isElevated() bool {
+    var token: HANDLE = undefined;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == 0) return false;
+    defer _ = CloseHandle(token);
+    var elevated: DWORD = 0;
+    var size: DWORD = 0;
+    if (GetTokenInformation(token, TokenElevation, &elevated, @sizeOf(DWORD), &size) == 0) return false;
+    return elevated != 0;
+}
+
+/// Starts `file` with `parameters` through the UAC prompt and answers its
+/// process. Blocks until the user answers the prompt.
+pub fn startElevated(file: [*:0]const u16, parameters: ?[*:0]const u16) error{ ElevationCancelled, ElevationFailed }!HANDLE {
+    // The shell may hand the request to COM components.
+    const initialized = CoInitializeEx(null, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    defer if (initialized >= 0) CoUninitialize();
+    var info: SHELLEXECUTEINFOW = .{
+        .fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        .lpVerb = std.unicode.utf8ToUtf16LeStringLiteral("runas"),
+        .lpFile = file,
+        .lpParameters = parameters,
+        .nShow = SW_SHOWNORMAL,
+    };
+    if (ShellExecuteExW(&info) == 0) return if (GetLastError() == ERROR_CANCELLED) error.ElevationCancelled else error.ElevationFailed;
+    return info.hProcess orelse error.ElevationFailed;
+}
 
 test "GUIDs parse from their registry form" {
     const guid = GUID.parse("00021401-0000-0000-C000-000000000046");
@@ -245,4 +316,5 @@ test "GUIDs parse from their registry form" {
     try std.testing.expectEqual(@as(u8, 0xC0), guid.data4[0]);
     try std.testing.expectEqual(@as(u8, 0x46), guid.data4[7]);
     try std.testing.expectEqual(@as(usize, if (@sizeOf(usize) == 8) 24 else 16), @sizeOf(PROPVARIANT));
+    if (@sizeOf(usize) == 8) try std.testing.expectEqual(@as(usize, 112), @sizeOf(SHELLEXECUTEINFOW));
 }
