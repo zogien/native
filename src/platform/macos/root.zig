@@ -3477,9 +3477,11 @@ test "both mac hosts apply launch dock presence before configuring the app" {
     }
 }
 
+const install_downloaded_update_definition = "- (void)installDownloadedUpdate:(NSURL *)downloadURL archiveLock:(NSFileHandle *)archiveLock version:(NSString *)version archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 {";
+
 test "mac updater hashes archives off the main thread and treats user cancellation silently" {
     const host_source = @embedFile("appkit_host.m");
-    const install_at = std.mem.indexOf(u8, host_source, "- (void)installDownloadedUpdate:(NSURL *)downloadURL version:(NSString *)version archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 {") orelse return error.TestExpectedEqual;
+    const install_at = std.mem.indexOf(u8, host_source, install_downloaded_update_definition) orelse return error.TestExpectedEqual;
     const install_tail = host_source[install_at..];
     const install_end = std.mem.indexOf(u8, install_tail, "- (NSMenuItem *)menuItem:") orelse return error.TestExpectedEqual;
     const install_body = install_tail[0..install_end];
@@ -3526,7 +3528,7 @@ test "mac updater presents without relying on the startup window and cleans fail
     try std.testing.expect(std.mem.indexOf(u8, helper_body, "[alert runModal]") != null);
     try std.testing.expect(std.mem.indexOf(u8, helper_body, "self.window") == null);
 
-    const install_at = std.mem.indexOf(u8, host_source, "- (void)installDownloadedUpdate:(NSURL *)downloadURL version:") orelse return error.TestExpectedEqual;
+    const install_at = std.mem.indexOf(u8, host_source, install_downloaded_update_definition) orelse return error.TestExpectedEqual;
     const install_tail = host_source[install_at..];
     const create_failure = std.mem.indexOf(u8, install_tail, "if (![manager createDirectoryAtPath:extractPath") orelse return error.TestExpectedEqual;
     const failure_tail = install_tail[create_failure..];
