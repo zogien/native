@@ -27,46 +27,41 @@ static inline BOOL NativeUpdateACLCanWrite(acl_entry_t entry) {
     return NO;
 }
 
-typedef enum {
-    NativeUpdateUnsafePath,
-    NativeUpdateNeedsProtectedHelper,
-    NativeUpdateDirectLaunch
-} NativeUpdatePathTrust;
-
 typedef BOOL (*NativeUpdateIsAdmin)(uid_t);
 
-// A caller-owned component meets the installation ownership policy. If the
-// caller is an ordinary user it still needs a separately protected executable
-// before launchd can start a privileged job by path.
-static inline NativeUpdatePathTrust NativeUpdateComponentTrust(const struct stat *st, uid_t caller, NativeUpdateIsAdmin isAdmin) {
-    if ((st->st_mode & S_IWOTH) || ((st->st_mode & S_IWGRP) && st->st_gid != 0 && st->st_gid != 80))
-        return NativeUpdateUnsafePath;
-    if (st->st_uid == 0 || isAdmin(st->st_uid)) return NativeUpdateDirectLaunch;
-    return st->st_uid == caller ? NativeUpdateNeedsProtectedHelper : NativeUpdateUnsafePath;
+// launchd starts ProgramArguments[0] by path after approval, so root runs
+// whatever sits there at that moment. Every component, the helper included,
+// must be controlled by root, an administrator or the user requesting the
+// update, so another standard account cannot replace it in that interval.
+// The requesting user's own code gains nothing from doing so: it could ask
+// for the same right itself, and on macOS 13 and later App Management blocks
+// other teams' writes into the bundle. Squirrel.Mac and Sparkle launch their
+// bundled tools by path the same way, without any ownership check.
+static inline BOOL NativeUpdateComponentTrusted(const struct stat *st, uid_t caller, NativeUpdateIsAdmin isAdmin) {
+    if ((st->st_mode & S_IWOTH) || ((st->st_mode & S_IWGRP) && st->st_gid != 0 && st->st_gid != 80)) return NO;
+    return st->st_uid == 0 || st->st_uid == caller || isAdmin(st->st_uid);
 }
 
-static inline NativeUpdatePathTrust NativeUpdateLaunchPathTrust(NSString *path, uid_t caller, NativeUpdateIsAdmin isAdmin) {
-    if (!path.isAbsolutePath) return NativeUpdateUnsafePath;
-    NativeUpdatePathTrust trust = NativeUpdateDirectLaunch;
+static inline BOOL NativeUpdateLaunchPathTrusted(NSString *path, uid_t caller, NativeUpdateIsAdmin isAdmin) {
+    if (!path.isAbsolutePath) return NO;
     for (NSString *part = path; ; part = part.stringByDeletingLastPathComponent) {
         int fd = open(part.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY);
-        if (fd < 0) return NativeUpdateUnsafePath;
+        if (fd < 0) return NO;
         struct stat st;
-        NativeUpdatePathTrust component = fstat(fd, &st) ? NativeUpdateUnsafePath : NativeUpdateComponentTrust(&st, caller, isAdmin);
+        BOOL trusted = !fstat(fd, &st) && NativeUpdateComponentTrusted(&st, caller, isAdmin);
         acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
-        if (!acl && errno != ENOENT) component = NativeUpdateUnsafePath;
+        if (!acl && errno != ENOENT) trusted = NO;
         if (acl) {
             acl_entry_t entry;
             for (int n = ACL_FIRST_ENTRY; !acl_get_entry(acl, n, &entry); n = ACL_NEXT_ENTRY) {
-                if (NativeUpdateACLCanWrite(entry)) { component = NativeUpdateUnsafePath; break; }
+                if (NativeUpdateACLCanWrite(entry)) { trusted = NO; break; }
             }
             acl_free(acl);
         }
         close(fd);
-        if (component == NativeUpdateUnsafePath) return component;
-        if (component == NativeUpdateNeedsProtectedHelper) trust = component;
-        if ([part isEqual:@"/"]) return trust;
-        if (part.length <= 1) return NativeUpdateUnsafePath;
+        if (!trusted) return NO;
+        if ([part isEqual:@"/"]) return YES;
+        if (part.length <= 1) return NO;
     }
 }
 
@@ -100,6 +95,6 @@ static inline NativeUpdateMode NativeUpdateModeForBundle(NSString *path) {
         strcmp(canonical, path.fileSystemRepresentation) || stat("/private/var", &data) ||
         installed.st_dev != data.st_dev || statfs(canonical, &volume) || (volume.f_flags & MNT_RDONLY)) return NativeUpdateReadOnly;
     NSString *helper = [path stringByAppendingPathComponent:@"Contents/Helpers/native-update"];
-    if (NativeUpdateLaunchPathTrust(helper, getuid(), NativeUpdateAdminOwner) != NativeUpdateDirectLaunch) return NativeUpdateReadOnly;
+    if (!NativeUpdateLaunchPathTrusted(helper, getuid(), NativeUpdateAdminOwner)) return NativeUpdateReadOnly;
     return NativeUpdateSignedHelper(path, helper) ? NativeUpdateAuthorized : NativeUpdateReadOnly;
 }

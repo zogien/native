@@ -18,21 +18,32 @@ static BOOL localTestIdentity(NSString *installed, NSString *candidate) {
 }
 
 static BOOL fixtureAdmin(uid_t uid) { return uid == 501; }
+static BOOL noAdmin(uid_t uid) { (void)uid; return NO; }
 
 static void checkOwnershipPolicy(void) {
     const uid_t caller = 502;
     struct stat st = {.st_uid = caller, .st_gid = 20, .st_mode = 0755};
-    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateNeedsProtectedHelper);
+    assert(NativeUpdateComponentTrusted(&st, caller, fixtureAdmin)); // the requesting user's own install
     st.st_uid = 503;
-    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateUnsafePath);
+    assert(!NativeUpdateComponentTrusted(&st, caller, fixtureAdmin)); // another standard account
     st.st_uid = 501;
-    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateDirectLaunch);
+    assert(NativeUpdateComponentTrusted(&st, caller, fixtureAdmin));
     st.st_mode = 0775;
-    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateUnsafePath); // writable staff
+    assert(!NativeUpdateComponentTrusted(&st, caller, fixtureAdmin)); // writable by staff
     st.st_gid = 80;
-    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateDirectLaunch); // writable admin
+    assert(NativeUpdateComponentTrusted(&st, caller, fixtureAdmin)); // writable by admin
     st.st_mode = 0777;
-    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateUnsafePath); // writable by everyone
+    assert(!NativeUpdateComponentTrusted(&st, caller, fixtureAdmin)); // writable by everyone
+}
+
+// A standard user's own Finder install: the user owns the bundle and the
+// folders above it up to a root-owned ancestor, and cannot write the parent.
+static void checkCallerOwnedInstall(NSString *app, BOOL distribution) {
+    NSString *helper = [app stringByAppendingPathComponent:@"Contents/Helpers/native-update"];
+    assert(access(app.stringByDeletingLastPathComponent.fileSystemRepresentation, W_OK));
+    assert(NativeUpdateLaunchPathTrusted(helper, getuid(), noAdmin));
+    assert(!NativeUpdateLaunchPathTrusted(helper, getuid() + 1, noAdmin)); // requested by another standard account
+    if (distribution) assert(NativeUpdateModeForBundle(app) == NativeUpdateAuthorized);
 }
 
 static void checkSessionFiles(NSString *base, NSString *source, uint64_t size) {
@@ -65,6 +76,10 @@ static void checkSessionFiles(NSString *base, NSString *source, uint64_t size) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--check-caller-owned") == 0) {
+        @autoreleasepool { checkCallerOwnedInstall(@(argv[2]), strcmp(argv[3], "-") != 0); }
+        return 0;
+    }
     if (argc == 4 && strcmp(argv[1], "--check-ineligible") == 0) {
         @autoreleasepool {
             NSString *app = @(argv[3]), *helper = [app stringByAppendingPathComponent:@"Contents/Helpers/native-update"];
@@ -100,8 +115,8 @@ int main(int argc, char **argv) {
         assert(NativeUpdateModeForBundle(@"/tmp/AppTranslocation/example.app") == NativeUpdateReadOnly);
         assert(NativeUpdateModeForBundle([base stringByAppendingPathComponent:@"Missing.app"]) == NativeUpdateReadOnly);
         checkOwnershipPolicy();
-        assert(NativeUpdateLaunchPathTrust(helper, getuid(), fixtureAdmin) == NativeUpdateUnsafePath); // fixture under world-writable /private/tmp
-        assert(NativeUpdateLaunchPathTrust(@"/bin/ls", getuid(), NativeUpdateAdminOwner) == NativeUpdateDirectLaunch);
+        assert(!NativeUpdateLaunchPathTrusted(helper, getuid(), fixtureAdmin)); // fixture under world-writable /private/tmp
+        assert(NativeUpdateLaunchPathTrusted(@"/bin/ls", getuid(), NativeUpdateAdminOwner));
         assert(!NativeUpdateDeveloperID(NULL));
         if (![NSFileManager.defaultManager fileExistsAtPath:@"/System/Applications/Calculator.app"])
             assert(NativeUpdateModeForBundle(@"/System/Library/CoreServices/Finder.app") == NativeUpdateReadOnly);
@@ -110,7 +125,7 @@ int main(int argc, char **argv) {
         checkSessionFiles(base, archive, size);
         assert(NativeUpdateSignedHelper(target, helper) == distribution);
         assert(!NativeUpdateSignedHelper(target, [target stringByAppendingPathComponent:@"absent"]));
-        assert(NativeUpdateLaunchPathTrust(@"relative", getuid(), fixtureAdmin) == NativeUpdateUnsafePath);
+        assert(!NativeUpdateLaunchPathTrusted(@"relative", getuid(), fixtureAdmin));
         assert(!chmod(target.fileSystemRepresentation, 0555));
         assert(NativeUpdateModeForBundle(target) == NativeUpdateReadOnly);
         assert(!chmod(target.fileSystemRepresentation, 0755));

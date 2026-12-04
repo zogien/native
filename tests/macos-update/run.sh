@@ -2,7 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d /private/tmp/native-update-test.XXXXXXXX)
-trap 'rm -rf "$tmp"' EXIT
+# /private/tmp is world-writable, so a caller-owned install is staged under $HOME.
+home=$(mktemp -d "$HOME/.native-update-test.XXXXXXXX")
+trap 'chmod 700 "$home" 2>/dev/null || true; rm -rf "$tmp" "$home"' EXIT
 identity=${NATIVE_TEST_DEVELOPER_ID:--}
 xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Security src/platform/macos/update/helper.m -o "$tmp/native-update"
 xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Security tests/macos-update/install.m -o "$tmp/test"
@@ -23,6 +25,10 @@ int main(void) { pause(); return 0; }' | xcrun clang -x c - -o "$app/Contents/Ma
     codesign --force --sign "$identity" --identifier dev.native-sdk.update-test.native-update --options runtime "$app/Contents/Helpers/native-update"
     codesign --force --sign "$identity" --options runtime "$app"
 done
+ditto "$tmp/Installed.app" "$home/Installed.app"
+chmod 555 "$home"
+"$tmp/test" --check-caller-owned "$home/Installed.app" "$identity"
+chmod 700 "$home"
 ditto -c -k --keepParent "$tmp/Candidate.app" "$tmp/release.zip"
 digest=$(shasum -a 256 "$tmp/release.zip")
 "$tmp/test" "$tmp" "$(stat -f %z "$tmp/release.zip")" "${digest%% *}" "$identity"
