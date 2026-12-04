@@ -434,21 +434,20 @@ fn packageUpdateHelper(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(allocator);
     try args.appendSlice(allocator, &.{ "/usr/bin/xcrun", "clang", "-Os", "-fobjc-arc", "-mmacosx-version-min=11.0", "-framework", "Foundation", "-framework", "Security" });
-    if (options.binary_path) |binary| {
-        const archs = try std.process.run(allocator, io, .{ .argv = &.{ "/usr/bin/lipo", "-archs", binary } });
-        defer allocator.free(archs.stdout);
-        defer allocator.free(archs.stderr);
-        if (archs.term != .exited or archs.term.exited != 0) return error.InvalidMacosBinary;
-        var names = std.mem.tokenizeAny(u8, archs.stdout, " \r\n\t");
-        const arch_start = args.items.len;
-        while (names.next()) |arch| {
-            if (std.mem.eql(u8, arch, "arm64")) {
-                try args.appendSlice(allocator, &.{ "-arch", "arm64" });
-            } else if (std.mem.eql(u8, arch, "x86_64")) {
-                try args.appendSlice(allocator, &.{ "-arch", "x86_64" });
-            } else return error.UnsupportedMacosArchitecture;
-        }
-        if (arch_start == args.items.len) return error.InvalidMacosBinary;
+    const slices = if (options.binary_path) |binary|
+        try std.process.run(allocator, io, .{ .argv = &.{ "/usr/bin/lipo", "-archs", binary } })
+    else
+        null;
+    defer if (slices) |result| {
+        allocator.free(result.stdout);
+        allocator.free(result.stderr);
+    };
+    if (slices) |result| {
+        if (result.term != .exited or result.term.exited != 0) return error.InvalidMacosBinary;
+        var names = std.mem.tokenizeAny(u8, result.stdout, " \r\n\t");
+        const first = args.items.len;
+        while (names.next()) |arch| try args.appendSlice(allocator, &.{ "-arch", arch });
+        if (args.items.len == first) return error.InvalidMacosBinary;
     }
     try args.appendSlice(allocator, &.{ source, "-o", output });
     if (!runArchiveCommand(io, args.items, null)) return error.UpdateHelperBuildFailed;
