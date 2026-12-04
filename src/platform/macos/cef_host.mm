@@ -3594,14 +3594,6 @@ int native_sdk_appkit_decode_image(const uint8_t *bytes, size_t bytes_len, uint8
     }
 }
 
-size_t native_sdk_appkit_clipboard_read(native_sdk_appkit_host_t *host, char *buffer, size_t buffer_len) {
-    return native_sdk_appkit_clipboard_read_data(host, "text/plain", strlen("text/plain"), buffer, buffer_len);
-}
-
-void native_sdk_appkit_clipboard_write(native_sdk_appkit_host_t *host, const char *text, size_t text_len) {
-    (void)native_sdk_appkit_clipboard_write_data(host, "text/plain", strlen("text/plain"), text, text_len);
-}
-
 size_t native_sdk_appkit_clipboard_read_data(native_sdk_appkit_host_t *host, const char *mime_type, size_t mime_type_len, char *buffer, size_t buffer_len) {
     (void)host;
     NSString *type = NativeSdkPasteboardTypeForMime(mime_type, mime_type_len);
@@ -3620,6 +3612,9 @@ size_t native_sdk_appkit_clipboard_read_data(native_sdk_appkit_host_t *host, con
     return count;
 }
 
+// 1 when written, 0 for a type this host does not take, -1 when the
+// pasteboard refused the write. Reads have no failure to report: the
+// pasteboard answers nil both for an absent type and a failed read.
 int native_sdk_appkit_clipboard_write_data(native_sdk_appkit_host_t *host, const char *mime_type, size_t mime_type_len, const char *bytes, size_t bytes_len) {
     (void)host;
     NSString *type = NativeSdkPasteboardTypeForMime(mime_type, mime_type_len);
@@ -3628,10 +3623,10 @@ int native_sdk_appkit_clipboard_write_data(native_sdk_appkit_host_t *host, const
     [pasteboard clearContents];
     if ([type isEqualToString:NSPasteboardTypeString] || [type isEqualToString:NSPasteboardTypeHTML]) {
         NSString *value = [[NSString alloc] initWithBytes:bytes length:bytes_len encoding:NSUTF8StringEncoding] ?: @"";
-        return [pasteboard setString:value forType:type] ? 1 : 0;
+        return [pasteboard setString:value forType:type] ? 1 : -1;
     }
     NSData *data = [NSData dataWithBytes:bytes length:bytes_len];
-    return [pasteboard setData:data forType:type] ? 1 : 0;
+    return [pasteboard setData:data forType:type] ? 1 : -1;
 }
 
 int native_sdk_appkit_notifications_available(void) {

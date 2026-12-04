@@ -232,8 +232,6 @@ extern fn native_sdk_windows_set_credential(host: *WindowsHost, service: [*]cons
 extern fn native_sdk_windows_get_credential(host: *WindowsHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_windows_delete_credential(host: *WindowsHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize) c_int;
 extern fn native_sdk_windows_format_local_time(host: *WindowsHost, timestamp_ms: i64, style: c_int, buffer: [*]u8, buffer_len: usize) usize;
-extern fn native_sdk_windows_clipboard_read(host: *WindowsHost, buffer: [*]u8, buffer_len: usize) usize;
-extern fn native_sdk_windows_clipboard_write(host: *WindowsHost, text: [*]const u8, text_len: usize) void;
 extern fn native_sdk_windows_clipboard_read_data(host: *WindowsHost, mime_type: [*]const u8, mime_type_len: usize, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_windows_clipboard_write_data(host: *WindowsHost, mime_type: [*]const u8, mime_type_len: usize, bytes: [*]const u8, bytes_len: usize) c_int;
 extern fn native_sdk_windows_audio_load(host: *WindowsHost, path: [*]const u8, path_len: usize) c_int;
@@ -901,27 +899,21 @@ fn windowsBridgeCallback(context: ?*anyopaque, window_id: u64, webview_label: [*
 }
 
 fn readClipboard(context: ?*anyopaque, buffer: []u8) anyerror![]const u8 {
-    const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
-    const len = native_sdk_windows_clipboard_read(self.host, buffer.ptr, buffer.len);
-    if (len > buffer.len) return error.NoSpaceLeft;
-    return buffer[0..len];
+    return readClipboardData(context, "text/plain", buffer);
 }
 
 fn writeClipboard(context: ?*anyopaque, text: []const u8) anyerror!void {
-    const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
-    native_sdk_windows_clipboard_write(self.host, text.ptr, text.len);
+    return writeClipboardData(context, .{ .mime_type = "text/plain", .bytes = text });
 }
 
 fn readClipboardData(context: ?*anyopaque, mime_type: []const u8, buffer: []u8) anyerror![]const u8 {
     const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
-    const len = native_sdk_windows_clipboard_read_data(self.host, mime_type.ptr, mime_type.len, buffer.ptr, buffer.len);
-    if (len > buffer.len) return error.NoSpaceLeft;
-    return buffer[0..len];
+    return platform_mod.clipboardReadResult(native_sdk_windows_clipboard_read_data(self.host, mime_type.ptr, mime_type.len, buffer.ptr, buffer.len), buffer);
 }
 
 fn writeClipboardData(context: ?*anyopaque, data: platform_mod.ClipboardData) anyerror!void {
     const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
-    if (native_sdk_windows_clipboard_write_data(self.host, data.mime_type.ptr, data.mime_type.len, data.bytes.ptr, data.bytes.len) == 0) return error.UnsupportedService;
+    return platform_mod.clipboardWriteResult(native_sdk_windows_clipboard_write_data(self.host, data.mime_type.ptr, data.mime_type.len, data.bytes.ptr, data.bytes.len));
 }
 
 fn loadWebView(context: ?*anyopaque, source: platform_mod.WebViewSource) anyerror!void {
@@ -2512,7 +2504,7 @@ test "windows local time conversion applies the timestamp's dynamic daylight rul
     const host_source = @embedFile("webview2_host.cpp");
     const format_at = std.mem.indexOf(u8, host_source, "size_t native_sdk_windows_format_local_time(") orelse return error.TestExpectedEqual;
     const format_tail = host_source[format_at..];
-    const format_end = std.mem.indexOf(u8, format_tail, "size_t native_sdk_windows_clipboard_read(") orelse return error.TestExpectedEqual;
+    const format_end = std.mem.indexOf(u8, format_tail, "size_t native_sdk_windows_clipboard_read_data(") orelse return error.TestExpectedEqual;
     const format_source = format_tail[0..format_end];
     const utc_at = std.mem.indexOf(u8, format_source, "FileTimeToSystemTime(&utc, &utc_system_time)") orelse return error.TestExpectedEqual;
     const local_at = std.mem.indexOf(u8, format_source, "SystemTimeToTzSpecificLocalTimeEx(nullptr, &utc_system_time, &system_time)") orelse return error.TestExpectedEqual;

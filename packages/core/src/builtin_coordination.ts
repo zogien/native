@@ -93,6 +93,7 @@ const NSC_BUILTIN_ERRORS: nscContracts.Immutable<NscBuiltinError[]> = [
   {"name": "NotificationFieldTooLarge", "code": 0, "message": "Notification field is too large"},
   {"name": "InvalidClipboardOptions", "code": 0, "message": "Clipboard options are invalid"},
   {"name": "ClipboardFieldTooLarge", "code": 0, "message": "Clipboard field is too large"},
+  {"name": "ClipboardUnavailable", "code": 5, "message": "System clipboard is unavailable"},
   {"name": "InvalidCredentialOptions", "code": 0, "message": "Credential options are invalid"},
   {"name": "CredentialFieldTooLarge", "code": 0, "message": "Credential field is too large"},
   {"name": "CredentialNotFound", "code": 5, "message": "Credential was not found"},

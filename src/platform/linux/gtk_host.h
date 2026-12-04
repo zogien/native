@@ -347,8 +347,12 @@ int native_sdk_gtk_audio_pause(native_sdk_gtk_host_t *host);
 int native_sdk_gtk_audio_stop(native_sdk_gtk_host_t *host);
 int native_sdk_gtk_audio_seek(native_sdk_gtk_host_t *host, uint64_t position_ms);
 int native_sdk_gtk_audio_set_volume(native_sdk_gtk_host_t *host, double volume);
-size_t native_sdk_gtk_clipboard_read(native_sdk_gtk_host_t *host, char *buffer, size_t buffer_len);
-void native_sdk_gtk_clipboard_write(native_sdk_gtk_host_t *host, const char *text, size_t text_len);
+/* A clipboard read returns the content's length (past buffer_len when it
+ * does not fit), 0 when the clipboard holds nothing in the type, or
+ * NATIVE_SDK_CLIPBOARD_READ_FAILED when the transfer failed. A write
+ * returns 1 when written, 0 for invalid arguments, -1 when the clipboard
+ * could not be written. */
+#define NATIVE_SDK_CLIPBOARD_READ_FAILED ((size_t)-1)
 size_t native_sdk_gtk_clipboard_read_data(native_sdk_gtk_host_t *host, const char *mime_type, size_t mime_type_len, char *buffer, size_t buffer_len);
 int native_sdk_gtk_clipboard_write_data(native_sdk_gtk_host_t *host, const char *mime_type, size_t mime_type_len, const char *bytes, size_t bytes_len);
 native_sdk_gtk_open_dialog_result_t native_sdk_gtk_show_open_dialog(native_sdk_gtk_host_t *host, const native_sdk_gtk_open_dialog_opts_t *opts, char *buffer, size_t buffer_len);

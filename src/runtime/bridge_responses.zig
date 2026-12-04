@@ -333,6 +333,7 @@ pub fn builtinBridgeErrorMessage(err: anyerror) []const u8 {
         error.NotificationFieldTooLarge => "Notification field is too large",
         error.InvalidClipboardOptions => "Clipboard options are invalid",
         error.ClipboardFieldTooLarge => "Clipboard field is too large",
+        error.ClipboardUnavailable => "System clipboard is unavailable",
         error.InvalidCredentialOptions => "Credential options are invalid",
         error.CredentialFieldTooLarge => "Credential field is too large",
         error.CredentialNotFound => "Credential was not found",

@@ -284,7 +284,6 @@ extern fn native_sdk_appkit_navigate_webview(host: *AppKitHost, window_id: u64, 
 extern fn native_sdk_appkit_set_webview_zoom(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, zoom: f64) c_int;
 extern fn native_sdk_appkit_set_webview_layer(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, layer: c_int) c_int;
 extern fn native_sdk_appkit_close_webview(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize) c_int;
-extern fn native_sdk_appkit_clipboard_read(host: *AppKitHost, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_appkit_measure_text(font_id: u64, size: f64, text: [*]const u8, text_len: usize) f64;
 extern fn native_sdk_appkit_measure_text_advances(font_id: u64, size: f64, text: [*]const u8, text_len: usize, advances: [*]f32) c_int;
 extern fn native_sdk_appkit_measure_text_ink(font_id: u64, size: f64, text: [*]const u8, text_len: usize, min_x: *f64, max_x: *f64, min_y: *f64, max_y: *f64) c_int;
@@ -292,7 +291,6 @@ extern fn native_sdk_appkit_register_font(font_id: u64, bytes: [*]const u8, byte
 extern fn native_sdk_appkit_unregister_font(font_id: u64, token: u64) c_int;
 extern fn native_sdk_appkit_register_bundled_fonts() void;
 extern fn native_sdk_appkit_decode_image(bytes: [*]const u8, bytes_len: usize, pixels: [*]u8, pixels_len: usize, max_pixels: usize, out_width: *usize, out_height: *usize) c_int;
-extern fn native_sdk_appkit_clipboard_write(host: *AppKitHost, text: [*]const u8, text_len: usize) void;
 extern fn native_sdk_appkit_clipboard_read_data(host: *AppKitHost, mime_type: [*]const u8, mime_type_len: usize, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_appkit_clipboard_write_data(host: *AppKitHost, mime_type: [*]const u8, mime_type_len: usize, bytes: [*]const u8, bytes_len: usize) c_int;
 extern fn native_sdk_appkit_notifications_available() c_int;
@@ -1299,10 +1297,7 @@ fn fileDropEventFromAppKitEvent(event: *const AppKitEvent, paths_buffer: [][]con
 }
 
 fn readClipboard(context: ?*anyopaque, buffer: []u8) anyerror![]const u8 {
-    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
-    const len = native_sdk_appkit_clipboard_read(self.host, buffer.ptr, buffer.len);
-    if (len > buffer.len) return error.NoSpaceLeft;
-    return buffer[0..len];
+    return readClipboardData(context, "text/plain", buffer);
 }
 
 /// CoreText-backed text measurement matching `NativeSdkPacketDrawText`'s
@@ -1455,20 +1450,17 @@ test "mac image decoder keeps ImageIO thumbnail rounding inside the pixel cap" {
 }
 
 fn writeClipboard(context: ?*anyopaque, text: []const u8) anyerror!void {
-    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
-    native_sdk_appkit_clipboard_write(self.host, text.ptr, text.len);
+    return writeClipboardData(context, .{ .mime_type = "text/plain", .bytes = text });
 }
 
 fn readClipboardData(context: ?*anyopaque, mime_type: []const u8, buffer: []u8) anyerror![]const u8 {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
-    const len = native_sdk_appkit_clipboard_read_data(self.host, mime_type.ptr, mime_type.len, buffer.ptr, buffer.len);
-    if (len > buffer.len) return error.NoSpaceLeft;
-    return buffer[0..len];
+    return platform_mod.clipboardReadResult(native_sdk_appkit_clipboard_read_data(self.host, mime_type.ptr, mime_type.len, buffer.ptr, buffer.len), buffer);
 }
 
 fn writeClipboardData(context: ?*anyopaque, data: platform_mod.ClipboardData) anyerror!void {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
-    if (native_sdk_appkit_clipboard_write_data(self.host, data.mime_type.ptr, data.mime_type.len, data.bytes.ptr, data.bytes.len) == 0) return error.UnsupportedService;
+    return platform_mod.clipboardWriteResult(native_sdk_appkit_clipboard_write_data(self.host, data.mime_type.ptr, data.mime_type.len, data.bytes.ptr, data.bytes.len));
 }
 
 fn loadWebView(context: ?*anyopaque, source: platform_mod.WebViewSource) anyerror!void {

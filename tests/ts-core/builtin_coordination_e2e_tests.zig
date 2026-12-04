@@ -95,6 +95,7 @@ test "compiled builtin coordination preserves every native error code and comple
         error.NotificationFieldTooLarge,
         error.InvalidClipboardOptions,
         error.ClipboardFieldTooLarge,
+        error.ClipboardUnavailable,
         error.InvalidCredentialOptions,
         error.CredentialFieldTooLarge,
         error.CredentialNotFound,

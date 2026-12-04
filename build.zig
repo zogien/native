@@ -315,6 +315,22 @@ pub fn build(b: *std.Build) void {
         // no cache inputs: always run it.
         open_path_run.has_side_effects = true;
         b.step("test-linux-open-path", "Verify the GTK host's open-path and default-app answers without launching apps").dependOn(&open_path_run.step);
+
+        // The clipboard against the same production host (see
+        // src/platform/linux/clipboard_test.c): an unowned clipboard and a
+        // missing type are empty reads, not failed ones, and written text
+        // and data read back. It needs a display, so it is its own step
+        // (CI runs it under Xvfb).
+        const clipboard_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+        clipboard_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/clipboard_test.c"), .flags = &.{"-DNATIVE_SDK_ALLOW_WEBKITGTK_STUB"} });
+        clipboard_mod.linkSystemLibrary("gtk4", .{});
+        clipboard_mod.linkSystemLibrary("dl", .{});
+        const clipboard_test = b.addExecutable(.{ .name = "linux-clipboard-test", .root_module = clipboard_mod });
+        const clipboard_run = b.addRunArtifact(clipboard_test);
+        clipboard_run.expectExitCode(0);
+        // The outcome depends on the display, which is no cache input.
+        clipboard_run.has_side_effects = true;
+        b.step("test-linux-clipboard", "Verify the GTK host's clipboard reads tell empty from failed (needs a display)").dependOn(&clipboard_run.step);
     }
     const spectrum_bins_test_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc", "-cflags", "-std=c11", "-Wall", "-Wextra", "-Werror", "--" });
     spectrum_bins_test_run.addFileArg(b.path("src/platform/macos/spectrum_bins_test.c"));
@@ -879,6 +895,16 @@ pub fn build(b: *std.Build) void {
         const open_path_run = windowsHostHarnessRun(b, open_path_test, loop_target);
         b.step("test-windows-open-path", "Verify the Windows host's open-path and default-app answers without launching apps").dependOn(&open_path_run.step);
         test_step.dependOn(&open_path_run.step);
+
+        // The clipboard against the same production host, held open by
+        // another thread the way other programs hold it (see
+        // src/platform/windows/clipboard_test.cpp): brief holds are waited
+        // out, and longer ones fail reads and writes instead of reporting
+        // empty text or success. It replaces the desktop's clipboard, so
+        // it stays out of `test`; CI runs the step itself.
+        const clipboard_test = windowsHostHarness(b, "windows-clipboard-test", "src/platform/windows/clipboard_test.cpp", loop_target, optimize);
+        const clipboard_run = windowsHostHarnessRun(b, clipboard_test, loop_target);
+        b.step("test-windows-clipboard", "Verify the Windows host's clipboard retries and failure reports (replaces the clipboard)").dependOn(&clipboard_run.step);
 
         // The same harnesses built for the host architecture's MSVC ABI in
         // Debug, the build an MSVC app's `native dev` runs. Under that ABI

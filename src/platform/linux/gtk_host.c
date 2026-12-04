@@ -6971,12 +6971,26 @@ int native_sdk_gtk_audio_set_volume(native_sdk_gtk_host_t *host, double volume) 
 typedef struct native_sdk_clipboard_read_state {
     GMainLoop *loop;
     char *text;
+    gboolean failed;
 } native_sdk_clipboard_read_state_t;
 
 typedef struct native_sdk_clipboard_data_read_state {
     GMainLoop *loop;
     GBytes *bytes;
+    gboolean failed;
 } native_sdk_clipboard_data_read_state_t;
+
+/* GDK reports a clipboard with nothing in the requested type, empty or
+ * unowned included, as G_IO_ERROR_NOT_SUPPORTED or G_IO_ERROR_NOT_FOUND,
+ * depending on the backend: both are empty reads. On X11 an owner that
+ * lists a type but refuses to convert it also answers NOT_FOUND, so it
+ * reads empty too. Any other error is a transfer that failed, such as an
+ * owner that quit mid-read. */
+static gboolean native_sdk_clipboard_read_error_failed(const GError *error) {
+    return error &&
+        !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED) &&
+        !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+}
 
 static gboolean native_sdk_clipboard_is_plain_text(const char *mime_type, size_t mime_type_len) {
     return (mime_type_len == 4 && g_ascii_strncasecmp(mime_type, "text", 4) == 0) ||
@@ -6994,64 +7008,67 @@ static void native_sdk_clipboard_read_done(GObject *source, GAsyncResult *result
     native_sdk_clipboard_read_state_t *state = data;
     GError *error = NULL;
     state->text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), result, &error);
+    state->failed = native_sdk_clipboard_read_error_failed(error);
     if (error) g_error_free(error);
+    g_main_loop_quit(state->loop);
+}
+
+static void native_sdk_clipboard_data_splice_done(GObject *source, GAsyncResult *result, gpointer data) {
+    native_sdk_clipboard_data_read_state_t *state = data;
+    GError *error = NULL;
+    if (g_output_stream_splice_finish(G_OUTPUT_STREAM(source), result, &error) < 0) {
+        /* The owner offered the type but the transfer broke. */
+        state->failed = TRUE;
+        g_error_free(error);
+    } else {
+        state->bytes = g_memory_output_stream_steal_as_bytes(G_MEMORY_OUTPUT_STREAM(source));
+    }
+    g_object_unref(source);
     g_main_loop_quit(state->loop);
 }
 
 static void native_sdk_clipboard_data_read_done(GObject *source, GAsyncResult *result, gpointer data) {
     native_sdk_clipboard_data_read_state_t *state = data;
     GError *error = NULL;
-    const char *out_mime_type = NULL;
-    GInputStream *stream = gdk_clipboard_read_finish(GDK_CLIPBOARD(source), result, &out_mime_type, &error);
-    (void)out_mime_type;
-    if (stream) {
-        GByteArray *array = g_byte_array_new();
-        char chunk[4096];
-        while (!error) {
-            gssize count = g_input_stream_read(stream, chunk, sizeof(chunk), NULL, &error);
-            if (count <= 0) break;
-            g_byte_array_append(array, (const guint8 *)chunk, (guint)count);
-        }
-        if (!error) {
-            state->bytes = g_byte_array_free_to_bytes(array);
-        } else {
-            g_byte_array_unref(array);
-        }
-        g_object_unref(stream);
+    GInputStream *stream = gdk_clipboard_read_finish(GDK_CLIPBOARD(source), result, NULL, &error);
+    if (!stream) {
+        state->failed = native_sdk_clipboard_read_error_failed(error);
+        if (error) g_error_free(error);
+        g_main_loop_quit(state->loop);
+        return;
     }
-    if (error) g_error_free(error);
-    g_main_loop_quit(state->loop);
-}
-
-size_t native_sdk_gtk_clipboard_read(native_sdk_gtk_host_t *host, char *buffer, size_t buffer_len) {
-    return native_sdk_gtk_clipboard_read_data(host, "text/plain", strlen("text/plain"), buffer, buffer_len);
-}
-
-void native_sdk_gtk_clipboard_write(native_sdk_gtk_host_t *host, const char *text, size_t text_len) {
-    (void)native_sdk_gtk_clipboard_write_data(host, "text/plain", strlen("text/plain"), text, text_len);
+    /* Collect the stream asynchronously. When this process owns the
+     * clipboard, GDK writes the content into the stream from this same
+     * main loop, so a blocking read here would wait forever. */
+    GOutputStream *memory = g_memory_output_stream_new_resizable();
+    g_output_stream_splice_async(memory, stream,
+        G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE | G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
+        G_PRIORITY_DEFAULT, NULL, native_sdk_clipboard_data_splice_done, state);
+    g_object_unref(stream);
 }
 
 size_t native_sdk_gtk_clipboard_read_data(native_sdk_gtk_host_t *host, const char *mime_type, size_t mime_type_len, char *buffer, size_t buffer_len) {
     (void)host;
     if (!mime_type || mime_type_len == 0 || !buffer || buffer_len == 0) return 0;
     GdkDisplay *display = gdk_display_get_default();
-    if (!display) return 0;
+    if (!display) return NATIVE_SDK_CLIPBOARD_READ_FAILED;
     GdkClipboard *clipboard = gdk_display_get_clipboard(display);
-    if (!clipboard) return 0;
+    if (!clipboard) return NATIVE_SDK_CLIPBOARD_READ_FAILED;
     if (!native_sdk_clipboard_is_plain_text(mime_type, mime_type_len)) {
         char *mime = native_sdk_strndup(mime_type, mime_type_len);
-        if (!mime) return 0;
+        if (!mime) return NATIVE_SDK_CLIPBOARD_READ_FAILED;
         const char *mime_types[] = { mime, NULL };
         native_sdk_clipboard_data_read_state_t data_state = {0};
         data_state.loop = g_main_loop_new(NULL, FALSE);
         if (!data_state.loop) {
             free(mime);
-            return 0;
+            return NATIVE_SDK_CLIPBOARD_READ_FAILED;
         }
         gdk_clipboard_read_async(clipboard, mime_types, G_PRIORITY_DEFAULT, NULL, native_sdk_clipboard_data_read_done, &data_state);
         g_main_loop_run(data_state.loop);
         g_main_loop_unref(data_state.loop);
         free(mime);
+        if (data_state.failed) return NATIVE_SDK_CLIPBOARD_READ_FAILED;
         if (!data_state.bytes) return 0;
         gsize len = 0;
         const void *data = g_bytes_get_data(data_state.bytes, &len);
@@ -7062,10 +7079,11 @@ size_t native_sdk_gtk_clipboard_read_data(native_sdk_gtk_host_t *host, const cha
 
     native_sdk_clipboard_read_state_t state = {0};
     state.loop = g_main_loop_new(NULL, FALSE);
-    if (!state.loop) return 0;
+    if (!state.loop) return NATIVE_SDK_CLIPBOARD_READ_FAILED;
     gdk_clipboard_read_text_async(clipboard, NULL, native_sdk_clipboard_read_done, &state);
     g_main_loop_run(state.loop);
     g_main_loop_unref(state.loop);
+    if (state.failed) return NATIVE_SDK_CLIPBOARD_READ_FAILED;
     if (!state.text) return 0;
     size_t len = strlen(state.text);
     size_t count = native_sdk_copy_bytes(buffer, buffer_len, state.text, len);
@@ -7077,19 +7095,24 @@ int native_sdk_gtk_clipboard_write_data(native_sdk_gtk_host_t *host, const char 
     (void)host;
     if (!mime_type || mime_type_len == 0 || (!bytes && bytes_len > 0)) return 0;
     GdkDisplay *display = gdk_display_get_default();
-    if (!display) return 0;
+    if (!display) return -1;
     GdkClipboard *clipboard = gdk_display_get_clipboard(display);
-    if (!clipboard) return 0;
+    if (!clipboard) return -1;
     if (native_sdk_clipboard_is_plain_text(mime_type, mime_type_len)) {
         char *copy = native_sdk_strndup(bytes, bytes_len);
-        if (!copy) return 0;
-        gdk_clipboard_set_text(clipboard, copy);
+        if (!copy) return -1;
+        /* What gdk_clipboard_set_text does, keeping the claim's result
+         * that it drops: X11 refuses a claim XSetSelectionOwner did not
+         * take. */
+        GdkContentProvider *text_provider = gdk_content_provider_new_typed(G_TYPE_STRING, copy);
         free(copy);
-        return 1;
+        gboolean claimed = text_provider ? gdk_clipboard_set_content(clipboard, text_provider) : FALSE;
+        if (text_provider) g_object_unref(text_provider);
+        return claimed ? 1 : -1;
     }
     char *mime = native_sdk_strndup(mime_type, mime_type_len);
     if (!mime) {
-        return 0;
+        return -1;
     }
     GBytes *data = g_bytes_new(bytes, bytes_len);
     GdkContentProvider *provider = gdk_content_provider_new_for_bytes(mime, data);
@@ -7097,7 +7120,7 @@ int native_sdk_gtk_clipboard_write_data(native_sdk_gtk_host_t *host, const char 
     if (provider) g_object_unref(provider);
     g_bytes_unref(data);
     free(mime);
-    return ok ? 1 : 0;
+    return ok ? 1 : -1;
 }
 
 typedef struct native_sdk_file_dialog_state {

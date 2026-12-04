@@ -983,6 +983,17 @@ test "file drop path splitter preserves embedded newlines" {
     try std.testing.expectEqualStrings("/tmp/two.txt", paths[1]);
 }
 
+test "host clipboard results keep a failed read apart from an empty one" {
+    var buffer: [4]u8 = "abcd".*;
+    try std.testing.expectEqualStrings("", try types.clipboardReadResult(0, &buffer));
+    try std.testing.expectEqualStrings("ab", try types.clipboardReadResult(2, &buffer));
+    try std.testing.expectError(error.NoSpaceLeft, types.clipboardReadResult(5, &buffer));
+    try std.testing.expectError(error.ClipboardUnavailable, types.clipboardReadResult(types.clipboard_read_failed, &buffer));
+    try types.clipboardWriteResult(1);
+    try std.testing.expectError(error.UnsupportedService, types.clipboardWriteResult(0));
+    try std.testing.expectError(error.ClipboardUnavailable, types.clipboardWriteResult(-1));
+}
+
 test "null platform records timer start, replace, and cancel" {
     var null_platform = NullPlatform.init(.{});
     const services = null_platform.platform().services;

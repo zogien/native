@@ -58,6 +58,7 @@ pub const Error = error{
     NotificationFieldTooLarge,
     InvalidClipboardOptions,
     ClipboardFieldTooLarge,
+    ClipboardUnavailable,
     InvalidCredentialOptions,
     CredentialFieldTooLarge,
     CredentialNotFound,
@@ -2780,6 +2781,31 @@ pub const ClipboardData = struct {
     mime_type: []const u8 = "text/plain",
     bytes: []const u8,
 };
+
+/// The length a desktop host's clipboard read returns when the clipboard
+/// could not be read at all: on Windows, another process held it open past
+/// the host's retries or its owner did not deliver a format it advertised;
+/// on GTK, a transfer broke. A length of 0 is an empty read, with nothing
+/// in the requested format.
+pub const clipboard_read_failed: usize = std.math.maxInt(usize);
+
+/// The bytes a host clipboard read left in `buffer`, from the length the
+/// host returned: the content's length, `clipboard_read_failed`, or a
+/// length past the buffer when the content does not fit.
+pub fn clipboardReadResult(len: usize, buffer: []u8) error{ ClipboardUnavailable, NoSpaceLeft }![]const u8 {
+    if (len == clipboard_read_failed) return error.ClipboardUnavailable;
+    if (len > buffer.len) return error.NoSpaceLeft;
+    return buffer[0..len];
+}
+
+/// A host clipboard write's status: 1 when written, 0 for a format or an
+/// argument the host does not take, and negative when the clipboard could
+/// not be written.
+pub fn clipboardWriteResult(status: c_int) error{ ClipboardUnavailable, UnsupportedService }!void {
+    if (status == 1) return;
+    if (status == 0) return error.UnsupportedService;
+    return error.ClipboardUnavailable;
+}
 
 pub const ColorScheme = enum {
     light,
