@@ -246,10 +246,6 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
             return error.MissingNotaryProfile;
         }
     }
-    if (options.metadata.updates.enabled() and options.target == .macos and options.web_engine == .chromium) {
-        std.debug.print("error: native updates currently require the system macOS host; package with --web-engine system or remove the updates block\n", .{});
-        return error.UnsupportedUpdateHost;
-    }
     if (options.target == .macos and options.archive) {
         manifest_tool.validateDmgPackageSettings(options.metadata) catch |err| {
             std.debug.print("error: app.zon dmg settings are invalid ({s})\n", .{@errorName(err)});

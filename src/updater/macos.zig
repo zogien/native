@@ -1,6 +1,6 @@
 //! The macOS half of the updater (engine.zig) for apps whose manifest sets
-//! `updates.mode` to `app`. The AppKit host does the Cocoa work
-//! (appkit_host.m, `native_sdk_macos_updates_*`): fetching through the
+//! `updates.mode` to `app`. Both macOS hosts share the Cocoa implementation
+//! (update/controller.m, `native_sdk_macos_updates_*`): fetching through the
 //! user's network settings, unpacking with ditto, checking the bundle and
 //! its signing team, and the helper that swaps the bundle once this
 //! process exits. This file checks the archive's signed size and SHA-256
@@ -30,7 +30,7 @@ extern fn native_sdk_macos_updates_submit(auth: *anyopaque) c_int;
 extern fn native_sdk_macos_updates_discard() void;
 extern fn native_sdk_macos_updates_install(bundle_id: [*]const u8, bundle_id_len: usize, from_version: [*]const u8, from_version_len: usize, relaunch: c_int) c_int;
 
-// Transfer results, as appkit_host.m numbers them.
+// Transfer results, as update/controller.m numbers them.
 const transfer_network = 1;
 const transfer_http_status = 2;
 const transfer_too_large = 3;

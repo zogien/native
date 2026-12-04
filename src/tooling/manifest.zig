@@ -634,10 +634,6 @@ pub fn validateFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) 
         return .{ .ok = false, .message = dmg_message };
     }
     const manifest_web_engine = parseWebEngine(metadata.web_engine) catch return .{ .ok = false, .message = "app manifest web engine is invalid" };
-    if (metadata.updates.enabled() and manifest_web_engine == .chromium) return .{
-        .ok = false,
-        .message = "native updates currently require web_engine = \"system\" on macOS; the Chromium host does not yet provide the updater UI/install lifecycle",
-    };
     const manifest_webview_layer = parseWebViewLayer(metadata.webview_layer) catch return .{ .ok = false, .message = "app manifest webview_layer is invalid - expected \"auto\", \"include\", or \"exclude\"" };
     if (!std.mem.eql(u8, metadata.core_compiler, "external")) {
         if (std.mem.eql(u8, metadata.core_compiler, "transpiler")) {

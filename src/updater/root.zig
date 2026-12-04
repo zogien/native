@@ -7,7 +7,7 @@ pub const engine = @import("engine.zig");
 /// The Windows backend for SDK-installed apps; analyzed only by Windows builds.
 pub const windows = @import("windows.zig");
 /// The macOS backend for app-driven updates; analyzed only by builds that
-/// link the AppKit host.
+/// link the shared Cocoa updater.
 pub const macos = @import("macos.zig");
 
 /// The desktop host a runner was built for.

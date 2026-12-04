@@ -993,6 +993,8 @@ pub fn build(b: *std.Build) void {
             probe_run.addArg("--");
             probe_run.addFileArg(b.path(b.fmt("src/platform/macos/{s}", .{probe.file})));
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.m"));
+            probe_run.addFileArg(b.path("src/platform/macos/update/controller.m"));
+            probe_run.addFileInput(b.path("src/platform/macos/update/controller.h"));
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
             probe_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
             probe_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
@@ -1019,6 +1021,8 @@ pub fn build(b: *std.Build) void {
         placement_run.addArg("--");
         placement_run.addFileArg(b.path("src/platform/macos/window_placement_test.m"));
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.m"));
+        placement_run.addFileArg(b.path("src/platform/macos/update/controller.m"));
+        placement_run.addFileInput(b.path("src/platform/macos/update/controller.h"));
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
         placement_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
         placement_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
@@ -2490,6 +2494,8 @@ pub fn build(b: *std.Build) void {
         const compile_accessibility = b.addSystemCommand(&.{ "xcrun", "clang", "-fobjc-arc", "-fno-sanitize=builtin", "-O2" });
         compile_accessibility.addFileArg(b.path("tests/platform/appkit_accessibility.m"));
         compile_accessibility.addFileArg(b.path("src/platform/macos/appkit_host.m"));
+        compile_accessibility.addFileArg(b.path("src/platform/macos/update/controller.m"));
+        compile_accessibility.addFileInput(b.path("src/platform/macos/update/controller.h"));
         for ([_][]const u8{ "AppKit", "AVFoundation", "ScreenCaptureKit", "MediaToolbox", "Accelerate", "Metal", "QuartzCore", "WebKit", "CoreFoundation", "CoreText", "CoreMedia", "CoreVideo", "ImageIO", "Security", "UniformTypeIdentifiers" }) |framework| {
             compile_accessibility.addArgs(&.{ "-framework", framework });
         }
@@ -2572,7 +2578,7 @@ pub fn build(b: *std.Build) void {
         // macOS (AppKit and CEF hosts): the main-queue hop, with the
         // pre-run-loop inline fallback the failed-START precedent needs.
         .{ .path = "src/platform/macos/appkit_host.m", .pattern = "if (!NSApp.running) {" },
-        .{ .path = "src/platform/macos/cef_host.mm", .pattern = "if (!NSApp.running) {" },
+        .{ .path = "src/platform/macos/cef_host.mm", .pattern = "if (!object.cefLoopRunning) {" },
         // Linux: the idle hop — the same seam the wake and
         // frame-request paths ride.
         .{ .path = "src/platform/linux/gtk_host.c", .pattern = "static gboolean native_sdk_stop_idle(gpointer data)" },
@@ -4454,7 +4460,7 @@ pub fn build(b: *std.Build) void {
     gpu_components_smoke_step.dependOn(&gpu_components_smoke_run.step);
 
     const webview_cef_smoke_step = b.step("test-webview-cef-smoke", "Run macOS Chromium WebView automation smoke test");
-    const webview_cef_smoke_build = b.addSystemCommand(&.{ "zig", "build", "-Dplatform=macos", "-Dweb-engine=chromium", b.fmt("-Dcef-dir={s}", .{exampleCefDir(b, cef_dir)}), "-Dautomation=true", "-Djs-bridge=true" });
+    const webview_cef_smoke_build = b.addSystemCommand(&.{ "zig", "build", "install", "prepare-cef-runtime", "-Dplatform=macos", "-Dweb-engine=chromium", b.fmt("-Dcef-dir={s}", .{exampleCefDir(b, cef_dir)}), "-Dautomation=true", "-Djs-bridge=true" });
     webview_cef_smoke_build.setCwd(b.path("examples/webview"));
     const webview_cef_smoke_run = b.addSystemCommand(&.{
         "sh", "-c",

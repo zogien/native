@@ -1089,7 +1089,7 @@ fn runLinux(app: native_sdk.App, options: RunOptions, init: std.process.Init) !v
 fn configureUpdates(app_info: *native_sdk.platform.AppInfo, environ_map: *std.process.Environ.Map) void {
     const host: native_sdk.updater.Host = comptime if (std.mem.eql(u8, build_options.platform, "windows"))
         .windows
-    else if (std.mem.eql(u8, build_options.platform, "macos") and std.mem.eql(u8, build_options.web_engine, "system"))
+    else if (std.mem.eql(u8, build_options.platform, "macos"))
         .macos_appkit
     else
         .other;
