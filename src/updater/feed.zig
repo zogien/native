@@ -15,7 +15,7 @@ pub const max_feed_url_bytes: usize = 4096;
 pub const max_public_keys: usize = 4;
 
 /// The release targets a feed may name, one per installable build.
-pub const targets = [_][]const u8{ "macos-aarch64", "macos-x86_64", "windows-x86_64", "windows-aarch64" };
+pub const targets = [_][]const u8{ "macos-aarch64", "macos-x86_64", "windows-x86_64", "windows-aarch64", "linux-x86_64", "linux-aarch64" };
 
 pub fn isTarget(value: []const u8) bool {
     for (targets) |target| {
@@ -36,6 +36,13 @@ pub fn currentTarget() ?[]const u8 {
         .windows => switch (builtin.cpu.arch) {
             .x86_64 => "windows-x86_64",
             .aarch64 => "windows-aarch64",
+            else => null,
+        },
+        // A Linux release is an AppImage; Android builds are Linux too
+        // but have no release format.
+        .linux => if (builtin.abi.isAndroid()) null else switch (builtin.cpu.arch) {
+            .x86_64 => "linux-x86_64",
+            .aarch64 => "linux-aarch64",
             else => null,
         },
         else => null,
@@ -434,7 +441,11 @@ test "feed URLs expand the target and installed version" {
     try std.testing.expectError(error.InvalidUpdateFeedUrl, expandFeedUrl(&buffer, "https://example.com/target}/feed.json", "macos-aarch64", "1.2.3"));
     try std.testing.expectError(error.InvalidUpdateFeedUrl, expandFeedUrl(&buffer, "https://{target}.example.com/feed.json", "macos-aarch64", "1.2.3"));
     try std.testing.expectError(error.InvalidUpdateFeedUrl, expandFeedUrl(&buffer, "http://example.com/{target}/feed.json", "macos-aarch64", "1.2.3"));
-    try std.testing.expectError(error.InvalidUpdateFeedUrl, expandFeedUrl(&buffer, "https://example.com/{target}/feed.json", "linux-x86_64", "1.2.3"));
+    try std.testing.expectEqualStrings(
+        "https://example.com/linux-aarch64/feed.json",
+        try expandFeedUrl(&buffer, "https://example.com/{target}/feed.json", "linux-aarch64", "1.2.3"),
+    );
+    try std.testing.expectError(error.InvalidUpdateFeedUrl, expandFeedUrl(&buffer, "https://example.com/{target}/feed.json", "freebsd-x86_64", "1.2.3"));
     try std.testing.expectError(error.InvalidVersion, expandFeedUrl(&buffer, "https://example.com/{target}/feed.json", "macos-aarch64", "1.02.3"));
     var small: [24]u8 = undefined;
     try std.testing.expectError(error.InvalidUpdateFeedUrl, expandFeedUrl(&small, "https://example.com/{target}/feed.json", "macos-aarch64", "1.2.3"));
@@ -442,11 +453,31 @@ test "feed URLs expand the target and installed version" {
 
 test "only builds with a release format have an update target" {
     const target = currentTarget();
-    if ((builtin.os.tag == .macos or builtin.os.tag == .windows) and (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64)) {
+    const desktop = builtin.os.tag == .macos or builtin.os.tag == .windows or (builtin.os.tag == .linux and !builtin.abi.isAndroid());
+    if (desktop and (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64)) {
         try std.testing.expect(isTarget(target.?));
+        try std.testing.expect(std.mem.startsWith(u8, target.?, @tagName(builtin.os.tag)));
     } else {
         try std.testing.expect(target == null);
     }
+}
+
+test "Linux releases name an AppImage target per architecture" {
+    try std.testing.expect(isTarget("linux-x86_64"));
+    try std.testing.expect(isTarget("linux-aarch64"));
+    try std.testing.expect(!isTarget("linux-arm"));
+    const allocator = std.testing.allocator;
+    const key_pair = try Ed25519.KeyPair.generateDeterministic([_]u8{0x44} ** Ed25519.KeyPair.seed_length);
+    var key_buffer: [44]u8 = undefined;
+    const payload =
+        \\{"bundle_id":"com.example.demo","version":"1.2.3","target":"linux-x86_64","archive_url":"https://example.com/demo-1.2.3-linux-x86_64.AppImage","archive_bytes":42,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+    ;
+    const envelope = try testEnvelopeAlloc(allocator, key_pair, payload);
+    defer allocator.free(envelope);
+    var verified = try verifyEnvelope(allocator, envelope, testPublicKey(key_pair, &key_buffer));
+    defer verified.deinit(allocator);
+    try std.testing.expect(try releaseApplies(verified.release, "com.example.demo", "1.2.2", "linux-x86_64"));
+    try std.testing.expectError(error.UpdateTargetMismatch, releaseApplies(verified.release, "com.example.demo", "1.2.2", "linux-aarch64"));
 }
 
 test "plain HTTP passes only to loopback hosts and only when testing asks for it" {

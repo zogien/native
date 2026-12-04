@@ -1091,6 +1091,8 @@ fn configureUpdates(app_info: *native_sdk.platform.AppInfo, environ_map: *std.pr
         .windows
     else if (std.mem.eql(u8, build_options.platform, "macos"))
         .macos_appkit
+    else if (std.mem.eql(u8, build_options.platform, "linux"))
+        .linux
     else
         .other;
     native_sdk.updater.configureApp(host, app_info, environ_map);

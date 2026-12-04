@@ -42,7 +42,7 @@
 //! asks for `restart`, or the
 //! staged release applies without one, at the next launch (Windows: the
 //! launcher switches) or when the app quits (macOS: `finish` starts the
-//! helper). A staged release stays `ready` until then; `check` while
+//! helper; Linux: `finish` renames the new AppImage into place). A staged release stays `ready` until then; `check` while
 //! ready does nothing, and `discard` drops the release to look again.
 //! Platform work (fetching, staging, the install helper) belongs to a
 //! `Backend`.
@@ -165,11 +165,14 @@ pub const Backend = struct {
     discard: *const fn (context: *anyopaque) void,
     /// Starts the helper that installs the staged release once this
     /// process exits, then starts it. On a Windows installation for all
-    /// users this blocks while the user answers the UAC prompt.
+    /// users this blocks while the user answers the UAC prompt. On Linux
+    /// it installs the release itself and leaves only the start to a
+    /// child that waits for this process to exit.
     prepare_restart: *const fn (context: *anyopaque) bool,
     /// Starts the helper that installs the staged release once this
     /// process exits, without starting it; called as the app quits with
-    /// a release ready. Null where the next launch installs it instead.
+    /// a release ready (Linux installs it right there). Null where the
+    /// next launch installs it instead.
     install_on_exit: ?*const fn (context: *anyopaque) void = null,
 };
 
