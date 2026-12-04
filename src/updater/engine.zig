@@ -6,7 +6,7 @@
 //!   native-sdk.updates.download  download, verify and stage the available release
 //!   native-sdk.updates.cancel    stop a download
 //!   native-sdk.updates.discard   drop a staged release
-//!   native-sdk.updates.restart   quit and start the staged release
+//!   native-sdk.updates.restart   request installation and relaunch
 //!   native-sdk.updates.notes     the known release's notes, as plain text
 //!
 //! Every request takes an empty payload and answers at once: `ok`, or
@@ -31,12 +31,15 @@
 //!   error <code>                     state error: network, http_status, feed_invalid,
 //!                                    signature_invalid, wrong_app, wrong_target,
 //!                                    archive_size, archive_digest, archive_invalid, disk
+//!   authorization <required|pending> when installation needs administrator approval
 //!   last updated <from> <to>         in the launch that applied a staged release
 //!
 //! A record fits one channel post (`max_status_bytes`); release notes,
 //! up to 16 KiB, come from the `notes` request instead.
 //!
-//! The engine never quits the app: the app asks for `restart`, or the
+//! With administrator approval, restart requests authorization on a worker and
+//! the macOS backend queues termination after submission. Otherwise the app
+//! asks for `restart`, or the
 //! staged release applies without one, at the next launch (Windows: the
 //! launcher switches) or when the app quits (macOS: `finish` starts the
 //! helper). A staged release stays `ready` until then; `check` while
@@ -123,9 +126,21 @@ pub const Progress = struct {
     }
 };
 
+/// Only installed when the backend determined authorization is needed at startup.
+/// acquire may block for user interaction. submit runs under the engine lock.
+pub const RestartValidation = enum { ready, missing, changed };
+
+pub const Authorization = struct {
+    validate: *const fn (*anyopaque) RestartValidation,
+    acquire: *const fn (*anyopaque) ?*anyopaque,
+    submit: *const fn (*anyopaque, *anyopaque) bool,
+    release: *const fn (*anyopaque) void,
+};
+
 /// The platform half of the updater.
 pub const Backend = struct {
     context: *anyopaque,
+    authorization: ?Authorization = null,
     /// Why this installation cannot update itself, or null when it can.
     eligibility: *const fn (context: *anyopaque) ?Unsupported,
     /// The version staged for the next launch, if a complete one is.
@@ -180,7 +195,8 @@ pub const Config = struct {
 pub const Response = struct {
     ok: bool,
     bytes: []const u8,
-    /// The app should quit now so the restart helper can install.
+    /// Synchronous restart requests quit immediately. Authorized macOS restarts
+    /// request termination on the main queue after the administrator approves.
     quit: bool = false,
 };
 
@@ -207,6 +223,9 @@ const Engine = struct {
     last_update_buffer: [2 * max_version_bytes + 1]u8 = undefined,
     last_update_len: usize = 0,
     restart_prepared: bool = false,
+    authorization_pending: bool = false,
+    authorizer: ?std.Thread = null,
+    stopping: bool = false,
     sinks: [max_sinks]?Sink = .{null} ** max_sinks,
     worker: ?std.Thread = null,
     progress: Progress = .{},
@@ -263,7 +282,8 @@ fn configureState(config: Config) void {
         return;
     }
     var staged_buffer: [max_version_bytes]u8 = undefined;
-    if (backend.staged_version(backend.context, &staged_buffer)) |staged| {
+    const staged_version = if (backend.authorization == null) backend.staged_version(backend.context, &staged_buffer) else null;
+    if (staged_version) |staged| {
         engine.release = .{};
         engine.release.version_len = copyInto(&engine.release.version_buffer, staged);
         engine.has_release = true;
@@ -327,19 +347,22 @@ pub fn handleRequest(name: []const u8, payload: []const u8, output: []u8) Respon
         if (!engine.has_release) return .{ .ok = false, .bytes = "not_available" };
         return .{ .ok = true, .bytes = output[0..copyInto(output, engine.release.notes())] };
     }
-    // Requests arrive one at a time on the app's loop and no worker runs
-    // while a release is ready, so the backend's file and process work
-    // below runs outside the lock.
+    // An authorization prompt can remain open while the app is ready.
     if (std.mem.eql(u8, verb, "discard")) {
+        if (engine.authorization_pending) {
+            engine.mutex.unlock();
+            return .{ .ok = false, .bytes = "busy" };
+        }
         if (engine.state != .ready) {
             engine.mutex.unlock();
             return .{ .ok = false, .bytes = "not_ready" };
         }
         const backend = engine.backend.?;
+        if (backend.authorization != null) backend.discard(backend.context);
         engine.has_release = false;
         engine.state = .idle;
         engine.mutex.unlock();
-        backend.discard(backend.context);
+        if (backend.authorization == null) backend.discard(backend.context);
         postStatus();
         return .{ .ok = true, .bytes = "" };
     }
@@ -349,6 +372,46 @@ pub fn handleRequest(name: []const u8, payload: []const u8, output: []u8) Respon
             return .{ .ok = false, .bytes = "not_ready" };
         }
         const backend = engine.backend.?;
+        if (backend.authorization) |auth| {
+            if (engine.authorization_pending or engine.restart_prepared) {
+                engine.mutex.unlock();
+                return .{ .ok = true, .bytes = "" };
+            }
+            if (engine.stopping) {
+                engine.mutex.unlock();
+                return .{ .ok = false, .bytes = "restart_failed" };
+            }
+            switch (auth.validate(backend.context)) {
+                .changed => {
+                    engine.mutex.unlock();
+                    return .{ .ok = false, .bytes = "restart_failed" };
+                },
+                .missing => {
+                    backend.discard(backend.context);
+                    engine.state = .idle;
+                    engine.has_release = false;
+                    engine.mutex.unlock();
+                    postStatus();
+                    return .{ .ok = false, .bytes = "restart_failed" };
+                },
+                .ready => {},
+            }
+            engine.authorization_pending = true;
+            const previous = engine.authorizer;
+            engine.authorizer = null;
+            engine.mutex.unlock();
+            if (previous) |thread| thread.join();
+            postStatus();
+            engine.mutex.lock();
+            engine.authorizer = std.Thread.spawn(.{}, authorizeMain, .{backend}) catch {
+                engine.authorization_pending = false;
+                engine.mutex.unlock();
+                postStatus();
+                return .{ .ok = false, .bytes = "restart_failed" };
+            };
+            engine.mutex.unlock();
+            return .{ .ok = true, .bytes = "" };
+        }
         // One helper per process: a repeated restart only asks to quit.
         const prepared = engine.restart_prepared;
         engine.mutex.unlock();
@@ -362,6 +425,29 @@ pub fn handleRequest(name: []const u8, payload: []const u8, output: []u8) Respon
     }
     engine.mutex.unlock();
     return .{ .ok = false, .bytes = "invalid_request" };
+}
+
+fn authorizeMain(backend: Backend) void {
+    const auth = backend.authorization.?;
+    engine.mutex.lock();
+    const stopping = engine.stopping;
+    engine.mutex.unlock();
+    const token = if (stopping) null else auth.acquire(backend.context);
+    defer if (token) |right| auth.release(right);
+    engine.mutex.lock();
+    if (token) |right| {
+        if (!engine.stopping) {
+            engine.restart_prepared = true;
+            if (auth.submit(backend.context, right)) {
+                engine.mutex.unlock();
+                return;
+            }
+            engine.restart_prepared = false;
+        }
+    }
+    engine.authorization_pending = false;
+    engine.mutex.unlock();
+    postStatus();
 }
 
 /// Adds an open `native-sdk.updates` channel and posts the current status
@@ -388,7 +474,9 @@ pub fn attach(sink: Sink) error{TooManyChannels}!void {
 pub fn finish() void {
     engine.mutex.lock();
     const backend = engine.backend;
-    const install = engine.state == .ready and !engine.restart_prepared;
+    engine.stopping = true;
+    const install = engine.state == .ready and !engine.restart_prepared and
+        backend != null and backend.?.authorization == null;
     engine.mutex.unlock();
     if (!install) return;
     const chosen = backend orelse return;
@@ -401,8 +489,11 @@ pub fn join() void {
     engine.mutex.lock();
     const worker = engine.worker;
     engine.worker = null;
+    const authorizer = engine.authorizer;
+    engine.authorizer = null;
     engine.mutex.unlock();
     if (worker) |thread| thread.join();
+    if (authorizer) |thread| thread.join();
 }
 
 /// Called with the mutex held; releases it.
@@ -607,6 +698,9 @@ fn renderTo(writer: *std.Io.Writer) !void {
     }
     if (engine.state == .unsupported) try writer.print("reason {s}\n", .{@tagName(engine.unsupported)});
     if (engine.state == .failed) try writer.print("error {s}\n", .{@tagName(engine.failure)});
+    if (engine.state != .unsupported and engine.backend.?.authorization != null) {
+        try writer.print("authorization {s}\n", .{if (engine.authorization_pending) "pending" else "required"});
+    }
     if (engine.last_update_len > 0) try writer.print("last updated {s}\n", .{engine.last_update_buffer[0..engine.last_update_len]});
 }
 
@@ -652,6 +746,36 @@ const FakeBackend = struct {
     restart_calls: usize = 0,
     exit_installs: usize = 0,
     wait_for_cancel: bool = false,
+    auth_validation: RestartValidation = .ready,
+    prompt_open: std.atomic.Value(bool) = .init(false),
+    allow_reply: std.atomic.Value(bool) = .init(false),
+    allow_submit: bool = true,
+    granted: bool = true,
+    submitted: usize = 0,
+    released: usize = 0,
+
+    const auth: Authorization = .{
+        .validate = validateAuth,
+        .acquire = acquireAuth,
+        .submit = submitAuth,
+        .release = releaseAuth,
+    };
+    fn validateAuth(ctx: *anyopaque) RestartValidation {
+        return get(ctx).auth_validation;
+    }
+    fn acquireAuth(ctx: *anyopaque) ?*anyopaque {
+        const self = get(ctx);
+        self.prompt_open.store(true, .release);
+        while (!self.allow_reply.load(.acquire)) std.atomic.spinLoopHint();
+        return if (self.granted) ctx else null;
+    }
+    fn submitAuth(ctx: *anyopaque, _: *anyopaque) bool {
+        get(ctx).submitted += 1;
+        return get(ctx).allow_submit;
+    }
+    fn releaseAuth(ctx: *anyopaque) void {
+        get(ctx).released += 1;
+    }
 
     fn backend(self: *FakeBackend) Backend {
         return .{
@@ -933,4 +1057,52 @@ test "a ready release installs as the app quits unless a restart will" {
     configure(testConfig(&fake, "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="));
     finish();
     try std.testing.expectEqual(@as(usize, 0), fake.exit_installs);
+}
+
+test "authorized restart prompts once, preserves ready on failure and respects shutdown" {
+    const pair = try Ed25519.KeyPair.generateDeterministic([_]u8{0x61} ** Ed25519.KeyPair.seed_length);
+    var key: [44]u8 = undefined;
+    const public_key = std.base64.standard.Encoder.encode(&key, &pair.public_key.toBytes());
+    const envelope = try signedFeed(std.testing.allocator, pair, test_release);
+    defer std.testing.allocator.free(envelope);
+    const Case = enum { success, cancelled, rejected, shutdown, missing, changed };
+    inline for (std.meta.tags(Case)) |which| {
+        var fake: FakeBackend = .{ .envelope = envelope, .staged = "old", .allow_submit = which != .rejected, .granted = which != .cancelled };
+        var config = testConfig(&fake, public_key);
+        config.backend.?.authorization = FakeBackend.auth;
+        configure(config);
+        var output: [max_status_bytes]u8 = undefined;
+        try std.testing.expect(std.mem.startsWith(u8, handleRequest(request_prefix ++ "status", "", &output).bytes, "state idle\n"));
+        try std.testing.expect(handleRequest(request_prefix ++ "check", "", &output).ok);
+        join();
+        try std.testing.expect(handleRequest(request_prefix ++ "download", "", &output).ok);
+        join();
+        fake.auth_validation = switch (which) {
+            .missing => .missing,
+            .changed => .changed,
+            else => .ready,
+        };
+        const first = handleRequest(request_prefix ++ "restart", "", &output);
+        if (which == .missing or which == .changed) {
+            try std.testing.expectEqualStrings("restart_failed", first.bytes);
+            try std.testing.expectEqual(which == .missing, fake.discarded);
+            try std.testing.expect(!fake.prompt_open.load(.acquire));
+        } else {
+            try std.testing.expect(first.ok and !first.quit);
+            while (!fake.prompt_open.load(.acquire)) std.atomic.spinLoopHint();
+            try std.testing.expect(handleRequest(request_prefix ++ "restart", "", &output).ok);
+            try std.testing.expectEqualStrings("busy", handleRequest(request_prefix ++ "discard", "", &output).bytes);
+            try std.testing.expect(std.mem.endsWith(u8, handleRequest(request_prefix ++ "status", "", &output).bytes, "authorization pending\n"));
+            if (which == .shutdown) finish();
+            fake.allow_reply.store(true, .release);
+            join();
+            try std.testing.expectEqual(@as(usize, if (which == .rejected or which == .success) 1 else 0), fake.submitted);
+            try std.testing.expectEqual(@as(usize, if (which == .cancelled) 0 else 1), fake.released);
+            const status = handleRequest(request_prefix ++ "status", "", &output).bytes;
+            try std.testing.expect(std.mem.startsWith(u8, status, "state ready\n"));
+            try std.testing.expect(std.mem.endsWith(u8, status, if (which == .success) "authorization pending\n" else "authorization required\n"));
+        }
+        finish();
+        try std.testing.expectEqual(@as(usize, 0), fake.exit_installs);
+    }
 }

@@ -459,6 +459,12 @@ size_t native_sdk_macos_updates_take_last(const char *bundle_id, size_t bundle_i
 int native_sdk_macos_updates_fetch(const char *url, size_t url_len, int allow_loopback_http, uint8_t *output, size_t capacity, size_t *output_len);
 int native_sdk_macos_updates_download(const char *url, size_t url_len, int allow_loopback_http, uint64_t limit, char *path_output, size_t path_capacity, size_t *path_len, void *context, void (*progress)(void *context, uint64_t received), int (*cancelled)(void *context));
 int native_sdk_macos_updates_stage(const char *archive_path, size_t archive_path_len, const char *bundle_id, size_t bundle_id_len, const char *version, size_t version_len);
+int native_sdk_macos_updates_stage_release(const char *archive_path, size_t archive_path_len, const char *bundle_id, size_t bundle_id_len, const char *version, size_t version_len, uint64_t size, const char *digest);
+int native_sdk_macos_updates_verify_zip(const char *path, size_t len, uint64_t size, const char *digest);
+int native_sdk_macos_updates_restart_check(void);
+const void *native_sdk_macos_updates_authorize(void);
+void native_sdk_macos_updates_free_right(const void *auth);
+int native_sdk_macos_updates_submit(const void *auth);
 void native_sdk_macos_updates_discard(void);
 int native_sdk_macos_updates_install(const char *bundle_id, size_t bundle_id_len, const char *from_version, size_t from_version_len, int relaunch);
 void native_sdk_appkit_set_open_urls_callback(native_sdk_appkit_host_t *host, native_sdk_open_urls_callback_t deliver);
