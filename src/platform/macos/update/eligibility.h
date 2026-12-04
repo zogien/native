@@ -27,30 +27,46 @@ static inline BOOL NativeUpdateACLCanWrite(acl_entry_t entry) {
     return NO;
 }
 
-// launchd opens ProgramArguments[0] after authorization. Only root/admin
-// installation paths can be relied upon not to be replaced by another ordinary
-// account in that interval. Check every ancestor, including the helper itself.
-static inline BOOL NativeUpdateProtectedLaunchPath(NSString *path) {
-    if (!path.isAbsolutePath) return NO;
+typedef enum {
+    NativeUpdateUnsafePath,
+    NativeUpdateNeedsProtectedHelper,
+    NativeUpdateDirectLaunch
+} NativeUpdatePathTrust;
+
+typedef BOOL (*NativeUpdateIsAdmin)(uid_t);
+
+// A caller-owned component meets the installation ownership policy. If the
+// caller is an ordinary user it still needs a separately protected executable
+// before launchd can start a privileged job by path.
+static inline NativeUpdatePathTrust NativeUpdateComponentTrust(const struct stat *st, uid_t caller, NativeUpdateIsAdmin isAdmin) {
+    if ((st->st_mode & S_IWOTH) || ((st->st_mode & S_IWGRP) && st->st_gid != 0 && st->st_gid != 80))
+        return NativeUpdateUnsafePath;
+    if (st->st_uid == 0 || isAdmin(st->st_uid)) return NativeUpdateDirectLaunch;
+    return st->st_uid == caller ? NativeUpdateNeedsProtectedHelper : NativeUpdateUnsafePath;
+}
+
+static inline NativeUpdatePathTrust NativeUpdateLaunchPathTrust(NSString *path, uid_t caller, NativeUpdateIsAdmin isAdmin) {
+    if (!path.isAbsolutePath) return NativeUpdateUnsafePath;
+    NativeUpdatePathTrust trust = NativeUpdateDirectLaunch;
     for (NSString *part = path; ; part = part.stringByDeletingLastPathComponent) {
         int fd = open(part.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY);
-        if (fd < 0) return NO;
+        if (fd < 0) return NativeUpdateUnsafePath;
         struct stat st;
-        BOOL safe = !fstat(fd, &st) && NativeUpdateAdminOwner(st.st_uid) && !(st.st_mode & S_IWOTH) &&
-            (!(st.st_mode & S_IWGRP) || st.st_gid == 0 || st.st_gid == 80);
+        NativeUpdatePathTrust component = fstat(fd, &st) ? NativeUpdateUnsafePath : NativeUpdateComponentTrust(&st, caller, isAdmin);
         acl_t acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
-        if (!acl && errno != ENOENT) safe = NO;
+        if (!acl && errno != ENOENT) component = NativeUpdateUnsafePath;
         if (acl) {
             acl_entry_t entry;
             for (int n = ACL_FIRST_ENTRY; !acl_get_entry(acl, n, &entry); n = ACL_NEXT_ENTRY) {
-                if (NativeUpdateACLCanWrite(entry)) { safe = NO; break; }
+                if (NativeUpdateACLCanWrite(entry)) { component = NativeUpdateUnsafePath; break; }
             }
             acl_free(acl);
         }
         close(fd);
-        if (!safe) return NO;
-        if ([part isEqual:@"/"]) return YES;
-        if (part.length <= 1) return NO;
+        if (component == NativeUpdateUnsafePath) return component;
+        if (component == NativeUpdateNeedsProtectedHelper) trust = component;
+        if ([part isEqual:@"/"]) return trust;
+        if (part.length <= 1) return NativeUpdateUnsafePath;
     }
 }
 
@@ -84,6 +100,6 @@ static inline NativeUpdateMode NativeUpdateModeForBundle(NSString *path) {
         strcmp(canonical, path.fileSystemRepresentation) || stat("/private/var", &data) ||
         installed.st_dev != data.st_dev || statfs(canonical, &volume) || (volume.f_flags & MNT_RDONLY)) return NativeUpdateReadOnly;
     NSString *helper = [path stringByAppendingPathComponent:@"Contents/Helpers/native-update"];
-    if (!NativeUpdateProtectedLaunchPath(helper)) return NativeUpdateReadOnly;
+    if (NativeUpdateLaunchPathTrust(helper, getuid(), NativeUpdateAdminOwner) != NativeUpdateDirectLaunch) return NativeUpdateReadOnly;
     return NativeUpdateSignedHelper(path, helper) ? NativeUpdateAuthorized : NativeUpdateReadOnly;
 }

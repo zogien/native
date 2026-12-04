@@ -17,6 +17,24 @@ static BOOL localTestIdentity(NSString *installed, NSString *candidate) {
     return valid;
 }
 
+static BOOL fixtureAdmin(uid_t uid) { return uid == 501; }
+
+static void checkOwnershipPolicy(void) {
+    const uid_t caller = 502;
+    struct stat st = {.st_uid = caller, .st_gid = 20, .st_mode = 0755};
+    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateNeedsProtectedHelper);
+    st.st_uid = 503;
+    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateUnsafePath);
+    st.st_uid = 501;
+    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateDirectLaunch);
+    st.st_mode = 0775;
+    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateUnsafePath); // writable staff
+    st.st_gid = 80;
+    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateDirectLaunch); // writable admin
+    st.st_mode = 0777;
+    assert(NativeUpdateComponentTrust(&st, caller, fixtureAdmin) == NativeUpdateUnsafePath); // writable by everyone
+}
+
 static void checkSessionFiles(NSString *base, NSString *source, uint64_t size) {
     NSString *(^name)(NSString *) = ^(NSString *id) {
         return [base stringByAppendingPathComponent:[NSString stringWithFormat:@"native-update-%@-%@.zip", id, NSUUID.UUID.UUIDString]];
@@ -81,8 +99,9 @@ int main(int argc, char **argv) {
         assert(NativeUpdateModeForBundle(@"/bin/sh") == NativeUpdateNotInstalled);
         assert(NativeUpdateModeForBundle(@"/tmp/AppTranslocation/example.app") == NativeUpdateReadOnly);
         assert(NativeUpdateModeForBundle([base stringByAppendingPathComponent:@"Missing.app"]) == NativeUpdateReadOnly);
-        assert(!NativeUpdateProtectedLaunchPath(helper)); // fixture under world-writable /private/tmp
-        assert(NativeUpdateProtectedLaunchPath(@"/bin/ls"));
+        checkOwnershipPolicy();
+        assert(NativeUpdateLaunchPathTrust(helper, getuid(), fixtureAdmin) == NativeUpdateUnsafePath); // fixture under world-writable /private/tmp
+        assert(NativeUpdateLaunchPathTrust(@"/bin/ls", getuid(), NativeUpdateAdminOwner) == NativeUpdateDirectLaunch);
         assert(!NativeUpdateDeveloperID(NULL));
         if (![NSFileManager.defaultManager fileExistsAtPath:@"/System/Applications/Calculator.app"])
             assert(NativeUpdateModeForBundle(@"/System/Library/CoreServices/Finder.app") == NativeUpdateReadOnly);
@@ -91,7 +110,7 @@ int main(int argc, char **argv) {
         checkSessionFiles(base, archive, size);
         assert(NativeUpdateSignedHelper(target, helper) == distribution);
         assert(!NativeUpdateSignedHelper(target, [target stringByAppendingPathComponent:@"absent"]));
-        assert(!NativeUpdateProtectedLaunchPath(@"relative"));
+        assert(NativeUpdateLaunchPathTrust(@"relative", getuid(), fixtureAdmin) == NativeUpdateUnsafePath);
         assert(!chmod(target.fileSystemRepresentation, 0555));
         assert(NativeUpdateModeForBundle(target) == NativeUpdateReadOnly);
         assert(!chmod(target.fileSystemRepresentation, 0755));
