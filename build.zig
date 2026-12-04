@@ -993,6 +993,8 @@ pub fn build(b: *std.Build) void {
             probe_run.addArg("--");
             probe_run.addFileArg(b.path(b.fmt("src/platform/macos/{s}", .{probe.file})));
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.m"));
+            probe_run.addFileArg(b.path("src/platform/macos/update/controller.m"));
+            probe_run.addFileInput(b.path("src/platform/macos/update/controller.h"));
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
             probe_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
             probe_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
@@ -1019,6 +1021,8 @@ pub fn build(b: *std.Build) void {
         placement_run.addArg("--");
         placement_run.addFileArg(b.path("src/platform/macos/window_placement_test.m"));
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.m"));
+        placement_run.addFileArg(b.path("src/platform/macos/update/controller.m"));
+        placement_run.addFileInput(b.path("src/platform/macos/update/controller.h"));
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
         placement_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
         placement_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
@@ -2490,6 +2494,8 @@ pub fn build(b: *std.Build) void {
         const compile_accessibility = b.addSystemCommand(&.{ "xcrun", "clang", "-fobjc-arc", "-fno-sanitize=builtin", "-O2" });
         compile_accessibility.addFileArg(b.path("tests/platform/appkit_accessibility.m"));
         compile_accessibility.addFileArg(b.path("src/platform/macos/appkit_host.m"));
+        compile_accessibility.addFileArg(b.path("src/platform/macos/update/controller.m"));
+        compile_accessibility.addFileInput(b.path("src/platform/macos/update/controller.h"));
         for ([_][]const u8{ "AppKit", "AVFoundation", "ScreenCaptureKit", "MediaToolbox", "Accelerate", "Metal", "QuartzCore", "WebKit", "CoreFoundation", "CoreText", "CoreMedia", "CoreVideo", "ImageIO", "Security", "UniformTypeIdentifiers" }) |framework| {
             compile_accessibility.addArgs(&.{ "-framework", framework });
         }

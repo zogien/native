@@ -1,4 +1,5 @@
 #import "appkit_host.h"
+#import "update/controller.h"
 #import "alert_buttons.h"
 #import "open_path.h"
 #import "open_urls.h"
@@ -709,7 +710,8 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 
 @end
 
-@interface NativeSdkChromiumHost : NSObject <NSMenuDelegate>
+@interface NativeSdkChromiumHost : NSObject <NSMenuDelegate, NativeSdkUpdateHost>
+@property(nonatomic, strong) NativeSdkUpdateController *updates;
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) NSView *browserContainer;
 @property(nonatomic, strong) NativeSdkChromiumWindowDelegate *delegate;
@@ -779,7 +781,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @property(nonatomic, strong) NSArray<NSString *> *allowedNavigationOrigins;
 @property(nonatomic, strong) NSArray<NSString *> *allowedExternalURLs;
 @property(nonatomic, assign) NSInteger externalLinkAction;
-- (instancetype)initWithAppName:(NSString *)appName displayName:(NSString *)displayName version:(NSString *)version aboutDescription:(NSString *)aboutDescription dockVisible:(BOOL)dockVisible title:(NSString *)title x:(double)x y:(double)y width:(double)width height:(double)height restoreFrame:(BOOL)restoreFrame initialPlacement:(int)initialPlacement restorePolicy:(int)restorePolicy titlebarStyle:(int)titlebarStyle;
+- (instancetype)initWithAppName:(NSString *)appName displayName:(NSString *)displayName version:(NSString *)version bundleIdentifier:(NSString *)bundleIdentifier aboutDescription:(NSString *)aboutDescription dockVisible:(BOOL)dockVisible title:(NSString *)title x:(double)x y:(double)y width:(double)width height:(double)height restoreFrame:(BOOL)restoreFrame initialPlacement:(int)initialPlacement restorePolicy:(int)restorePolicy titlebarStyle:(int)titlebarStyle;
 - (void)configureApplication;
 - (void)buildMenuBar;
 - (NSMenuItem *)menuItem:(NSString *)title action:(SEL)action key:(NSString *)key modifiers:(NSEventModifierFlags)modifiers;
@@ -991,7 +993,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 
 @implementation NativeSdkChromiumHost
 
-- (instancetype)initWithAppName:(NSString *)appName displayName:(NSString *)displayName version:(NSString *)version aboutDescription:(NSString *)aboutDescription dockVisible:(BOOL)dockVisible title:(NSString *)title x:(double)x y:(double)y width:(double)width height:(double)height restoreFrame:(BOOL)restoreFrame initialPlacement:(int)initialPlacement restorePolicy:(int)restorePolicy titlebarStyle:(int)titlebarStyle {
+- (instancetype)initWithAppName:(NSString *)appName displayName:(NSString *)displayName version:(NSString *)version bundleIdentifier:(NSString *)bundleIdentifier aboutDescription:(NSString *)aboutDescription dockVisible:(BOOL)dockVisible title:(NSString *)title x:(double)x y:(double)y width:(double)width height:(double)height restoreFrame:(BOOL)restoreFrame initialPlacement:(int)initialPlacement restorePolicy:(int)restorePolicy titlebarStyle:(int)titlebarStyle {
     self = [super init];
     if (!self) return nil;
 
@@ -1002,6 +1004,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     self.appName = appName.length > 0 ? appName : @"native-sdk";
     self.displayName = displayName.length > 0 ? displayName : self.appName;
     self.appVersion = version ?: @"";
+    self.updates = [[NativeSdkUpdateController alloc] initWithHost:self bundleIdentifier:bundleIdentifier displayName:self.displayName version:self.appVersion];
     self.aboutDescription = aboutDescription ?: @"";
     [self configureApplication];
     self.windows = [[NSMutableDictionary alloc] init];
@@ -1061,6 +1064,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     NSMenu *appMenu = [[NSMenu alloc] initWithTitle:self.displayName];
     [appMenuItem setSubmenu:appMenu];
     [appMenu addItem:[self menuItem:[NSString stringWithFormat:@"About %@", self.displayName] action:@selector(showAboutPanel:) key:@"" modifiers:0]];
+    [self.updates addMenuItemToMenu:appMenu];
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItem:[self menuItem:[NSString stringWithFormat:@"Hide %@", self.displayName] action:@selector(hide:) key:@"h" modifiers:NSEventModifierFlagCommand]];
     [appMenu addItem:[self menuItem:@"Hide Others" action:@selector(hideOtherApplications:) key:@"h" modifiers:(NSEventModifierFlagCommand | NSEventModifierFlagOption)]];
@@ -1141,6 +1145,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 }
 
 - (void)dealloc {
+    [self.updates invalidate];
     [self.userNotifications detach];
     if (self.shortcutEventMonitor) {
         [NSEvent removeMonitor:self.shortcutEventMonitor];
@@ -1465,6 +1470,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
                                                selector:@selector(emitFrame)
                                                userInfo:nil
                                                 repeats:YES];
+    [self.updates checkOnStartIfConfigured];
     [NSApp run];
     shutdownCefIfNeeded();
 }
@@ -2625,8 +2631,7 @@ native_sdk_appkit_host_t *native_sdk_appkit_create(const char *app_name, size_t 
         // hosts web content, and its menus already assume it.
         (void)has_web_content;
         (void)webview_inspection;
-        (void)bundle_id;
-        (void)bundle_id_len;
+        NSString *bundleIdentifier = [[NSString alloc] initWithBytes:bundle_id length:bundle_id_len encoding:NSUTF8StringEncoding];
         (void)icon_path;
         (void)icon_path_len;
         (void)window_label;
@@ -2636,7 +2641,7 @@ native_sdk_appkit_host_t *native_sdk_appkit_create(const char *app_name, size_t 
         NSString *versionString = [[NSString alloc] initWithBytes:version length:version_len encoding:NSUTF8StringEncoding] ?: @"";
         NSString *aboutDescriptionString = [[NSString alloc] initWithBytes:about_description length:about_description_len encoding:NSUTF8StringEncoding] ?: @"";
         NSString *titleString = [[NSString alloc] initWithBytes:window_title length:window_title_len encoding:NSUTF8StringEncoding] ?: appNameString;
-        NativeSdkChromiumHost *host = [[NativeSdkChromiumHost alloc] initWithAppName:appNameString displayName:displayNameString version:versionString aboutDescription:aboutDescriptionString dockVisible:(dock_visible != 0) title:titleString x:x y:y width:width height:height restoreFrame:(restore_frame != 0) initialPlacement:initial_placement restorePolicy:restore_policy titlebarStyle:titlebar_style];
+        NativeSdkChromiumHost *host = [[NativeSdkChromiumHost alloc] initWithAppName:appNameString displayName:displayNameString version:versionString bundleIdentifier:bundleIdentifier aboutDescription:aboutDescriptionString dockVisible:(dock_visible != 0) title:titleString x:x y:y width:width height:height restoreFrame:(restore_frame != 0) initialPlacement:initial_placement restorePolicy:restore_policy titlebarStyle:titlebar_style];
         if (!resizable) {
             host.window.styleMask &= ~NSWindowStyleMaskResizable;
         }
@@ -2664,20 +2669,19 @@ void native_sdk_appkit_set_web_profile(const char *path, size_t path_len, int is
 }
 
 void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const char *feed_url, size_t feed_url_len, const char *public_key, size_t public_key_len, int check_on_start, const char *target, size_t target_len) {
-    (void)host;
-    (void)feed_url;
-    (void)feed_url_len;
-    (void)public_key;
-    (void)public_key_len;
-    (void)check_on_start;
-    (void)target;
-    (void)target_len;
+    if (!host) return;
+    NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    @autoreleasepool {
+        [object.updates configureFeedURL:feed_url length:feed_url_len publicKey:public_key length:public_key_len
+                       checkOnStart:(check_on_start != 0) target:target length:target_len];
+        [object buildMenuBar];
+    }
 }
 
 int native_sdk_appkit_check_for_updates(native_sdk_appkit_host_t *host, int user_initiated) {
-    (void)host;
-    (void)user_initiated;
-    return 0;
+    if (!host) return 0;
+    NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    return [object.updates checkForUpdatesUserInitiated:(user_initiated != 0)];
 }
 
 void native_sdk_appkit_set_open_urls_callback(native_sdk_appkit_host_t *host, native_sdk_open_urls_callback_t deliver) {

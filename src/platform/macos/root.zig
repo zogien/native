@@ -3480,10 +3480,10 @@ test "both mac hosts apply launch dock presence before configuring the app" {
 const install_downloaded_update_definition = "- (void)installDownloadedUpdate:(NSURL *)downloadURL archiveLock:(NSFileHandle *)archiveLock version:(NSString *)version archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 {";
 
 test "mac updater hashes archives off the main thread and treats user cancellation silently" {
-    const host_source = @embedFile("appkit_host.m");
+    const host_source = @embedFile("update/controller.m");
     const install_at = std.mem.indexOf(u8, host_source, install_downloaded_update_definition) orelse return error.TestExpectedEqual;
     const install_tail = host_source[install_at..];
-    const install_end = std.mem.indexOf(u8, install_tail, "- (NSMenuItem *)menuItem:") orelse return error.TestExpectedEqual;
+    const install_end = std.mem.indexOf(u8, install_tail, "@end") orelse return error.TestExpectedEqual;
     const install_body = install_tail[0..install_end];
     const background_at = std.mem.indexOf(u8, install_body, "dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)") orelse return error.TestExpectedEqual;
     const verify_at = std.mem.indexOf(u8, install_body, "native_sdk_update_verify_archive(") orelse return error.TestExpectedEqual;
@@ -3511,7 +3511,7 @@ test "mac updater fetches the feed URL expanded for this install" {
 }
 
 test "mac updater binds packaged releases to the installed bundle identity" {
-    const host_source = @embedFile("appkit_host.m");
+    const host_source = @embedFile("update/controller.m");
     try std.testing.expect(std.mem.indexOf(u8, host_source, "static NSString *NativeSdkPackagedBundleIdentifier(void)") != null);
     try std.testing.expect(std.mem.indexOf(u8, host_source, "self.bundleIdentifier = NativeSdkPackagedBundleIdentifier() ?: configuredBundleIdentifier;") != null);
     try std.testing.expect(std.mem.indexOf(u8, host_source, "strongSelf.bundleIdentifier.UTF8String") != null);
@@ -3519,7 +3519,7 @@ test "mac updater binds packaged releases to the installed bundle identity" {
 }
 
 test "mac updater presents without relying on the startup window and cleans failed staging" {
-    const host_source = @embedFile("appkit_host.m");
+    const host_source = @embedFile("update/controller.m");
     const helper_at = std.mem.lastIndexOf(u8, host_source, "- (void)presentUpdateAlert:(NSAlert *)alert completionHandler:") orelse return error.TestExpectedEqual;
     const helper_tail = host_source[helper_at..];
     const helper_end = std.mem.indexOf(u8, helper_tail, "- (void)showUpdateError:") orelse return error.TestExpectedEqual;
