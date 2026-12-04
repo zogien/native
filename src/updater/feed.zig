@@ -354,7 +354,9 @@ test "archive URLs fit the runtime output buffer" {
     try std.testing.expect(archiveUrlIsValid("https://example.com/releases/demo.zip?channel=stable"));
 }
 
-fn testEnvelopeAlloc(allocator: std.mem.Allocator, key_pair: Ed25519.KeyPair, payload: []const u8) ![]u8 {
+/// A feed envelope signed by `key_pair`, for tests here and in the Windows
+/// launcher's elevated install.
+pub fn testEnvelopeAlloc(allocator: std.mem.Allocator, key_pair: Ed25519.KeyPair, payload: []const u8) ![]u8 {
     const signature = try key_pair.sign(payload, null);
     const payload_base64 = try allocator.alloc(u8, std.base64.standard.Encoder.calcSize(payload.len));
     defer allocator.free(payload_base64);
@@ -365,7 +367,7 @@ fn testEnvelopeAlloc(allocator: std.mem.Allocator, key_pair: Ed25519.KeyPair, pa
     });
 }
 
-fn testPublicKey(key_pair: Ed25519.KeyPair, buffer: *[std.base64.standard.Encoder.calcSize(Ed25519.PublicKey.encoded_length)]u8) []const u8 {
+pub fn testPublicKey(key_pair: Ed25519.KeyPair, buffer: *[std.base64.standard.Encoder.calcSize(Ed25519.PublicKey.encoded_length)]u8) []const u8 {
     return std.base64.standard.Encoder.encode(buffer, &key_pair.public_key.toBytes());
 }
 

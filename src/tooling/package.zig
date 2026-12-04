@@ -92,9 +92,12 @@ pub const PackageOptions = struct {
     /// it is the install image a setup program carries
     /// (windows_installer.zig).
     update_archive: bool = false,
-    /// Emit a per-user setup program beside a Windows artifact
+    /// Emit a setup program beside a Windows artifact
     /// (windows_installer.zig). Windows only.
     installer: bool = false,
+    /// `--install-scope`: who the setup program installs for. Only with
+    /// `installer`; null when the flag was not given (per user).
+    install_scope: ?InstallScope = null,
     /// The process environment, when the caller has one (the CLI). The
     /// Android artifact probes it for the SDK/NDK toolchain to assemble
     /// the debug APK; without it the generated project is still complete
@@ -211,7 +214,15 @@ pub fn artifactName(buffer: []u8, metadata: manifest_tool.Metadata, target: Pack
     });
 }
 
+/// Who a Windows setup program installs for: `user` (the default) or
+/// `machine` (all users, under Program Files, with administrator approval).
+pub const InstallScope = windows_installer.Scope;
+
 pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) !PackageStats {
+    if (options.install_scope != null and (!options.installer or options.target != .windows)) {
+        std.debug.print("error: --install-scope applies to the Windows setup program; pass it with --target windows --installer\n", .{});
+        return error.InstallScopeRequiresInstaller;
+    }
     // Keep the manifest's accessory-app safety invariant at the artifact
     // boundary too. CLI package verbs and direct callers receive Metadata,
     // not the typed manifest that `native validate` checks, so without this
@@ -295,7 +306,7 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
     return stats;
 }
 
-/// The per-user setup program or the update archive, beside the artifact
+/// The setup program or the update archive, beside the artifact
 /// directory, for the architecture of the packaged executable.
 fn createWindowsImageFile(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions, kind: enum { setup, update_archive }) ![]const u8 {
     const binary_path = options.binary_path orelse {
@@ -318,6 +329,7 @@ fn createWindowsImageFile(allocator: std.mem.Allocator, io: std.Io, options: Pac
         .executable = executable,
         .arch = arch,
         .output_path = path,
+        .scope = options.install_scope orelse .user,
     };
     switch (kind) {
         .setup => try windows_installer.createSetup(allocator, io, image_options),
@@ -4060,6 +4072,57 @@ test "notarization refuses unsigned non-macos and uncredentialed packages before
         .signing = .{ .mode = .identity, .identity = "Developer ID Application: Test" },
         .notarize = true,
     }));
+}
+
+test "an install scope is refused without a Windows setup program, before artifact creation" {
+    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.scope", .name = "scope-demo", .version = "1.0.0" };
+    try std.testing.expectError(error.InstallScopeRequiresInstaller, createPackage(std.testing.allocator, std.testing.io, .{
+        .metadata = metadata,
+        .target = .windows,
+        .output_path = ".zig-cache/test-install-scope-no-installer",
+        .install_scope = .machine,
+    }));
+    try std.testing.expectError(error.InstallScopeRequiresInstaller, createPackage(std.testing.allocator, std.testing.io, .{
+        .metadata = metadata,
+        .target = .linux,
+        .output_path = ".zig-cache/test-install-scope-linux",
+        .installer = true,
+        .install_scope = .user,
+    }));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, ".zig-cache/test-install-scope-no-installer", .{}));
+}
+
+test "a Windows package with --install-scope machine writes a setup program for all users" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-package-install-scope";
+    try cwd.deleteTree(io, root);
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/assets");
+    const pe = testSubsystemPeBytes(2);
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/scope-demo.exe", .data = &pe });
+
+    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.scope", .name = "scope-demo", .version = "1.0.0" };
+    const stats = try createPackage(allocator, io, .{
+        .metadata = metadata,
+        .target = .windows,
+        .output_path = root ++ "/scope-demo-windows",
+        .binary_path = root ++ "/scope-demo.exe",
+        .assets_dir = root ++ "/assets",
+        .installer = true,
+        .install_scope = .machine,
+    });
+    const installer_path = stats.installer_path.?;
+    defer allocator.free(installer_path);
+    const setup = try cwd.readFileAlloc(io, installer_path, allocator, .unlimited);
+    defer allocator.free(setup);
+    const setup_payload = @import("windows_install_payload");
+    const install_config = @import("windows_install_config");
+    const trailer = setup_payload.find(setup[setup.len - setup_payload.trailer_len ..], setup.len).?;
+    var parsed = try install_config.parse(allocator, setup[@intCast(trailer.config_offset)..][0..@intCast(trailer.config_size)]);
+    defer parsed.deinit();
+    try std.testing.expectEqual(InstallScope.machine, parsed.value.scope);
 }
 
 test "native-only windows package ships no WebView2 loader and reports web layer none" {

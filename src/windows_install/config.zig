@@ -2,7 +2,8 @@
 //! install image as `app\native-install.json`. The setup program, the
 //! launcher and the uninstaller read it to name the install folder, the
 //! executable they start, the shortcut, the uninstall entry, and the
-//! registry values the app registers under HKCU\Software\Classes.
+//! registry values the app registers under Software\Classes (in HKCU, or
+//! HKLM for an installation for all users).
 //!
 //! The setup payload is checked against its SHA-256 before anything is
 //! read, but the values still name paths and registry keys, so every
@@ -14,9 +15,9 @@ const std = @import("std");
 pub const file_name = "native-install.json";
 pub const format_version: u32 = 1;
 
-/// A string value the installer sets under HKCU. `{launcher}` in `value`
-/// becomes the installed launcher's path and `{install}` the install
-/// folder.
+/// A string value the installer sets under HKCU (HKLM for an installation
+/// for all users). `{launcher}` in `value` becomes the installed
+/// launcher's path and `{install}` the install folder.
 pub const RegistryValue = struct {
     key: []const u8,
     /// Empty for the key's default value.
@@ -33,6 +34,15 @@ pub const RegistryCleanup = struct {
     if_value: ?[]const u8 = null,
 };
 
+/// Who the setup program installs for.
+pub const Scope = enum {
+    /// The current user, under %LOCALAPPDATA%\Programs, without
+    /// administrator rights.
+    user,
+    /// Every user, under %ProgramFiles%, with administrator approval.
+    machine,
+};
+
 pub const InstallConfig = struct {
     format: u32 = format_version,
     bundle_id: []const u8,
@@ -47,11 +57,23 @@ pub const InstallConfig = struct {
     icon: []const u8 = "",
     registry: []const RegistryValue = &.{},
     registry_cleanup: []const RegistryCleanup = &.{},
+    /// Only the setup payload's copy can say `machine`. The image every
+    /// installation keeps is also the update archive, the same for both
+    /// scopes, so its copy keeps the default, and an installed app tells
+    /// its scope from the registry (machine.zig).
+    scope: Scope = .user,
+    /// The update keys the app's manifest trusts, comma-separated
+    /// (`public_key`, then `public_keys`), or empty without updates. An
+    /// installation for all users verifies a release's signed feed with
+    /// these again, in the elevated process that installs it.
+    update_public_keys: []const u8 = "",
 };
 
 pub const max_config_bytes: usize = 64 * 1024;
 pub const max_registry_values: usize = 256;
 pub const max_text_bytes: usize = 256;
+/// Four base64 Ed25519 keys and their commas fit with room to spare.
+pub const max_public_keys_bytes: usize = 256;
 pub const classes_prefix = "Software\\Classes\\";
 /// In a registry value: the installed launcher's path.
 pub const launcher_placeholder = "{launcher}";
@@ -82,6 +104,10 @@ pub fn validate(config: InstallConfig) ValidationError!void {
     if (!isText(config.version) or config.version.len == 0) return error.InvalidInstallConfig;
     if (!isText(config.publisher)) return error.InvalidInstallConfig;
     if (config.icon.len > 0 and !isRelativePath(config.icon)) return error.InvalidInstallConfig;
+    if (config.update_public_keys.len > max_public_keys_bytes) return error.InvalidInstallConfig;
+    for (config.update_public_keys) |byte| {
+        if (byte <= 0x20 or byte >= 0x7f) return error.InvalidInstallConfig;
+    }
     if (config.registry.len > max_registry_values or config.registry_cleanup.len > max_registry_values) return error.InvalidInstallConfig;
     for (config.registry) |entry| {
         if (!isClassesKey(entry.key) or !isText(entry.name) or entry.value.len > 1024 or hasControl(entry.value)) return error.InvalidInstallConfig;
@@ -93,8 +119,8 @@ pub fn validate(config: InstallConfig) ValidationError!void {
     }
 }
 
-/// The folder under `%LOCALAPPDATA%\Programs` the app installs into: its
-/// display name with the characters Windows does not allow in a file
+/// The folder under `%LOCALAPPDATA%\Programs` (or `%ProgramFiles%`) the
+/// app installs into: its display name with the characters Windows does not allow in a file
 /// name removed, or the bundle id when nothing usable is left.
 pub fn installFolderName(output: []u8, display_name: []const u8, bundle_id: []const u8) ![]const u8 {
     var length: usize = 0;
@@ -116,7 +142,8 @@ pub fn installFolderName(output: []u8, display_name: []const u8, bundle_id: []co
     return name;
 }
 
-/// The registry key of the app's entry in Settings > Apps, under HKCU.
+/// The registry key of the app's entry in Settings > Apps, under HKCU, or
+/// HKLM for an installation for all users.
 pub fn uninstallKey(output: []u8, bundle_id: []const u8) ![]const u8 {
     return std.fmt.bufPrint(output, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{s}", .{bundle_id});
 }
@@ -229,6 +256,41 @@ test "install config refuses names and keys that escape their place" {
     try std.testing.expectError(error.InvalidInstallConfig, validate(config));
 }
 
+test "configs written before scopes and update keys parse with the defaults" {
+    const old =
+        \\{"format":1,"bundle_id":"dev.example.notes","name":"notes","display_name":"Acme Notes","version":"1.2.3","executable":"notes.exe"}
+    ;
+    var parsed = try parse(std.testing.allocator, old);
+    defer parsed.deinit();
+    try std.testing.expectEqual(Scope.user, parsed.value.scope);
+    try std.testing.expectEqualStrings("", parsed.value.update_public_keys);
+}
+
+test "a machine scope and update keys round-trip, and bad values are refused" {
+    var config = test_config;
+    config.scope = .machine;
+    config.update_public_keys = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=,wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo=";
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    try write(config, &output.writer);
+    var parsed = try parse(std.testing.allocator, output.written());
+    defer parsed.deinit();
+    try std.testing.expectEqual(Scope.machine, parsed.value.scope);
+    try std.testing.expectEqualStrings(config.update_public_keys, parsed.value.update_public_keys);
+
+    const unknown_scope =
+        \\{"bundle_id":"dev.example.notes","name":"notes","display_name":"Acme Notes","version":"1.2.3","executable":"notes.exe","scope":"system"}
+    ;
+    try std.testing.expectError(error.InvalidInstallConfig, parse(std.testing.allocator, unknown_scope));
+    config = test_config;
+    config.update_public_keys = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=, x";
+    try std.testing.expectError(error.InvalidInstallConfig, validate(config));
+    config.update_public_keys = "key\n";
+    try std.testing.expectError(error.InvalidInstallConfig, validate(config));
+    config.update_public_keys = "a" ** (max_public_keys_bytes + 1);
+    try std.testing.expectError(error.InvalidInstallConfig, validate(config));
+}
+
 test "install folders take the display name without forbidden characters" {
     var buffer: [128]u8 = undefined;
     try std.testing.expectEqualStrings("Acme Notes", try installFolderName(&buffer, "Acme Notes", "dev.example.notes"));
@@ -238,7 +300,7 @@ test "install folders take the display name without forbidden characters" {
     try std.testing.expectEqualStrings("dev.example.notes", try installFolderName(&buffer, "nul", "dev.example.notes"));
 }
 
-test "the uninstall entry lives under the current user's Uninstall key" {
+test "the uninstall entry lives under the Uninstall key" {
     var buffer: [256]u8 = undefined;
     try std.testing.expectEqualStrings(
         "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\dev.example.notes",

@@ -1,12 +1,15 @@
 //! `native package --target windows --installer`: turns the Windows
-//! artifact directory into a per-user setup program.
+//! artifact directory into a setup program that installs per user, or,
+//! with `--install-scope machine`, for all users.
 //!
 //! The artifact directory becomes the install image: it gains
 //! `native-install.json` (the install configuration) and
 //! `native-launcher.exe` (the launcher the setup program copies to the
 //! stable `<root>\<name>.exe`). setup.exe is the launcher program with the
 //! configuration and a ZIP of the image appended, followed by a trailer
-//! carrying their SHA-256 (src/windows_install/payload.zig).
+//! carrying their SHA-256 (src/windows_install/payload.zig). The image is
+//! the same for both scopes, and so is the update archive; only the
+//! configuration the setup program carries names the scope.
 
 const std = @import("std");
 const manifest_tool = @import("manifest.zig");
@@ -18,6 +21,9 @@ const setup_payload = @import("windows_install_payload");
 pub const launcher_file_in_image = "native-launcher.exe";
 pub const launcher_x86_64 = @embedFile("windows_launcher_x86_64");
 pub const launcher_aarch64 = @embedFile("windows_launcher_aarch64");
+
+/// Who a setup program installs for (`--install-scope`).
+pub const Scope = install_config.Scope;
 
 pub const Arch = enum {
     x86_64,
@@ -39,6 +45,9 @@ pub const Options = struct {
     executable: []const u8,
     arch: Arch,
     output_path: []const u8,
+    /// The setup program's scope; the image and update archive do not
+    /// depend on it.
+    scope: Scope = .user,
 };
 
 /// The setup program's file name: `<name>-<version>-windows-<arch>-setup.exe`.
@@ -56,16 +65,26 @@ pub fn createSetup(allocator: std.mem.Allocator, io: std.Io, options: Options) !
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const image = try buildImage(arena, io, options);
+    const setup_config = switch (options.scope) {
+        .user => image.config,
+        .machine => machine: {
+            var config = image.install_config;
+            config.scope = .machine;
+            var writer: std.Io.Writer.Allocating = .init(arena);
+            try install_config.write(config, &writer.writer);
+            break :machine writer.written();
+        },
+    };
 
     const program = options.arch.launcher();
     const trailer = setup_payload.encode(.{
         .config_offset = program.len,
-        .config_size = image.config.len,
-        .zip_offset = program.len + image.config.len,
+        .config_size = setup_config.len,
+        .zip_offset = program.len + setup_config.len,
         .zip_size = image.zip.len,
-        .sha256 = setup_payload.digest(image.config, image.zip),
+        .sha256 = setup_payload.digest(setup_config, image.zip),
     });
-    try writeAtomically(io, options.output_path, &.{ program, image.config, image.zip, &trailer });
+    try writeAtomically(io, options.output_path, &.{ program, setup_config, image.zip, &trailer });
 }
 
 /// The ZIP of the install image the updater downloads: the same image a
@@ -78,6 +97,7 @@ pub fn createUpdateArchive(allocator: std.mem.Allocator, io: std.Io, options: Op
 }
 
 const Image = struct {
+    install_config: install_config.InstallConfig,
     config: []const u8,
     zip: []const u8,
 };
@@ -107,7 +127,7 @@ fn buildImage(arena: std.mem.Allocator, io: std.Io, options: Options) !Image {
     }
     var zip: std.Io.Writer.Allocating = .init(arena);
     try zip_writer.write(arena, &zip.writer, image.items);
-    return .{ .config = config_bytes, .zip = zip.written() };
+    return .{ .install_config = config, .config = config_bytes, .zip = zip.written() };
 }
 
 fn writeAtomically(io: std.Io, path: []const u8, parts: []const []const u8) !void {
@@ -122,9 +142,10 @@ fn writeAtomically(io: std.Io, path: []const u8, parts: []const []const u8) !voi
 }
 
 /// The install configuration for an app: its identity, executable and
-/// icon, and the HKCU\Software\Classes values its file associations and
-/// URL schemes need, pointing at the installed launcher so a pending
-/// version switch also applies when a document or link opens the app.
+/// icon, the Software\Classes values its file associations and URL
+/// schemes need, pointing at the installed launcher so a pending version
+/// switch also applies when a document or link opens the app, and the
+/// update keys its manifest trusts.
 pub fn installConfig(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata, executable: []const u8, has_icon: bool) !install_config.InstallConfig {
     var registry: std.ArrayList(install_config.RegistryValue) = .empty;
     var cleanup: std.ArrayList(install_config.RegistryCleanup) = .empty;
@@ -157,6 +178,16 @@ pub fn installConfig(allocator: std.mem.Allocator, metadata: manifest_tool.Metad
     // the uninstaller removes it with the rest of the app.
     try cleanup.append(allocator, .{ .key = try std.fmt.allocPrint(allocator, "Software\\Classes\\AppUserModelId\\{s}", .{metadata.id}) });
 
+    // The same list the app's updater verifies feeds with.
+    var update_keys: std.ArrayList(u8) = .empty;
+    if (metadata.updates.public_key) |primary| {
+        try update_keys.appendSlice(allocator, primary);
+        for (metadata.updates.public_keys) |key| {
+            try update_keys.append(allocator, ',');
+            try update_keys.appendSlice(allocator, key);
+        }
+    }
+
     return .{
         .bundle_id = metadata.id,
         .name = metadata.name,
@@ -166,6 +197,7 @@ pub fn installConfig(allocator: std.mem.Allocator, metadata: manifest_tool.Metad
         .icon = if (has_icon) "app-icon.ico" else "",
         .registry = try registry.toOwnedSlice(allocator),
         .registry_cleanup = try cleanup.toOwnedSlice(allocator),
+        .update_public_keys = try update_keys.toOwnedSlice(allocator),
     };
 }
 
@@ -198,6 +230,61 @@ test "an app's associations and URL schemes register through the installed launc
     const identity = config.registry_cleanup[config.registry_cleanup.len - 1];
     try std.testing.expectEqualStrings("Software\\Classes\\AppUserModelId\\dev.example.notes", identity.key);
     try std.testing.expect(identity.name == null);
+    // No updates block, no keys.
+    try std.testing.expectEqualStrings("", config.update_public_keys);
+    try std.testing.expectEqual(Scope.user, config.scope);
+}
+
+test "a setup program for all users names its scope, and every image carries the update keys" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-windows-machine-setup";
+    try cwd.deleteTree(io, root);
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/artifact/bin");
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/notes.exe", .data = "app" });
+
+    const metadata: manifest_tool.Metadata = .{
+        .id = "dev.example.notes",
+        .name = "notes",
+        .version = "1.2.3",
+        .updates = .{
+            .feed_url = "https://example.com/{target}/native-update.json",
+            .public_key = "wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo=",
+            .public_keys = &.{"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="},
+        },
+    };
+    const keys = "wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo=,11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+    const options: Options = .{ .artifact_dir = root ++ "/artifact", .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/notes-setup.exe", .scope = .machine };
+    try createSetup(allocator, io, options);
+
+    const setup = try cwd.readFileAlloc(io, root ++ "/notes-setup.exe", allocator, .unlimited);
+    defer allocator.free(setup);
+    const trailer = setup_payload.find(setup[setup.len - setup_payload.trailer_len ..], setup.len).?;
+    const config_bytes = setup[@intCast(trailer.config_offset)..][0..@intCast(trailer.config_size)];
+    const zip_bytes = setup[@intCast(trailer.zip_offset)..][0..@intCast(trailer.zip_size)];
+    try std.testing.expectEqualSlices(u8, &trailer.sha256, &setup_payload.digest(config_bytes, zip_bytes));
+    var setup_config = try install_config.parse(allocator, config_bytes);
+    defer setup_config.deinit();
+    try std.testing.expectEqual(Scope.machine, setup_config.value.scope);
+    try std.testing.expectEqualStrings(keys, setup_config.value.update_public_keys);
+
+    // The image keeps the default scope, so the update archive serves
+    // installations of either scope.
+    const image_config_bytes = try cwd.readFileAlloc(io, root ++ "/artifact/" ++ install_config.file_name, allocator, .limited(install_config.max_config_bytes));
+    defer allocator.free(image_config_bytes);
+    var image_config = try install_config.parse(allocator, image_config_bytes);
+    defer image_config.deinit();
+    try std.testing.expectEqual(Scope.user, image_config.value.scope);
+    try std.testing.expectEqualStrings(keys, image_config.value.update_public_keys);
+
+    var archive_options = options;
+    archive_options.output_path = root ++ "/notes-update.zip";
+    try createUpdateArchive(allocator, io, archive_options);
+    const update_archive = try cwd.readFileAlloc(io, root ++ "/notes-update.zip", allocator, .unlimited);
+    defer allocator.free(update_archive);
+    try std.testing.expectEqualSlices(u8, zip_bytes, update_archive);
 }
 
 test "setup.exe carries the launcher, its configuration and the install image" {

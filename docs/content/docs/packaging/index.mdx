@@ -299,7 +299,52 @@ An installed app can update itself: add `--update-archive` to also write the arc
 
 Uninstall from Settings > Apps, or run `<name>.exe --uninstall` (`--silent` skips the confirmation). It removes the shortcut, the registry entries (including the notification identity the app registers under `HKCU\Software\Classes\AppUserModelId\<bundle-id>`) and the install folder. The app's data under `%LOCALAPPDATA%\<bundle-id>` stays.
 
-The SDK does not sign the setup program or the launcher. Sign `bin\<name>.exe` before packaging and the setup program after it; the launcher the setup program installs stays unsigned. The installer installs per user only; a per-machine install under Program Files is not supported.
+The SDK does not sign the setup program or the launcher. Sign `bin\<name>.exe` before packaging and the setup program after it; the launcher the setup program installs stays unsigned.
+
+### Installer for all users
+
+```bash
+native package --target windows --manifest app.json --binary zig-out/bin/MyApp.exe --installer --install-scope machine
+```
+
+`--install-scope machine` writes a setup program that installs the app for every user of the computer. It asks for administrator approval through a UAC prompt, installs, and then starts the app as the user who ran it, without administrator rights. `--install-scope user` is the per-user installer above and the default. The flag requires `--installer` and `--target windows`.
+
+<table>
+  <thead>
+    <tr>
+      <th>Installed</th>
+      <th>Where</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>The app</td>
+      <td><code>{"%ProgramFiles%\\<display name>\\app\\"}</code>; users run it but cannot change it</td>
+    </tr>
+    <tr>
+      <td>The launcher</td>
+      <td><code>{"%ProgramFiles%\\<display name>\\<name>.exe"}</code></td>
+    </tr>
+    <tr>
+      <td>Start menu shortcut</td>
+      <td>In the Start menu of every user</td>
+    </tr>
+    <tr>
+      <td>Settings &gt; Apps entry</td>
+      <td><code>{"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\<bundle-id>"}</code></td>
+    </tr>
+    <tr>
+      <td>File associations and URL schemes</td>
+      <td>Under <code>HKLM\Software\Classes</code>; a user's own <code>HKCU\Software\Classes</code> entries still take precedence for that user</td>
+    </tr>
+  </tbody>
+</table>
+
+The setup program refuses to install for all users while the current account has its own per-user installation of the app; uninstall that one first. It does not move a per-user installation. `--silent` skips the dialogs as before; a process that already runs elevated, such as a deployment tool running as an administrator, installs without the UAC prompt. Running a setup program for all users again updates that installation.
+
+Uninstall from Settings > Apps, or run `<name>.exe --uninstall`; removing an installation for all users also asks for administrator approval. Each user's app data stays.
+
+Both scopes use the same update archive. An app installed for all users updates on restart, after one UAC prompt (see [Updates](/docs/updates#current-limits)).
 
 ## Frontend assets
 

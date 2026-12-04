@@ -20,7 +20,7 @@ Who runs the update depends on the platform:
     </tr>
     <tr>
       <td>Windows</td>
-      <td>The app runs it: it asks the updater to check, download, and restart, follows its progress, and shows its own UI (see <a href="#drive-updates-from-the-app">Drive updates from the app</a>). Apps installed by the SDK's <a href="/docs/packaging#per-user-installer">per-user setup program</a>. A downloaded release is staged beside the installed one and moves into place when the app restarts or next launches.</td>
+      <td>The app runs it: it asks the updater to check, download, and restart, follows its progress, and shows its own UI (see <a href="#drive-updates-from-the-app">Drive updates from the app</a>). Apps installed by the SDK's setup program, <a href="/docs/packaging#per-user-installer">per user</a> or <a href="/docs/packaging#installer-for-all-users">for all users</a>. For a per-user install, a downloaded release is staged beside the installed one and moves into place when the app restarts or next launches. An install for all users installs it when the app restarts, after one UAC prompt.</td>
     </tr>
     <tr>
       <td>Linux</td>
@@ -219,7 +219,7 @@ On Windows, and on macOS with `"mode": "app"`, the app controls the update UI. O
     </tr>
     <tr>
       <td><code>native-sdk.updates.restart</code></td>
-      <td>Requests installation and relaunch. On protected macOS installs it answers <code>ok</code> while the app stays open for administrator approval. After successful submission the host quits, even when the updates channel is closed.</td>
+      <td>Requests installation and relaunch. On protected macOS installs it answers <code>ok</code> while the app stays open for administrator approval. After successful submission the host quits, even when the updates channel is closed. On a Windows install for all users it shows the UAC prompt before it answers, and answers <code>restart_failed</code> when the prompt is declined.</td>
     </tr>
     <tr>
       <td><code>native-sdk.updates.notes</code></td>
@@ -357,7 +357,7 @@ export function updateVersion(model: Model): Uint8Array {
 
 A staged release waits in `ready` until the app asks to restart, and otherwise:
 
-- On Windows it applies at the next launch: the launcher the setup program installed moves it into place before it starts the app, whichever way the app is opened (Start menu, a document, a link).
+- On a per-user Windows install it applies at the next launch: the launcher the setup program installed moves it into place before it starts the app, whichever way the app is opened (Start menu, a document, a link). An install for all users never installs a release at launch; it stays `ready` until the app asks to restart.
 - On a user-writable macOS install it installs when the app quits normally: a helper replaces the `.app` once the process has exited, without reopening it. A release staged before a crash or a forced quit stays `ready` at the next launch and installs at the next quit.
 
 Protected macOS installs keep the verified ZIP in the current user’s temporary directory for this launch. Quitting before submitting a restart discards that release at the next launch. If its ZIP disappears or changes size, restart returns `restart_failed` and the app can download again. The next launch reports `last updated` only if the submitted target version is running. Installation failures have no separate result record.
@@ -406,13 +406,15 @@ On Windows it then:
 6. Unpacks the archive into `app.next\` beside the installed `app\`, and requires its install configuration to name this app, the signed version, and the same executable, built for this architecture.
 7. Marks the staged copy complete. With nothing running from `app\`, the launcher renames `app\` to `app.prev\` and `app.next\` to `app\`, and a launch after an interrupted switch finishes or reverts it.
 
+An install for all users runs steps 6 and 7 in a folder of the current user, `%LOCALAPPDATA%\native-sdk-updates\<bundle-id>\`, and keeps the signed feed there with the archive. On `restart`, the launcher it starts through the UAC prompt waits for the app to exit and copies the feed and the archive into the install folder. From those copies it verifies the feed again with the keys of the installed version, matches bundle ID, target, a newer version, size, and SHA-256, and repeats step 6 before the switch. The user's own launcher then starts the new version, without administrator rights.
+
 Unsigned and ad-hoc apps can use the Ed25519 trust path for development. Public releases should still be Developer ID signed and notarized so Gatekeeper can identify the developer and validate the downloaded app independently.
 
 ## Current limits
 
 - macOS requests administrator approval when the bundle or its parent is not writable, or the bundle belongs to another user. Authorized installs require a canonical path on the writable system Data volume, a Developer ID app without the App Sandbox entitlement, and its same-team helper. Translocated apps, external or network volumes, and read-only disks cannot use authorization.
 - The system job starts the bundled helper by path using the deprecated `SMJobSubmit` API. For this launch, each path component must belong to root, an administrator, or the user requesting the update. Group write access is allowed only for wheel or admin. World write access and ACL entries that grant write access prevent the launch. A standard user can update an app an administrator installed in `/Applications`, and an app they dragged there with Finder themselves; the bundle keeps its owner. A path another standard user can modify reports `read_only`.
-- Windows: only apps installed per user by the SDK's setup program update; a development build or a copied folder reports `not_installed`. The updater does not check the Authenticode signature of a release, and the previous version stays in `app.prev\` without an automatic rollback.
+- Windows: apps installed by the SDK's setup program update; a development build or a copied folder reports `not_installed`. An install for all users updates through one UAC prompt on an explicit `restart`, never automatically at launch; declining the prompt answers `restart_failed`, and the release stays `ready`. Its elevated launcher verifies the signed feed again with the keys the installed version carries. The updater does not check the Authenticode signature of a release, and the previous version stays in `app.prev\` without an automatic rollback.
 - Linux support is pending.
 - Full ZIP releases are supported. Delta updates, channels, phased rollout, skipped-version preferences, and automatic background installation are not implemented yet.
 - An app renamed in Finder is supported; the update ZIP may keep its original bundle filename.
