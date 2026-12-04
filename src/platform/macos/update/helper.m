@@ -111,8 +111,7 @@ int main(int argc, char **argv) {
         if (_NSGetExecutablePath(exe, &capacity)) return NativeUpdateBadTarget;
         NSString *target = @(argv[1]), *helper = @(exe);
         if (![helper isEqual:[target stringByAppendingPathComponent:@"Contents/Helpers/native-update"]]) return NativeUpdateBadTarget;
-        if (NativeUpdateLaunchPathTrust(helper, (uid_t)uid, NativeUpdateAdminOwner) != NativeUpdateDirectLaunch ||
-            !NativeUpdateSignedHelper(target, helper))
+        if (!NativeUpdateLaunchPathTrusted(helper, (uid_t)uid, NativeUpdateAdminOwner) || !NativeUpdateSignedHelper(target, helper))
             return NativeUpdateBadTarget;
         __block int lock = -1;
         __block NSString *work = nil;
