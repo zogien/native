@@ -887,6 +887,16 @@ pub fn build(b: *std.Build) void {
         icon_step.dependOn(&icon_packaged_run.step);
         test_step.dependOn(icon_step);
 
+        // The notification-area icon against the same production host (see
+        // src/platform/windows/tray_test.cpp): owned by its own hidden
+        // top-level window rather than an app window, one action per
+        // click, and, where the desktop has a notification area, added
+        // again after an Explorer restart.
+        const tray_test = windowsHostHarness(b, "windows-tray-test", "src/platform/windows/tray_test.cpp", loop_target, optimize);
+        const tray_run = windowsHostHarnessRun(b, tray_test, loop_target);
+        b.step("test-windows-tray", "Verify the Windows host's tray icon owner, click events and Explorer restarts").dependOn(&tray_run.step);
+        test_step.dependOn(&tray_run.step);
+
         // Opening paths with other apps against the same production host
         // (see src/platform/windows/open_path_test.cpp): default-app
         // queries, missing paths, unassociated files and unregistered

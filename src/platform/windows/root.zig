@@ -223,7 +223,8 @@ extern fn native_sdk_windows_request_dialog(host: *WindowsHost, request: *const 
 extern fn native_sdk_windows_cancel_dialog(host: *WindowsHost, id: u64) void;
 extern fn native_sdk_windows_poll_dialog_result(host: *WindowsHost, buffer: [*]u8, buffer_len: usize, result: *WindowsDialogResult) c_int;
 extern fn native_sdk_windows_show_notification(host: *WindowsHost, title: [*]const u8, title_len: usize, subtitle: [*]const u8, subtitle_len: usize, body: [*]const u8, body_len: usize, notification_id: [*]const u8, notification_id_len: usize, action_label: [*]const u8, action_label_len: usize, token: [*]const u8, token_len: usize) c_int;
-extern fn native_sdk_windows_create_tray(host: *WindowsHost, icon_path: [*]const u8, icon_path_len: usize, tooltip: [*]const u8, tooltip_len: usize, activation_command: [*]const u8, activation_command_len: usize, alternate_activation_command: [*]const u8, alternate_activation_command_len: usize, open_command: [*]const u8, open_command_len: usize) c_int;
+extern fn native_sdk_windows_create_tray(host: *WindowsHost, icon_path: [*]const u8, icon_path_len: usize, tooltip: [*]const u8, tooltip_len: usize, visible: c_int, activation_command: [*]const u8, activation_command_len: usize, alternate_activation_command: [*]const u8, alternate_activation_command_len: usize, open_command: [*]const u8, open_command_len: usize) c_int;
+extern fn native_sdk_windows_update_tray_shell(host: *WindowsHost, icon_path: [*]const u8, icon_path_len: usize, tooltip: [*]const u8, tooltip_len: usize, visible: c_int, activation_command: [*]const u8, activation_command_len: usize, alternate_activation_command: [*]const u8, alternate_activation_command_len: usize, open_command: [*]const u8, open_command_len: usize) c_int;
 extern fn native_sdk_windows_update_tray_menu(host: *WindowsHost, item_ids: [*]const u32, labels: [*]const [*]const u8, label_lens: [*]const usize, separators: [*]const c_int, enabled_flags: [*]const c_int, details: [*]const [*]const u8, detail_lens: [*]const usize, roles: [*]const c_int, keys: [*]const [*]const u8, key_lens: [*]const usize, modifiers: [*]const u32, count: usize) c_int;
 extern fn native_sdk_windows_remove_tray(host: *WindowsHost) void;
 extern fn native_sdk_windows_add_recent_document(host: *WindowsHost, path: [*]const u8, path_len: usize) c_int;
@@ -533,6 +534,7 @@ pub const WindowsPlatform = struct {
                 .poll_dialog_result_fn = if (self.web_engine == .system) pollDialogResult else null,
                 .show_notification_fn = showNotification,
                 .create_tray_fn = createTray,
+                .update_tray_shell_fn = updateTrayShell,
                 .update_tray_menu_fn = updateTrayMenu,
                 .remove_tray_fn = removeTray,
                 .open_external_url_fn = openExternalUrl,
@@ -1829,6 +1831,7 @@ fn createTray(context: ?*anyopaque, status_item_id: platform_mod.StatusItemId, o
         options.icon_path.len,
         options.tooltip.ptr,
         options.tooltip.len,
+        @intFromBool(options.visible),
         options.activation_command.ptr,
         options.activation_command.len,
         options.alternate_activation_command.ptr,
@@ -1839,6 +1842,26 @@ fn createTray(context: ?*anyopaque, status_item_id: platform_mod.StatusItemId, o
     if (options.items.len > 0) {
         try updateTrayMenu(context, status_item_id, options.items);
     }
+}
+
+fn updateTrayShell(context: ?*anyopaque, status_item_id: platform_mod.StatusItemId, shell: platform_mod.TrayShell) anyerror!void {
+    const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
+    if (status_item_id != platform_mod.primary_status_item_id) return error.UnsupportedService;
+    if (self.web_engine != .system) return error.UnsupportedService;
+    if (native_sdk_windows_update_tray_shell(
+        self.host,
+        shell.icon_path.ptr,
+        shell.icon_path.len,
+        shell.tooltip.ptr,
+        shell.tooltip.len,
+        @intFromBool(shell.visible),
+        shell.activation_command.ptr,
+        shell.activation_command.len,
+        shell.alternate_activation_command.ptr,
+        shell.alternate_activation_command.len,
+        shell.open_command.ptr,
+        shell.open_command.len,
+    ) == 0) return error.TrayUnavailable;
 }
 
 fn updateTrayMenu(context: ?*anyopaque, status_item_id: platform_mod.StatusItemId, items: []const platform_mod.TrayMenuItem) anyerror!void {
@@ -2518,9 +2541,9 @@ test "windows tray carries lifecycle commands rich rows and key equivalents into
     // source and catch signature/type drift.
     const host_source = @embedFile("webview2_host.cpp");
     try std.testing.expect(std.mem.indexOf(u8, host_source, "host->tray_activation_command = slice(activation_command, activation_command_len);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, host_source, "emitStatusCommand(host, hwnd, host->tray_alternate_activation_command);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, host_source, "emitStatusCommand(host, hwnd, host->tray_activation_command);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, host_source, "emitStatusCommand(host, hwnd, host->tray_open_command);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "emitStatusCommand(host, host->tray_alternate_activation_command);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "emitStatusCommand(host, host->tray_activation_command);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "emitStatusCommand(host, host->tray_open_command);") != null);
     const emit_at = std.mem.indexOf(u8, host_source, "static bool emitStatusCommand(") orelse return error.TestExpectedEqual;
     const emit_tail = host_source[emit_at..];
     const emit_end = std.mem.indexOf(u8, emit_tail, "static void showTrayMenu(") orelse return error.TestExpectedEqual;
@@ -2536,7 +2559,16 @@ test "windows tray carries lifecycle commands rich rows and key equivalents into
     try std.testing.expect(std.mem.indexOf(u8, host_source, "out->kind = kTrayAction;") != null);
     try std.testing.expect(std.mem.indexOf(u8, host_source, "out->tray_item_id = item.id;") != null);
     try std.testing.expect(std.mem.indexOf(u8, host_source, "event.tray_item_id = match.tray_item_id;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, host_source, "tray_event == NIN_SELECT || tray_event == NIN_KEYSELECT || tray_event == WM_LBUTTONUP") != null);
+    // Activation and the menu follow the semantic version-4 events only;
+    // reacting to the raw mouse messages as well ran every click twice.
+    const tray_at = std.mem.indexOf(u8, host_source, "static LRESULT CALLBACK trayWindowProc(") orelse return error.TestExpectedEqual;
+    const tray_tail = host_source[tray_at..];
+    const tray_end = std.mem.indexOf(u8, tray_tail, "static HWND ensureTrayWindow(") orelse return error.TestExpectedEqual;
+    const tray_proc = tray_tail[0..tray_end];
+    try std.testing.expect(std.mem.indexOf(u8, tray_proc, "if (tray_event == NIN_SELECT || tray_event == NIN_KEYSELECT) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tray_proc, "if (tray_event == WM_CONTEXTMENU) showTrayMenu(host, hwnd, anchor);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tray_proc, "WM_LBUTTONUP") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tray_proc, "WM_RBUTTONUP") == null);
 }
 
 test "windows chart fallback uses accessibility text when captions are absent" {
@@ -2588,7 +2620,7 @@ test "windows WM_CLOSE hide consults the live tray state and downgrades to a rea
     const close_at = std.mem.indexOf(u8, host_source, "case WM_CLOSE:");
     try std.testing.expect(close_at != null);
     const close_hook = host_source[close_at.?..];
-    const consult_at = std.mem.indexOf(u8, close_hook, "if (!host->tray_active)");
+    const consult_at = std.mem.indexOf(u8, close_hook, "if (!host->tray_active || !host->tray_visible)");
     const hide_at = std.mem.indexOf(u8, close_hook, "ShowWindow(hwnd, SW_HIDE);");
     try std.testing.expect(consult_at != null);
     try std.testing.expect(hide_at != null);
