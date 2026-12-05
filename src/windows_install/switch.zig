@@ -54,12 +54,12 @@ pub fn applyStaged(root: std.Io.Dir, io: std.Io) !Outcome {
     const had_current = exists(root, io, current);
     try root.writeFile(io, .{ .sub_path = journal, .data = "switching\n" });
     if (had_current) {
-        root.renamePreserve(current, root, previous, io) catch {
+        renameDirectory(root, io, current, previous) catch {
             root.deleteFile(io, journal) catch {};
             return .busy;
         };
     }
-    try root.renamePreserve(staged, root, current, io);
+    try renameDirectory(root, io, staged, current);
     root.deleteFile(io, current ++ "/" ++ staged_marker) catch {};
     try root.deleteFile(io, journal);
     return .switched;
@@ -71,13 +71,31 @@ pub fn recover(root: std.Io.Dir, io: std.Io) !void {
     if (!exists(root, io, journal)) return;
     if (!exists(root, io, current)) {
         if (exists(root, io, staged)) {
-            try root.renamePreserve(staged, root, current, io);
+            try renameDirectory(root, io, staged, current);
             root.deleteFile(io, current ++ "/" ++ staged_marker) catch {};
         } else if (exists(root, io, previous)) {
-            try root.renamePreserve(previous, root, current, io);
+            try renameDirectory(root, io, previous, current);
         }
     }
     try root.deleteFile(io, journal);
+}
+
+/// Darwin's Zig 0.16 renamePreserve fallback hard-links the source,
+/// which only works for files. Use the native exclusive directory rename
+/// when exercising the installer on macOS.
+pub fn renameDirectory(root: std.Io.Dir, io: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+    if (@import("builtin").os.tag != .macos) return root.renamePreserve(from, root, to, io);
+    const Darwin = struct {
+        extern "c" fn renameatx_np(c_int, [*:0]const u8, c_int, [*:0]const u8, c_uint) c_int;
+    };
+    const rename_excl = 4;
+    switch (std.posix.errno(Darwin.renameatx_np(root.handle, from.ptr, root.handle, to.ptr, rename_excl))) {
+        .SUCCESS => {},
+        .EXIST => return error.PathAlreadyExists,
+        .NOENT => return error.FileNotFound,
+        .ACCES, .PERM => return error.AccessDenied,
+        else => |err| return std.posix.unexpectedErrno(err),
+    }
 }
 
 /// Prepares app.next for a new staged copy, removing an earlier one.

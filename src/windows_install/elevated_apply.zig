@@ -147,7 +147,7 @@ fn archiveDigestMatches(io: std.Io, root: std.Io.Dir, expected_hex: []const u8) 
 /// version back.
 fn restoreCurrent(root: std.Io.Dir, io: std.Io) void {
     if (root.access(io, install_switch.current, .{})) |_| return else |_| {}
-    root.renamePreserve(install_switch.previous, root, install_switch.current, io) catch return;
+    install_switch.renameDirectory(root, io, install_switch.previous, install_switch.current) catch return;
     root.deleteFile(io, install_switch.journal) catch {};
 }
 
