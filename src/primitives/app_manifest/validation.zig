@@ -660,6 +660,16 @@ pub fn validateUpdates(updates: UpdateConfig) ValidationError!void {
     if (updates.mode == .app and updates.feed_url == null) return error.MissingRequiredField;
     if (updates.public_keys.len > 0 and updates.public_key == null) return error.MissingRequiredField;
     if (updates.public_keys.len > types.max_update_public_keys) return error.MissingRequiredField;
+    if (updates.channels) |channels| {
+        const url = updates.feed_url orelse return error.MissingRequiredField;
+        if (channels.len == 0) return error.InvalidName;
+        if (channels.len > 1 and std.mem.indexOf(u8, url, "{channel}") == null) return error.InvalidUrl;
+        for (channels, 0..) |name, i| {
+            if (name.len == 0 or name.len > 32 or !std.ascii.isLower(name[0])) return error.InvalidName;
+            for (name[1..]) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-') return error.InvalidName;
+            for (channels[0..i]) |previous| if (std.mem.eql(u8, previous, name)) return error.InvalidName;
+        }
+    }
     if (updates.feed_url) |url| {
         if (url.len > 4096) return error.InvalidUrl;
         if (!std.mem.startsWith(u8, url, "https://")) return error.InvalidUrl;
@@ -699,6 +709,8 @@ fn validateFeedUrlPlaceholders(url: []const u8) ValidationError!void {
                     "{target}"
                 else if (std.mem.startsWith(u8, rest, "{current_version}"))
                     "{current_version}"
+                else if (std.mem.startsWith(u8, rest, "{channel}"))
+                    "{channel}"
                 else
                     return error.InvalidUrl;
                 index += placeholder.len - 1;

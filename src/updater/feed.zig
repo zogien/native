@@ -82,6 +82,12 @@ pub const Release = struct {
     archive_bytes: u64,
     sha256: []const u8,
     release_notes: []const u8 = "",
+    channel: ?[]const u8 = null,
+    allow_downgrade: bool = false,
+
+    pub fn matchesChannel(self: Release, selected: []const u8) bool {
+        return self.channel == null or std.mem.eql(u8, self.channel.?, selected);
+    }
 };
 
 pub const VerifiedRelease = struct {
@@ -181,6 +187,17 @@ pub fn expandFeedUrl(output: []u8, template: []const u8, target: []const u8, cur
 
 /// `expandFeedUrl` with the result held to `policy`.
 pub fn expandFeedUrlWithPolicy(output: []u8, template: []const u8, target: []const u8, current_version: []const u8, policy: UrlPolicy) ![]const u8 {
+    return expandChannelUrl(output, template, target, current_version, "stable", policy);
+}
+
+pub fn channelNameValid(name: []const u8) bool {
+    if (name.len == 0 or name.len > 32 or !std.ascii.isLower(name[0])) return false;
+    for (name[1..]) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-') return false;
+    return true;
+}
+
+pub fn expandChannelUrl(output: []u8, template: []const u8, target: []const u8, current_version: []const u8, channel: []const u8, policy: UrlPolicy) ![]const u8 {
+    if (!channelNameValid(channel)) return error.InvalidUpdateFeedUrl;
     const scheme_len: usize = if (std.mem.startsWith(u8, template, "https://"))
         "https://".len
     else if (policy.allow_loopback_http and std.mem.startsWith(u8, template, "http://"))
@@ -204,6 +221,9 @@ pub fn expandFeedUrlWithPolicy(output: []u8, template: []const u8, target: []con
             } else if (std.mem.startsWith(u8, template[index..], "{current_version}")) {
                 replacement = current_version;
                 consumed = "{current_version}".len;
+            } else if (std.mem.startsWith(u8, template[index..], "{channel}")) {
+                replacement = channel;
+                consumed = "{channel}".len;
             } else return error.InvalidUpdateFeedUrl;
         } else if (template[index] == '}') return error.InvalidUpdateFeedUrl;
         if (replacement.len > output.len - length) return error.InvalidUpdateFeedUrl;
@@ -222,6 +242,7 @@ pub fn validateRelease(release: Release) !void {
 
 pub fn validateReleaseWithPolicy(release: Release, policy: UrlPolicy) !void {
     if (release.bundle_id.len == 0 or release.bundle_id.len > 128) return error.InvalidUpdatePayload;
+    if (release.channel) |name| if (!channelNameValid(name)) return error.InvalidUpdatePayload;
     _ = try parseVersion(release.version);
     if (!isTarget(release.target)) return error.InvalidUpdatePayload;
     if (!urlAllowed(release.archive_url, policy)) return error.InvalidUpdatePayload;
@@ -241,7 +262,15 @@ pub fn archiveUrlIsValid(value: []const u8) bool {
 pub fn releaseApplies(release: Release, bundle_id: []const u8, current_version: []const u8, target: []const u8) !bool {
     if (!std.mem.eql(u8, release.bundle_id, bundle_id)) return error.UpdateBundleMismatch;
     if (!std.mem.eql(u8, release.target, target)) return error.UpdateTargetMismatch;
-    return try versionOrder(current_version, release.version) == .lt;
+    return versionApplies(current_version, release.version, release.allow_downgrade);
+}
+
+pub fn versionApplies(installed: []const u8, candidate: []const u8, allow_downgrade: bool) !bool {
+    return switch (try versionOrder(installed, candidate)) {
+        .lt => true,
+        .eq => false,
+        .gt => allow_downgrade,
+    };
 }
 
 pub fn versionOrder(left: []const u8, right: []const u8) !std.math.Order {
@@ -275,6 +304,7 @@ fn parseVersion(value: []const u8) !Version {
 
 fn parseVersionPart(value: []const u8) !u64 {
     if (value.len == 0 or (value.len > 1 and value[0] == '0')) return error.InvalidVersion;
+    for (value) |c| if (!std.ascii.isDigit(c)) return error.InvalidVersion;
     return std.fmt.parseUnsigned(u64, value, 10) catch error.InvalidVersion;
 }
 
@@ -494,4 +524,12 @@ test "plain HTTP passes only to loopback hosts and only when testing asks for it
         try expandFeedUrlWithPolicy(&buffer, "http://127.0.0.1:8080/{target}/feed.json", "windows-x86_64", "1.0.0", .{ .allow_loopback_http = true }),
     );
     try std.testing.expectError(error.InvalidUpdateFeedUrl, expandFeedUrl(&buffer, "http://127.0.0.1:8080/{target}/feed.json", "windows-x86_64", "1.0.0"));
+}
+
+test "rollback authorization changes only the older-version case" {
+    for ([_]bool{ false, true }) |allow| {
+        try std.testing.expect(try versionApplies("1.0.0", "1.0.1", allow));
+        try std.testing.expect(!try versionApplies("1.0.0", "1.0.0", allow));
+        try std.testing.expectEqual(allow, try versionApplies("1.1.0", "1.0.1", allow));
+    }
 }

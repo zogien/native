@@ -147,7 +147,7 @@ fn archiveDigestMatches(io: std.Io, root: std.Io.Dir, expected_hex: []const u8) 
 /// version back.
 fn restoreCurrent(root: std.Io.Dir, io: std.Io) void {
     if (root.access(io, install_switch.current, .{})) |_| return else |_| {}
-    root.renamePreserve(install_switch.previous, root, install_switch.current, io) catch return;
+    install_switch.renameDirectory(root, io, install_switch.previous, install_switch.current) catch return;
     root.deleteFile(io, install_switch.journal) catch {};
 }
 
@@ -238,6 +238,7 @@ const TestRelease = struct {
     image_version: ?[]const u8 = null,
     /// Sign a digest of other bytes than the archive's.
     wrong_digest: bool = false,
+    allow_downgrade: bool = false,
 };
 
 const TestInstall = struct {
@@ -288,8 +289,8 @@ const TestInstall = struct {
 
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(if (release.wrong_digest) "other bytes" else zip, &digest, .{});
-        const payload = try std.fmt.allocPrint(allocator, "{{\"bundle_id\":\"{s}\",\"version\":\"{s}\",\"target\":\"{s}\",\"archive_url\":\"https://example.com/notes.zip\",\"archive_bytes\":{d},\"sha256\":\"{s}\"}}", .{
-            release.bundle_id, release.version, release.target, zip.len, &std.fmt.bytesToHex(digest, .lower),
+        const payload = try std.fmt.allocPrint(allocator, "{{\"bundle_id\":\"{s}\",\"version\":\"{s}\",\"target\":\"{s}\",\"archive_url\":\"https://example.com/notes.zip\",\"archive_bytes\":{d},\"sha256\":\"{s}\",\"allow_downgrade\":{}}}", .{
+            release.bundle_id, release.version, release.target, zip.len, &std.fmt.bytesToHex(digest, .lower), release.allow_downgrade,
         });
         defer allocator.free(payload);
         const envelope = try feed.testEnvelopeAlloc(allocator, release.signer, payload);
@@ -334,6 +335,17 @@ test "a signed, newer release for this app switches in and is recorded" {
     try std.testing.expectError(error.FileNotFound, install.root.access(std.testing.io, machine.root_feed_copy, .{}));
     try std.testing.expectError(error.FileNotFound, install.root.access(std.testing.io, machine.root_archive_copy, .{}));
     try install.root.access(std.testing.io, install_switch.previous ++ "/bin/version.txt", .{});
+}
+
+test "the elevated installer accepts a signed rollback" {
+    const keys = try testKeys();
+    var key_buffer: [44]u8 = undefined;
+    var install = try TestInstall.init(feed.testPublicKey(keys.trusted, &key_buffer));
+    defer install.deinit();
+    try install.stage(.{ .signer = keys.trusted, .version = "0.9.0", .allow_downgrade = true });
+    try apply(std.testing.allocator, std.testing.io, install.root, install.staging, test_target);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("0.9.0", try install.installedVersion(&buffer));
 }
 
 test "a release the installed keys did not sign, or that does not fit, is refused with app unchanged" {

@@ -1,4 +1,7 @@
 const std = @import("std");
+comptime {
+    _ = @import("install_policy.zig").native_sdk_install_release_applies;
+}
 const feed = @import("feed.zig");
 
 pub const VerifyResult = extern struct {
@@ -22,6 +25,8 @@ pub export fn native_sdk_update_verify_feed(
     current_version_len: usize,
     target_ptr: [*]const u8,
     target_len: usize,
+    channel_ptr: [*]const u8,
+    channel_len: usize,
     version_out: [*]u8,
     version_capacity: usize,
     archive_url_out: [*]u8,
@@ -48,6 +53,10 @@ pub export fn native_sdk_update_verify_feed(
     };
     defer verified.deinit(std.heap.page_allocator);
     const release = verified.release;
+    if (!release.matchesChannel(channel_ptr[0..channel_len])) {
+        result.error_code = 4;
+        return result;
+    }
     const applies = feed.releaseApplies(
         release,
         bundle_id_ptr[0..bundle_id_len],

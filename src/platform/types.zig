@@ -1465,6 +1465,8 @@ pub const AppInfo = struct {
     /// The manifest's feed URL, before the host expands `{target}` and
     /// `{current_version}` for this install.
     update_feed_url: []const u8 = "",
+    update_channels: []const []const u8 = &.{},
+    update_state_dir: ?[]const u8 = null,
     /// The trusted update keys: base64 Ed25519 public keys, comma-joined.
     update_public_key: []const u8 = "",
     update_check_on_start: bool = false,

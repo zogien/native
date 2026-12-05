@@ -21,7 +21,7 @@ static inline OSStatus NativeUpdateAcquire(AuthorizationRef *auth) {
 }
 
 static inline BOOL NativeUpdateSubmit(AuthorizationRef auth, NSString *path, NSString *archive,
-                                      uint64_t size, NSString *digest, NSString *version) {
+                                      uint64_t size, NSString *digest, NSString *version, NSData *envelope) {
     if (NativeUpdateModeForBundle(path) != NativeUpdateAuthorized) return NO;
     // AppKit is also built by existing generated projects. Load the same
     // system framework as the launch-at-login code without changing their link flags.
@@ -41,7 +41,7 @@ static inline BOOL NativeUpdateSubmit(AuthorizationRef auth, NSString *path, NSS
     NSString *uid = @(getuid()).stringValue;
     NSString *label = [NSString stringWithFormat:@"%@.native-update.%@", NativeUpdateInfo(path)[@"CFBundleIdentifier"], uid];
     NSArray *args = @[[path stringByAppendingPathComponent:@"Contents/Helpers/native-update"],
-                      path, archive, @(size).stringValue, digest, version, uid];
+                      path, archive, @(size).stringValue, digest, version, uid, [envelope base64EncodedStringWithOptions:0] ?: @""];
     NSDictionary *job = @{@"Label":label, @"ProgramArguments":args, @"RunAtLoad":@YES, @"LaunchOnlyOnce":@YES,
                           @"ProcessType":@"Interactive", @"EnableTransactions":@NO};
     removeJob(*domain, (__bridge CFStringRef)label, auth, true, NULL);

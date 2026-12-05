@@ -12,6 +12,7 @@ const keyboard_input = @import("keyboard_input.zig");
 const app_icon = canvas.app_icon;
 const updater_c_api = @import("../../updater/c_api.zig");
 const global_shortcuts = @import("global_shortcuts.zig");
+const channel_store = @import("../../updater/channel.zig");
 const update_feed = @import("../../updater/feed.zig");
 
 comptime {
@@ -202,7 +203,7 @@ extern fn native_sdk_appkit_destroy(host: *AppKitHost) void;
 extern fn native_sdk_appkit_set_window_color_scheme(host: *AppKitHost, window_id: u64, color_scheme: c_int) c_int;
 extern fn native_sdk_appkit_set_dock_icon_rgba(host: *AppKitHost, pixels: [*]const u8, width: usize, height: usize) void;
 extern fn native_sdk_appkit_set_dock_icon_file(host: *AppKitHost, path: [*]const u8, path_len: usize) void;
-extern fn native_sdk_appkit_configure_updates(host: *AppKitHost, feed_url: [*]const u8, feed_url_len: usize, public_key: [*]const u8, public_key_len: usize, check_on_start: c_int, target: [*]const u8, target_len: usize) void;
+extern fn native_sdk_appkit_configure_updates(host: *AppKitHost, feed_url: [*]const u8, feed_url_len: usize, public_key: [*]const u8, public_key_len: usize, check_on_start: c_int, target: [*]const u8, target_len: usize, channel: [*]const u8, channel_len: usize) void;
 extern fn native_sdk_appkit_set_web_profile(path: [*]const u8, path_len: usize, isolated: c_int, store_identifier: *const [16]u8) void;
 extern fn native_sdk_appkit_check_for_updates(host: *AppKitHost, user_initiated: c_int) c_int;
 extern fn native_sdk_appkit_set_open_urls_callback(host: *AppKitHost, deliver: *const fn ([*]const u8, usize, u64) callconv(.c) void) void;
@@ -741,8 +742,9 @@ pub const MacPlatform = struct {
         const host = native_sdk_appkit_create(app_info.app_name.ptr, app_info.app_name.len, display_name.ptr, display_name.len, app_info.version.ptr, app_info.version.len, app_info.description.ptr, app_info.description.len, if (app_info.has_web_content) 1 else 0, if (app_info.webview_inspection) 1 else 0, if (app_info.dock_visible) 1 else 0, window_title.ptr, window_title.len, app_info.bundle_id.ptr, app_info.bundle_id.len, icon_path.ptr, icon_path.len, window_options.label.ptr, window_options.label.len, frame.x, frame.y, frame.width, frame.height, if (window_options.restore_state) 1 else 0, initialPlacementInt(window_options.initial_placement), restorePolicyInt(window_options.restore_policy), if (window_options.resizable) 1 else 0, titlebarStyleInt(window_options.titlebar), showModeInt(window_options.show), windowFlags(window_options)) orelse return error.CreateFailed;
         const update_target = comptime update_feed.currentTarget() orelse "macos-unsupported";
         var update_feed_url_buffer: [update_feed.max_feed_url_bytes]u8 = undefined;
-        const update_feed_url = expandedUpdateFeedUrl(&update_feed_url_buffer, app_info.update_feed_url, update_target, app_info.version);
-        native_sdk_appkit_configure_updates(host, update_feed_url.ptr, update_feed_url.len, app_info.update_public_key.ptr, app_info.update_public_key.len, if (app_info.update_check_on_start) 1 else 0, update_target.ptr, update_target.len);
+        const channel = channel_store.load(app_info.update_channels, app_info.update_state_dir);
+        const update_feed_url = expandedUpdateFeedUrl(&update_feed_url_buffer, app_info.update_feed_url, update_target, app_info.version, channel);
+        native_sdk_appkit_configure_updates(host, update_feed_url.ptr, update_feed_url.len, app_info.update_public_key.ptr, app_info.update_public_key.len, if (app_info.update_check_on_start) 1 else 0, update_target.ptr, update_target.len, channel.ptr, channel.len);
         switch (dock_icon) {
             .host_file => {},
             .masked_render => spawnDevDockIconRender(host, app_info.icon_path),
@@ -2599,9 +2601,9 @@ fn checkForUpdates(context: ?*anyopaque, user_initiated: bool) anyerror!void {
 /// `{current_version}` expanded for this install. A URL this build cannot
 /// expand leaves updates unconfigured rather than fetching some other
 /// target's feed.
-fn expandedUpdateFeedUrl(buffer: []u8, template: []const u8, target: []const u8, version: []const u8) []const u8 {
+fn expandedUpdateFeedUrl(buffer: []u8, template: []const u8, target: []const u8, version: []const u8, channel: []const u8) []const u8 {
     if (template.len == 0) return "";
-    return update_feed.expandFeedUrl(buffer, template, target, version) catch |err| {
+    return update_feed.expandChannelUrl(buffer, template, target, version, channel, .{}) catch |err| {
         std.log.warn("updates disabled: feed_url cannot be expanded for {s} {s} ({s})", .{ target, version, @errorName(err) });
         return "";
     };
@@ -3477,7 +3479,7 @@ test "both mac hosts apply launch dock presence before configuring the app" {
     }
 }
 
-const install_downloaded_update_definition = "- (void)installDownloadedUpdate:(NSURL *)downloadURL archiveLock:(NSFileHandle *)archiveLock version:(NSString *)version archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 {";
+const install_downloaded_update_definition = "- (void)installDownloadedUpdate:(NSURL *)downloadURL archiveLock:(NSFileHandle *)archiveLock version:(NSString *)version archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 envelope:(NSData *)envelope {";
 
 test "mac updater hashes archives off the main thread and treats user cancellation silently" {
     const host_source = @embedFile("update/controller.m");
@@ -3489,7 +3491,7 @@ test "mac updater hashes archives off the main thread and treats user cancellati
     const verify_at = std.mem.indexOf(u8, install_body, "native_sdk_update_verify_archive(") orelse return error.TestExpectedEqual;
     try std.testing.expect(background_at < verify_at);
 
-    const download_at = std.mem.indexOf(u8, host_source, "- (void)downloadUpdateVersion:(NSString *)version archiveURL:(NSString *)archiveURL archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 releaseNotes:(NSString *)releaseNotes {") orelse return error.TestExpectedEqual;
+    const download_at = std.mem.indexOf(u8, host_source, "- (void)downloadUpdateVersion:(NSString *)version archiveURL:(NSString *)archiveURL archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 releaseNotes:(NSString *)releaseNotes envelope:(NSData *)envelope {") orelse return error.TestExpectedEqual;
     const download_tail = host_source[download_at..];
     const download_end = std.mem.indexOf(u8, download_tail, "- (void)updateDownloadLimitTimerFired:") orelse return error.TestExpectedEqual;
     const download_body = download_tail[0..download_end];
@@ -3502,12 +3504,12 @@ test "mac updater fetches the feed URL expanded for this install" {
     var buffer: [update_feed.max_feed_url_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(
         "https://example.com/releases/macos-aarch64/native-update.json?from=1.2.3",
-        expandedUpdateFeedUrl(&buffer, "https://example.com/releases/{target}/native-update.json?from={current_version}", "macos-aarch64", "1.2.3"),
+        expandedUpdateFeedUrl(&buffer, "https://example.com/releases/{target}/native-update.json?from={current_version}", "macos-aarch64", "1.2.3", "stable"),
     );
-    try std.testing.expectEqualStrings("", expandedUpdateFeedUrl(&buffer, "", "macos-aarch64", "1.2.3"));
+    try std.testing.expectEqualStrings("", expandedUpdateFeedUrl(&buffer, "", "macos-aarch64", "1.2.3", "stable"));
     // A build with no release format fetches nothing rather than another
     // target's feed.
-    try std.testing.expectEqualStrings("", expandedUpdateFeedUrl(&buffer, "https://example.com/{target}.json", "macos-unsupported", "1.2.3"));
+    try std.testing.expectEqualStrings("", expandedUpdateFeedUrl(&buffer, "https://example.com/{target}.json", "macos-unsupported", "1.2.3", "stable"));
 }
 
 test "mac updater binds packaged releases to the installed bundle identity" {

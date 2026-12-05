@@ -1,6 +1,6 @@
 #pragma once
 #import "archive.h"
-#import "identity.h"
+#import "policy.h"
 #include <fts.h>
 #include <libproc.h>
 #include <removefile.h>
@@ -108,7 +108,7 @@ static inline BOOL NativeUpdateUnpack(NSString *archive, NSString *dest) {
 
 static inline NativeUpdateInstallResult NativeUpdateStageAndExchange(int parent, const struct stat *target,
         NSString *installed, NSString *work, NSString *archive, uint64_t size, const char digest[64],
-        NSString *version, uid_t user, NSTimeInterval timeout, NativeUpdateBusy busy, NativeUpdateIdentityCheck checkIdentity, NSString **oldPath) {
+        NSString *version, NSData *envelope, uid_t user, NSTimeInterval timeout, NativeUpdateBusy busy, NativeUpdateIdentityCheck checkIdentity, NSString **oldPath) {
     int dir = work ? NativeUpdateDirectory(work.fileSystemRepresentation) : -1;
     if (dir < 0) return NativeUpdateWorkFailed;
     struct stat st;
@@ -122,7 +122,8 @@ static inline NativeUpdateInstallResult NativeUpdateStageAndExchange(int parent,
     NSString *extractPath = [work stringByAppendingPathComponent:@"extracted"];
     if (!NativeUpdateUnpack([work stringByAppendingPathComponent:@"release.zip"], extractPath)) return NativeUpdateInvalidArchive;
     NSString *candidate = NativeUpdateCandidate(extractPath, installed, version, checkIdentity);
-    if (!candidate) return NativeUpdateInvalidBundle;
+    if (!candidate || !NativeUpdateReleaseApplies(installed, version, envelope, size, digest))
+        return NativeUpdateInvalidBundle;
     if (!NativeUpdateNormalize(candidate, target, user)) return NativeUpdateMetadataFailed;
     if (!NativeUpdateWait(target, timeout, busy)) return NativeUpdateTimedOut;
     int extracted = NativeUpdateDirectory(extractPath.fileSystemRepresentation);
@@ -140,7 +141,7 @@ static inline NativeUpdateInstallResult NativeUpdateStageAndExchange(int parent,
 // target is pinned; keep it until the old helper has finished relaunching.
 static inline NativeUpdateInstallResult NativeUpdateInstall(NSString *installed, NSString *helper,
         NSString *(^createWork)(void), NSString *archive, uint64_t size, const char digest[64], NSString *version,
-        uid_t user, NSTimeInterval timeout, NativeUpdateBusy busy, NativeUpdateIdentityCheck checkIdentity, NSString **oldPath) {
+        NSData *envelope, uid_t user, NSTimeInterval timeout, NativeUpdateBusy busy, NativeUpdateIdentityCheck checkIdentity, NSString **oldPath) {
     NSString *expected = [installed stringByAppendingPathComponent:@"Contents/Helpers/native-update"];
     char canonical[PATH_MAX];
     if (![expected isEqual:helper] || ![installed.pathExtension.lowercaseString isEqual:@"app"] ||
@@ -153,7 +154,7 @@ static inline NativeUpdateInstallResult NativeUpdateInstall(NSString *installed,
     NativeUpdateInstallResult result = NativeUpdateBadTarget;
     if (parent >= 0 && !fstat(target, &st) && flock(target, LOCK_EX | LOCK_NB) == 0) {
         result = NativeUpdateStageAndExchange(parent, &st, installed, createWork(), archive, size, digest, version,
-                                             user, timeout, busy, checkIdentity, oldPath);
+                                             envelope, user, timeout, busy, checkIdentity, oldPath);
         if (result != NativeUpdateInstalled && result != NativeUpdateTimedOut && !NativeUpdateWait(&st, timeout, busy))
             result = NativeUpdateTimedOut;
     }

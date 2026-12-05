@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
         NativeUpdateInstallResult (^install)(NSString *, uint64_t, const char *, NSString *, NativeUpdateBusy, NativeUpdateIdentityCheck) =
             ^(NSString *zip, uint64_t bytes, const char *digest, NSString *version, NativeUpdateBusy busy, NativeUpdateIdentityCheck identity) {
                 NSString *previous = nil;
-                return NativeUpdateInstall(target, helper, work, zip, bytes, digest, version, getuid()+1, 0, busy, identity, &previous);
+                return NativeUpdateInstall(target, helper, work, zip, bytes, digest, version, nil, getuid()+1, 0, busy, identity, &previous);
             };
         assert(NativeUpdateModeForBundle(target) == NativeUpdateUser);
         assert(NativeUpdateModeForBundle(@"/bin/sh") == NativeUpdateNotInstalled);
@@ -151,36 +151,36 @@ int main(int argc, char **argv) {
         rmdir(unrelated.fileSystemRepresentation);
         close(lock);
 
-        assert(install(archive, size+1, argv[3], @"2", idle, check) == NativeUpdateInvalidArchive);
+        assert(install(archive, size+1, argv[3], @"2.0.0", idle, check) == NativeUpdateInvalidArchive);
         char bad[65]; memset(bad, '0', 64); bad[64] = 0;
-        assert(install(archive, size, bad, @"2", idle, check) == NativeUpdateInvalidArchive);
+        assert(install(archive, size, bad, @"2.0.0", idle, check) == NativeUpdateInvalidArchive);
         NSString *fifo = [base stringByAppendingPathComponent:@"fifo"];
         assert(!mkfifo(fifo.fileSystemRepresentation, 0600));
-        assert(install(fifo, size, argv[3], @"2", idle, check) == NativeUpdateInvalidArchive);
+        assert(install(fifo, size, argv[3], @"2.0.0", idle, check) == NativeUpdateInvalidArchive);
         NSString *zipLink = [base stringByAppendingPathComponent:@"release-link"];
         assert(!symlink(archive.fileSystemRepresentation, zipLink.fileSystemRepresentation));
-        assert(install(zipLink, size, argv[3], @"2", idle, check) == NativeUpdateInvalidArchive);
-        assert(install(base, size, argv[3], @"2", idle, check) == NativeUpdateInvalidArchive);
+        assert(install(zipLink, size, argv[3], @"2.0.0", idle, check) == NativeUpdateInvalidArchive);
+        assert(install(base, size, argv[3], @"2.0.0", idle, check) == NativeUpdateInvalidArchive);
         assert(install(archive, size, argv[3], @"wrong", idle, check) == NativeUpdateInvalidBundle);
         NSString *plist = [target stringByAppendingPathComponent:@"Contents/Info.plist"];
         NSData *originalPlist = [NSData dataWithContentsOfFile:plist];
         NSMutableDictionary *otherID = [NativeUpdateInfo(target) mutableCopy];
         otherID[@"CFBundleIdentifier"] = @"dev.native-sdk.different";
         assert([otherID writeToFile:plist atomically:YES]);
-        assert(install(archive, size, argv[3], @"2", idle, check) == NativeUpdateInvalidBundle);
+        assert(install(archive, size, argv[3], @"2.0.0", idle, check) == NativeUpdateInvalidBundle);
         assert([originalPlist writeToFile:plist atomically:YES]);
-        if (!distribution) assert(install(archive, size, argv[3], @"2", idle, NativeUpdateSameIdentity) == NativeUpdateInvalidBundle);
+        if (!distribution) assert(install(archive, size, argv[3], @"2.0.0", idle, NativeUpdateSameIdentity) == NativeUpdateInvalidBundle);
 
         NSString *alias = [base stringByAppendingPathComponent:@"Alias.app"];
         assert(!symlink(target.fileSystemRepresentation, alias.fileSystemRepresentation));
         assert(NativeUpdateInstall(alias, [alias stringByAppendingPathComponent:@"Contents/Helpers/native-update"],
-            work, archive, size, argv[3], @"2", getuid(), 0, idle, check, &old) == NativeUpdateBadTarget);
+            work, archive, size, argv[3], @"2.0.0", nil, getuid(), 0, idle, check, &old) == NativeUpdateBadTarget);
         NSString *parentAlias = [base stringByAppendingPathComponent:@"parent"];
         assert(!symlink(base.fileSystemRepresentation, parentAlias.fileSystemRepresentation));
         NSString *viaParent = [parentAlias stringByAppendingPathComponent:@"Installed.app"];
         assert(NativeUpdateInstall(viaParent, [viaParent stringByAppendingPathComponent:@"Contents/Helpers/native-update"],
-            work, archive, size, argv[3], @"2", getuid(), 0, idle, check, &old) == NativeUpdateBadTarget);
-        assert(NativeUpdateInstall(target, @"/bin/ls", work, archive, size, argv[3], @"2", getuid(), 0, idle, check, &old) == NativeUpdateBadTarget);
+            work, archive, size, argv[3], @"2.0.0", nil, getuid(), 0, idle, check, &old) == NativeUpdateBadTarget);
+        assert(NativeUpdateInstall(target, @"/bin/ls", work, archive, size, argv[3], @"2.0.0", nil, getuid(), 0, idle, check, &old) == NativeUpdateBadTarget);
 
         pid_t pid;
         NSString *exe = [target stringByAppendingPathComponent:@"Contents/MacOS/probe"];
@@ -189,29 +189,31 @@ int main(int argc, char **argv) {
         struct stat installed;
         assert(!stat(target.fileSystemRepresentation, &installed));
         BOOL found = NativeUpdateHasProcesses(&installed);
-        if (found) assert(install(archive, size, argv[3], @"2", ^BOOL(const struct stat *st) {
+        if (found) assert(install(archive, size, argv[3], @"2.0.0", ^BOOL(const struct stat *st) {
             return NativeUpdateHasProcesses(st);
         }, check) == NativeUpdateTimedOut);
         kill(pid, SIGTERM);
         waitpid(pid, NULL, 0);
         assert(found);
         __block unsigned scans = 0;
-        assert(install(archive, size, argv[3], @"2", ^BOOL(const struct stat *st) {
+        assert(install(archive, size, argv[3], @"2.0.0", ^BOOL(const struct stat *st) {
             (void)st; return ++scans == 2;
         }, check) == NativeUpdateSwapFailed);
-        assert([NativeUpdateInfo(target)[@"CFBundleVersion"] isEqual:@"1"]);
+        assert([NativeUpdateInfo(target)[@"CFBundleVersion"] isEqual:@"1.0.0"]);
         // Force renameatx_np itself to fail and verify both versions remain intact.
         scans = 0;
-        assert(install(archive, size, argv[3], @"2", ^BOOL(const struct stat *st) {
+        assert(install(archive, size, argv[3], @"2.0.0", ^BOOL(const struct stat *st) {
             (void)st;
             if (++scans == 2) assert(!chmod(base.fileSystemRepresentation, 0555));
             return NO;
         }, check) == NativeUpdateSwapFailed);
         assert(!chmod(base.fileSystemRepresentation, 0700));
-        assert([NativeUpdateInfo(target)[@"CFBundleVersion"] isEqual:@"1"]);
-        assert(NativeUpdateInstall(target, helper, work, archive, size, argv[3], @"2", getuid()+1, 0, idle, check, &old) == NativeUpdateInstalled);
-        assert([NativeUpdateInfo(target)[@"CFBundleVersion"] isEqual:@"2"]);
-        assert([NativeUpdateInfo(old)[@"CFBundleVersion"] isEqual:@"1"]);
+        assert([NativeUpdateInfo(target)[@"CFBundleVersion"] isEqual:@"1.0.0"]);
+        assert(NativeUpdateInstall(target, helper, work, archive, size, argv[3], @"2.0.0", nil, getuid()+1, 0, idle, check, &old) == NativeUpdateInstalled);
+        assert([NativeUpdateInfo(target)[@"CFBundleVersion"] isEqual:@"2.0.0"]);
+        assert([NativeUpdateInfo(old)[@"CFBundleVersion"] isEqual:@"1.0.0"]);
+        assert(!NativeUpdateReleaseApplies(target, @"1.0.0", nil, size, argv[3]));
+        assert(!NativeUpdateReleaseApplies(target, @"2.0.0", nil, size, argv[3]));
         struct stat executable, resource;
         assert(!stat([target stringByAppendingPathComponent:@"Contents/Resources/executable"].fileSystemRepresentation, &executable));
         assert(!stat([target stringByAppendingPathComponent:@"Contents/Resources/data"].fileSystemRepresentation, &resource));

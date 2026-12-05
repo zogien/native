@@ -650,6 +650,7 @@ pub const UpdateConfig = struct {
     /// Further trusted keys beside `public_key`, so a release signed with
     /// a key being rotated out still verifies on installs that know it.
     public_keys: []const []const u8 = &.{},
+    channels: ?[]const []const u8 = null,
     check_on_start: bool = false,
     /// Who drives updates on macOS: the host's own prompts, or the app
     /// through the `native-sdk.updates` requests and channel. Windows apps

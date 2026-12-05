@@ -21,7 +21,7 @@ extern fn native_sdk_macos_updates_staged_version(bundle_id: [*]const u8, bundle
 extern fn native_sdk_macos_updates_take_last(bundle_id: [*]const u8, bundle_id_len: usize, output: [*]u8, capacity: usize) usize;
 extern fn native_sdk_macos_updates_fetch(url: [*]const u8, url_len: usize, allow_loopback_http: c_int, output: [*]u8, capacity: usize, output_len: *usize) c_int;
 extern fn native_sdk_macos_updates_download(url: [*]const u8, url_len: usize, allow_loopback_http: c_int, limit: u64, path_output: [*]u8, path_capacity: usize, path_len: *usize, context: ?*anyopaque, progress: *const fn (?*anyopaque, u64) callconv(.c) void, cancelled: *const fn (?*anyopaque) callconv(.c) c_int) c_int;
-extern fn native_sdk_macos_updates_stage_release(archive_path: [*]const u8, archive_path_len: usize, bundle_id: [*]const u8, bundle_id_len: usize, version: [*]const u8, version_len: usize, size: u64, digest: [*]const u8) c_int;
+extern fn native_sdk_macos_updates_stage_release(archive_path: [*]const u8, archive_path_len: usize, bundle_id: [*]const u8, bundle_id_len: usize, version: [*]const u8, version_len: usize, size: u64, digest: [*]const u8, envelope: [*]const u8, envelope_len: usize) c_int;
 extern fn native_sdk_macos_updates_verify_zip(path: [*]const u8, len: usize, size: u64, digest: [*]const u8) c_int;
 extern fn native_sdk_macos_updates_restart_check() c_int;
 extern fn native_sdk_macos_updates_authorize() ?*anyopaque;
@@ -140,7 +140,7 @@ fn stage(context: *anyopaque, release: *const engine.Release, policy: feed.UrlPo
 
     const version = release.version();
     const bundle_id = self.bundleId();
-    return switch (native_sdk_macos_updates_stage_release(path.ptr, path.len, bundle_id.ptr, bundle_id.len, version.ptr, version.len, release.archive_bytes, &release.sha256)) {
+    return switch (native_sdk_macos_updates_stage_release(path.ptr, path.len, bundle_id.ptr, bundle_id.len, version.ptr, version.len, release.archive_bytes, &release.sha256, release.envelope().ptr, release.envelope_len)) {
         0 => {},
         3 => {
             retain = true;

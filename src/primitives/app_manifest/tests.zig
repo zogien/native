@@ -840,3 +840,15 @@ test "registered-image manifest budget accepts the documented range only" {
     try std.testing.expectError(error.InvalidDimension, validateImages(.{ .max_image_pixel_bytes = 1024 * 1024 - 1 }));
     try std.testing.expectError(error.InvalidDimension, validateImages(.{ .max_image_pixel_bytes = 8 * 1024 * 1024 + 1 }));
 }
+
+test "declared update channels are distinct valid path components" {
+    const key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+    const url = "https://example.com/{channel}/{target}";
+    try validateUpdates(.{ .feed_url = url, .public_key = key, .channels = &.{ "stable", "beta-2" } });
+    for ([_][]const u8{ "", "Beta", "-test", "1a", "a/b", "a_b", "a" ** 33 }) |name| {
+        try std.testing.expectError(error.InvalidName, validateUpdates(.{ .feed_url = url, .public_key = key, .channels = &.{name} }));
+    }
+    try std.testing.expectError(error.InvalidName, validateUpdates(.{ .feed_url = url, .public_key = key, .channels = &.{} }));
+    try std.testing.expectError(error.InvalidName, validateUpdates(.{ .feed_url = url, .public_key = key, .channels = &.{ "x", "x" } }));
+    try std.testing.expectError(error.InvalidUrl, validateUpdates(.{ .feed_url = "https://example.com/{target}", .public_key = key, .channels = &.{ "stable", "beta" } }));
+}

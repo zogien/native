@@ -24,6 +24,7 @@ static NSString *NativeSdkUpdateString(const char *bytes, size_t length) {
 @property(nonatomic, copy) NSString *displayName;
 @property(nonatomic, copy) NSString *appVersion;
 @property(nonatomic, strong) NSString *updateFeedURL;
+@property(nonatomic, copy) NSString *updateChannel;
 @property(nonatomic, strong) NSString *updatePublicKey;
 @property(nonatomic, strong) NSString *updateTarget;
 @property(nonatomic, assign) BOOL updateCheckOnStart;
@@ -55,10 +56,12 @@ static NSString *NativeSdkUpdateString(const char *bytes, size_t length) {
 
 - (void)configureFeedURL:(const char *)feedURL length:(size_t)feedLength
                publicKey:(const char *)publicKey length:(size_t)keyLength
-            checkOnStart:(BOOL)checkOnStart target:(const char *)target length:(size_t)targetLength {
+            checkOnStart:(BOOL)checkOnStart target:(const char *)target length:(size_t)targetLength
+                 channel:(const char *)channel length:(size_t)channelLength {
     self.updateFeedURL = NativeSdkUpdateString(feedURL, feedLength);
     if (self.updateFeedURL.length) NativeUpdateCleanArchives(NSTemporaryDirectory(), NSBundle.mainBundle.bundleIdentifier);
     self.updatePublicKey = NativeSdkUpdateString(publicKey, keyLength);
+    self.updateChannel = NativeSdkUpdateString(channel, channelLength);
     self.updateTarget = NativeSdkUpdateString(target, targetLength);
     self.updateCheckOnStart = checkOnStart;
 }
@@ -183,6 +186,7 @@ static NSString *NativeSdkUpdateString(const char *bytes, size_t length) {
             strongSelf.bundleIdentifier.UTF8String, [strongSelf.bundleIdentifier lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
             strongSelf.appVersion.UTF8String, [strongSelf.appVersion lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
             strongSelf.updateTarget.UTF8String, [strongSelf.updateTarget lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+            strongSelf.updateChannel.UTF8String, strongSelf.updateChannel.length,
             versionData.mutableBytes, versionData.length,
             archiveURLData.mutableBytes, archiveURLData.length,
             releaseNotesData.mutableBytes, releaseNotesData.length);
@@ -226,7 +230,7 @@ static NSString *NativeSdkUpdateString(const char *bytes, size_t length) {
             [alert addButtonWithTitle:@"Later"];
             [strongSelf presentUpdateAlert:alert completionHandler:^(NSModalResponse responseCode) {
                 if (responseCode == NSAlertFirstButtonReturn) {
-                    [strongSelf downloadUpdateVersion:version archiveURL:archiveURL archiveBytes:verified.archive_bytes sha256:sha256 releaseNotes:releaseNotes];
+                    [strongSelf downloadUpdateVersion:version archiveURL:archiveURL archiveBytes:verified.archive_bytes sha256:sha256 releaseNotes:releaseNotes envelope:data];
                 } else {
                     strongSelf.updateCheckRunning = NO;
                 }
@@ -250,7 +254,7 @@ static NSString *NativeSdkUpdateString(const char *bytes, size_t length) {
 
 static NSString *const NativeSdkManualUpdateMessage = @"This copy of the app can’t be updated automatically. Download and install the new version manually.";
 
-- (void)downloadUpdateVersion:(NSString *)version archiveURL:(NSString *)archiveURL archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 releaseNotes:(NSString *)releaseNotes {
+- (void)downloadUpdateVersion:(NSString *)version archiveURL:(NSString *)archiveURL archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 releaseNotes:(NSString *)releaseNotes envelope:(NSData *)envelope {
     (void)releaseNotes;
     if (NativeUpdateModeForBundle(NSBundle.mainBundle.bundlePath) == NativeUpdateReadOnly) {
         [self showUpdateError:NativeSdkManualUpdateMessage userInitiated:YES];
@@ -311,7 +315,7 @@ static NSString *const NativeSdkManualUpdateMessage = @"This copy of the app can
                 [strongSelf showUpdateError:copyError.localizedDescription ?: @"The update archive could not be downloaded." userInitiated:YES];
                 return;
             }
-            [strongSelf installDownloadedUpdate:copied archiveLock:archiveLock version:version archiveBytes:archiveBytes sha256:sha256];
+            [strongSelf installDownloadedUpdate:copied archiveLock:archiveLock version:version archiveBytes:archiveBytes sha256:sha256 envelope:envelope];
         });
     }];
     self.updateDownloadLimitTimer = [NSTimer scheduledTimerWithTimeInterval:0.1 target:self selector:@selector(updateDownloadLimitTimerFired:) userInfo:nil repeats:YES];
@@ -382,7 +386,7 @@ static NSString *NativeSdkSigningTeamIdentifier(NSString *bundlePath) {
     return result;
 }
 
-- (void)installDownloadedUpdate:(NSURL *)downloadURL archiveLock:(NSFileHandle *)archiveLock version:(NSString *)version archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 {
+- (void)installDownloadedUpdate:(NSURL *)downloadURL archiveLock:(NSFileHandle *)archiveLock version:(NSString *)version archiveBytes:(uint64_t)archiveBytes sha256:(NSString *)sha256 envelope:(NSData *)envelope {
     NSString *bundlePath = NSBundle.mainBundle.bundlePath.stringByStandardizingPath;
     NSString *parentPath = bundlePath.stringByDeletingLastPathComponent;
     __weak NativeSdkUpdateController *weakSelf = self;
@@ -416,7 +420,7 @@ static NSString *NativeSdkSigningTeamIdentifier(NSString *bundlePath) {
             if (valid) {
                 status = NativeUpdateAcquire(&auth);
                 if (status == errAuthorizationSuccess)
-                    submitted = NativeUpdateSubmit(auth, bundlePath, downloadURL.path, archiveBytes, sha256, version);
+                    submitted = NativeUpdateSubmit(auth, bundlePath, downloadURL.path, archiveBytes, sha256, version, envelope);
             }
             if (auth) AuthorizationFree(auth, kAuthorizationFlagDefaults);
             if (!submitted) [manager removeItemAtURL:downloadURL error:NULL];
@@ -568,7 +572,7 @@ static NSString *NativeSdkUpdateStagedBundle(NSString *stagePath, NSString *bund
     NSArray<NSString *> *entries = [manager contentsOfDirectoryAtPath:stagePath error:nil];
     NSString *bundleName = nil;
     for (NSString *entry in entries ?: @[]) {
-        if ([entry isEqualToString:@".native-staged"]) continue;
+        if ([entry isEqualToString:@".native-staged"] || [entry isEqualToString:@".native-feed"]) continue;
         if (bundleName || ![[entry pathExtension].lowercaseString isEqualToString:@"app"]) return nil;
         bundleName = entry;
     }
@@ -732,7 +736,7 @@ int native_sdk_macos_updates_submit(const void *auth) {
         NSDictionary *release = NativeSdkAuthorizedArchive;
         NSString *bundle = NSBundle.mainBundle.bundlePath;
         if (!release || !NativeUpdateSubmit(auth, bundle, release[@"path"], [release[@"size"] unsignedLongLongValue],
-                                            release[@"sha256"], release[@"version"])) return 0;
+                                            release[@"sha256"], release[@"version"], release[@"envelope"])) return 0;
         NSString *result = NativeSdkUpdateResultPath(NSBundle.mainBundle.bundleIdentifier);
         if (result && [NSFileManager.defaultManager createDirectoryAtPath:result.stringByDeletingLastPathComponent
             withIntermediateDirectories:YES attributes:nil error:NULL]) {
@@ -744,11 +748,18 @@ int native_sdk_macos_updates_submit(const void *auth) {
     }
 }
 
+static BOOL NativeSdkStagedVersionApplies(NSString *stage, NSString *version) {
+    NSFileHandle *file = [NSFileHandle fileHandleForReadingAtPath:[stage stringByAppendingPathComponent:@".native-feed"]];
+    NSData *envelope = [file readDataUpToLength:64 * 1024 + 1 error:NULL];
+    if (file && (!envelope || envelope.length > 64 * 1024)) return NO;
+    return NativeUpdateReleaseApplies(NSBundle.mainBundle.bundlePath, version, envelope, 0, NULL);
+}
+
 size_t native_sdk_macos_updates_staged_version(const char *bundle_id, size_t bundle_id_len, char *output, size_t capacity) {
     @autoreleasepool {
         NSString *stagePath = NativeSdkUpdateSiblingPath(@"native-update");
         NSString *version = [NSString stringWithContentsOfFile:[stagePath stringByAppendingPathComponent:@".native-staged"] encoding:NSUTF8StringEncoding error:nil];
-        if (version.length == 0 || !NativeSdkUpdateStagedBundle(stagePath, NativeSdkUpdateString(bundle_id, bundle_id_len), version)) return 0;
+        if (!NativeSdkStagedVersionApplies(stagePath, version) || !NativeSdkUpdateStagedBundle(stagePath, NativeSdkUpdateString(bundle_id, bundle_id_len), version)) return 0;
         return NativeSdkUpdateCopy(version, output, capacity);
     }
 }
@@ -823,15 +834,17 @@ int native_sdk_macos_updates_verify_zip(const char *path, size_t len, uint64_t s
     }
 }
 
-int native_sdk_macos_updates_stage_release(const char *archive_path, size_t archive_path_len, const char *bundle_id, size_t bundle_id_len, const char *version, size_t version_len, uint64_t size, const char *digest) {
+int native_sdk_macos_updates_stage_release(const char *archive_path, size_t archive_path_len, const char *bundle_id, size_t bundle_id_len, const char *version, size_t version_len, uint64_t size, const char *digest, const char *feed, size_t feed_len) {
     @autoreleasepool {
+        NSData *envelope = [NSData dataWithBytes:feed length:feed_len];
         NSFileManager *manager = [NSFileManager defaultManager];
         NSString *bundleIdentifier = NativeSdkUpdateString(bundle_id, bundle_id_len);
         NSString *expectedVersion = NativeSdkUpdateString(version, version_len);
+        if (!NativeUpdateReleaseApplies(NSBundle.mainBundle.bundlePath, expectedVersion, envelope, size, digest)) return 1;
         if (NativeSdkAuthorizationRequired) {
             NSString *path = NativeSdkUpdateString(archive_path, archive_path_len);
             if (!digest || !NativeUpdateValidateZip(path, NSBundle.mainBundle.bundlePath, expectedVersion)) return 1;
-            NativeSdkAuthorizedArchive = @{@"path":path, @"size":@(size), @"sha256":NativeSdkUpdateString(digest, 64), @"version":expectedVersion};
+            NativeSdkAuthorizedArchive = @{@"path":path, @"size":@(size), @"sha256":NativeSdkUpdateString(digest, 64), @"version":expectedVersion, @"envelope":envelope};
             return 3; // retain the ZIP for this process's authorized restart
         }
         NSString *stagePath = NativeSdkUpdateSiblingPath(@"native-update");
@@ -845,7 +858,8 @@ int native_sdk_macos_updates_stage_release(const char *archive_path, size_t arch
             [manager removeItemAtPath:stagePath error:nil];
             return 1;
         }
-        if (![expectedVersion writeToFile:[stagePath stringByAppendingPathComponent:@".native-staged"] atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+        if ((envelope.length && ![envelope writeToFile:[stagePath stringByAppendingPathComponent:@".native-feed"] atomically:YES]) ||
+            ![expectedVersion writeToFile:[stagePath stringByAppendingPathComponent:@".native-staged"] atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
             [manager removeItemAtPath:stagePath error:nil];
             return 2;
         }
@@ -854,7 +868,7 @@ int native_sdk_macos_updates_stage_release(const char *archive_path, size_t arch
 }
 
 int native_sdk_macos_updates_stage(const char *archive_path, size_t archive_path_len, const char *bundle_id, size_t bundle_id_len, const char *version, size_t version_len) {
-    return native_sdk_macos_updates_stage_release(archive_path, archive_path_len, bundle_id, bundle_id_len, version, version_len, 0, NULL);
+    return native_sdk_macos_updates_stage_release(archive_path, archive_path_len, bundle_id, bundle_id_len, version, version_len, 0, NULL, NULL, 0);
 }
 
 void native_sdk_macos_updates_discard(void) {
@@ -881,7 +895,7 @@ int native_sdk_macos_updates_install(const char *bundle_id, size_t bundle_id_len
         NSString *bundleIdentifier = NativeSdkUpdateString(bundle_id, bundle_id_len);
         NSString *stagePath = NativeSdkUpdateSiblingPath(@"native-update");
         NSString *version = [NSString stringWithContentsOfFile:[stagePath stringByAppendingPathComponent:@".native-staged"] encoding:NSUTF8StringEncoding error:nil];
-        NSString *candidate = version.length > 0 ? NativeSdkUpdateStagedBundle(stagePath, bundleIdentifier, version) : nil;
+        NSString *candidate = NativeSdkStagedVersionApplies(stagePath, version) ? NativeSdkUpdateStagedBundle(stagePath, bundleIdentifier, version) : nil;
         if (!candidate) return 0;
         NSString *scriptPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"native-update-install-%@.sh", NSUUID.UUID.UUIDString]];
         NSString *script = @"#!/bin/sh\n"
