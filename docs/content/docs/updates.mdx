@@ -69,7 +69,7 @@ Legacy `app.zon` uses the same fields:
 
 `mode` picks who drives updates on macOS: `"host"` (the default) keeps the host's menu item and prompts, and `"app"` turns them off and hands updates to the app through the same requests and channel Windows apps use (see [Drive updates from the app](#drive-updates-from-the-app)). Windows and Linux apps always drive updates themselves, whatever `mode` says.
 
-Each installed app expands two placeholders in the path or query of `feed_url` before it checks:
+Each installed app expands placeholders in the path or query of `feed_url` before it checks:
 
 <table>
   <thead>
@@ -84,6 +84,10 @@ Each installed app expands two placeholders in the path or query of `feed_url` b
       <td>The release target of the running build: <code>macos-aarch64</code>, <code>macos-x86_64</code>, <code>windows-x86_64</code>, <code>windows-aarch64</code>, <code>linux-x86_64</code>, or <code>linux-aarch64</code></td>
     </tr>
     <tr>
+      <td><code>{"{channel}"}</code></td>
+      <td>The selected release channel, which defaults to the first declared name or <code>stable</code></td>
+    </tr>
+    <tr>
       <td><code>{"{current_version}"}</code></td>
       <td>The installed version, for example <code>1.0.0</code>, for a feed server that answers per version</td>
     </tr>
@@ -93,6 +97,25 @@ Each installed app expands two placeholders in the path or query of `feed_url` b
 A feed holds the release for one target, so `{target}` lets one manifest serve every build: Apple silicon installs read `releases/macos-aarch64/native-update.json`, x64 Windows installs read `releases/windows-x86_64/native-update.json`, and so on. A `feed_url` without placeholders serves a single target.
 
 Both URLs in the release path—the feed URL and archive URL—must use HTTPS. The Ed25519 signature remains the authority if the server or TLS endpoint is compromised.
+
+## Release channels and rollbacks
+
+Declare the channels from most to least stable. The first entry is the default. Names match `[a-z][a-z0-9-]{0,31}`. With multiple channels, put `{channel}` in the feed URL, for example:
+
+```json
+{
+  "updates": {
+    "channels": ["stable", "beta"],
+    "feed_url": "https://example.com/{channel}/{target}/native-update.json",
+    "public_key": "base64-ed25519-public-key",
+    "mode": "app"
+  }
+}
+```
+
+Sign each feed with its channel, for example `native update sign --channel beta` along with the archive, URL and target arguments. A signed channel must match the selected channel. Existing feeds can omit this field. Versions still have three numeric components, so a beta for stable 1.0.0 might use 1.1.0.
+
+To bring beta users back to stable 1.0.1, sign the stable feed with `--channel stable --allow-downgrade`. A user switching from beta 1.1.0 can then install 1.0.1. Users already running 1.0.1 stay there. To roll back a whole channel, publish a new signed feed for the older archive with the same flag. Only the signed release can authorize a downgrade.
 
 ## Build the update archive
 
@@ -239,13 +262,17 @@ On Windows and Linux, and on macOS with `"mode": "app"`, the app controls the up
       <td>Requests installation and relaunch. On protected macOS installs it answers <code>ok</code> while the app stays open for administrator approval. After successful submission the host quits, even when the updates channel is closed. On a Windows install for all users it shows the UAC prompt before it answers, and answers <code>restart_failed</code> when the prompt is declined.</td>
     </tr>
     <tr>
+      <td><code>native-sdk.updates.channel</code></td>
+      <td>Send the channel name as the payload. The SDK saves the choice in the app’s state directory, discards any known or staged release, and returns to idle. Send <code>check</code> to check the new channel. The macOS host menu uses the saved selection on launch.</td>
+    </tr>
+    <tr>
       <td><code>native-sdk.updates.notes</code></td>
       <td>Answers the release notes of the release a check found, as plain text</td>
     </tr>
   </tbody>
 </table>
 
-Every request takes an empty payload and answers at once. `status` answers the current status and `notes` the release notes; the other requests answer an empty `ok` once accepted, and checks and downloads then run in the background. The `err` arm receives `unsupported`, `busy`, `not_available`, `not_ready`, `not_downloading`, `invalid_request`, or `restart_failed`.
+All requests except `channel` take an empty payload. `status` answers the current status and `notes` the release notes; the other requests answer an empty `ok` once accepted, and checks and downloads then run in the background. The `err` arm receives `unsupported`, `busy`, `not_available`, `not_ready`, `not_downloading`, `invalid_request`, `restart_failed`, or `disk` if the channel selection could not be saved.
 
 The `native-sdk.updates` channel source, opened with empty arguments, delivers the current status when it opens, then a status at every change and about every percent of a download, in the order they happened. Follow the channel to keep a status current; a `status` answer is a one-off read. A status is UTF-8 lines of `name value`:
 
@@ -264,6 +291,14 @@ The `native-sdk.updates` channel source, opened with empty arguments, delivers t
     <tr>
       <td><code>installed</code></td>
       <td>The running version</td>
+    </tr>
+    <tr>
+      <td><code>channel</code></td>
+      <td>The selected channel, when the manifest declares channels</td>
+    </tr>
+    <tr>
+      <td><code>downgrade</code></td>
+      <td>A line without a value when the known release is older than the running version</td>
     </tr>
     <tr>
       <td><code>version</code></td>
@@ -405,7 +440,7 @@ The updater verifies every release in this order:
 
 1. Decode the bounded feed envelope.
 2. Verify its exact payload bytes with one of the app's trusted Ed25519 public keys.
-3. Match bundle ID, target, and a newer semantic version.
+3. Match the bundle ID, target, and signed channel when present. Accept a newer version, or an older version with signed downgrade permission.
 4. Download through HTTPS and reject redirects away from HTTPS.
 5. Match the signed archive byte size and SHA-256 digest before extraction.
 
@@ -424,7 +459,7 @@ On Windows it then:
 6. Unpacks the archive into `app.next\` beside the installed `app\`, and requires its install configuration to name this app, the signed version, and the same executable, built for this architecture.
 7. Marks the staged copy complete. With nothing running from `app\`, the launcher renames `app\` to `app.prev\` and `app.next\` to `app\`, and a launch after an interrupted switch finishes or reverts it.
 
-An install for all users runs steps 6 and 7 in a folder of the current user, `%LOCALAPPDATA%\native-sdk-updates\<bundle-id>\`, and keeps the signed feed there with the archive. On `restart`, the launcher it starts through the UAC prompt waits for the app to exit and copies the feed and the archive into the install folder. From those copies it verifies the feed again with the keys of the installed version, matches bundle ID, target, a newer version, size, and SHA-256, and repeats step 6 before the switch. The user's own launcher then starts the new version, without administrator rights.
+An install for all users runs steps 6 and 7 in a folder of the current user, `%LOCALAPPDATA%\native-sdk-updates\<bundle-id>\`, and keeps the signed feed there with the archive. On `restart`, the launcher it starts through the UAC prompt waits for the app to exit and copies the feed and the archive into the install folder. From those copies it verifies the feed again with the keys of the installed version, matches bundle ID, target, the signed version policy, size, and SHA-256, and repeats step 6 before the switch. The user's own launcher then starts the new version, without administrator rights.
 
 On Linux it then:
 
