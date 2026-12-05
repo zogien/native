@@ -408,6 +408,7 @@ native_sdk_update_verify_result_t native_sdk_update_verify_feed(
     const char *bundle_id, size_t bundle_id_len,
     const char *current_version, size_t current_version_len,
     const char *target, size_t target_len,
+    const char *channel, size_t channel_len,
     char *version_out, size_t version_capacity,
     char *archive_url_out, size_t archive_url_capacity,
     char *release_notes_out, size_t release_notes_capacity);
@@ -444,7 +445,7 @@ void native_sdk_appkit_set_dock_icon_rgba(native_sdk_appkit_host_t *host, const 
 // Debug dev-run path falls back to this when its masked render fails,
 // keeping the pre-masking behavior (icon shown unshaped) as the floor.
 void native_sdk_appkit_set_dock_icon_file(native_sdk_appkit_host_t *host, const char *path, size_t path_len);
-void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const char *feed_url, size_t feed_url_len, const char *public_key, size_t public_key_len, int check_on_start, const char *target, size_t target_len);
+void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const char *feed_url, size_t feed_url_len, const char *public_key, size_t public_key_len, int check_on_start, const char *target, size_t target_len, const char *channel, size_t channel_len);
 // The web profile the app resolved at startup (app_dirs.AppData),
 // process-wide and set BEFORE native_sdk_appkit_create (the Chromium host
 // initializes CEF inside create): CEF's root cache path (empty for CEF's
@@ -459,7 +460,7 @@ size_t native_sdk_macos_updates_take_last(const char *bundle_id, size_t bundle_i
 int native_sdk_macos_updates_fetch(const char *url, size_t url_len, int allow_loopback_http, uint8_t *output, size_t capacity, size_t *output_len);
 int native_sdk_macos_updates_download(const char *url, size_t url_len, int allow_loopback_http, uint64_t limit, char *path_output, size_t path_capacity, size_t *path_len, void *context, void (*progress)(void *context, uint64_t received), int (*cancelled)(void *context));
 int native_sdk_macos_updates_stage(const char *archive_path, size_t archive_path_len, const char *bundle_id, size_t bundle_id_len, const char *version, size_t version_len);
-int native_sdk_macos_updates_stage_release(const char *archive_path, size_t archive_path_len, const char *bundle_id, size_t bundle_id_len, const char *version, size_t version_len, uint64_t size, const char *digest);
+int native_sdk_macos_updates_stage_release(const char *archive_path, size_t archive_path_len, const char *bundle_id, size_t bundle_id_len, const char *version, size_t version_len, uint64_t size, const char *digest, const char *feed, size_t feed_len);
 int native_sdk_macos_updates_verify_zip(const char *path, size_t len, uint64_t size, const char *digest);
 int native_sdk_macos_updates_restart_check(void);
 const void *native_sdk_macos_updates_authorize(void);

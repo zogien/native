@@ -526,14 +526,16 @@ fn packageUpdateHelper(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir
     }
     const sdk_root = if (options.env_map) |env| try buildgraph.resolveFrameworkRoot(allocator, io, env) else null;
     defer if (sdk_root) |path| allocator.free(path);
-    const source = try std.fs.path.join(allocator, &.{ sdk_root orelse ".", "src/platform/macos/update/helper.m" });
+    const source = try std.fs.path.join(allocator, &.{ sdk_root orelse ".", "src/platform/macos/update/build-helper.sh" });
     defer allocator.free(source);
     try dir.createDirPath(io, "Contents/Helpers");
     const output = try std.fs.path.join(allocator, &.{ options.output_path, update_helper_path });
     defer allocator.free(output);
     var args: std.ArrayList([]const u8) = .empty;
     defer args.deinit(allocator);
-    try args.appendSlice(allocator, &.{ "/usr/bin/xcrun", "clang", "-Os", "-fobjc-arc", "-mmacosx-version-min=11.0", "-framework", "Foundation", "-framework", "Security" });
+    const zig = if (options.env_map) |env| try @import("toolchain.zig").resolveZig(allocator, io, env, .{}) else try allocator.dupe(u8, "zig");
+    defer allocator.free(zig);
+    try args.appendSlice(allocator, &.{ "/bin/bash", source, zig, output });
     const slices = if (options.binary_path) |binary|
         try std.process.run(allocator, io, .{ .argv = &.{ "/usr/bin/lipo", "-archs", binary } })
     else
@@ -546,10 +548,15 @@ fn packageUpdateHelper(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir
         if (result.term != .exited or result.term.exited != 0) return error.InvalidMacosBinary;
         var names = std.mem.tokenizeAny(u8, result.stdout, " \r\n\t");
         const first = args.items.len;
-        while (names.next()) |arch| try args.appendSlice(allocator, &.{ "-arch", arch });
+        while (names.next()) |arch| try args.append(allocator, arch);
         if (args.items.len == first) return error.InvalidMacosBinary;
     }
-    try args.appendSlice(allocator, &.{ source, "-o", output });
+    const updates = options.metadata.updates;
+    const trusted = try std.mem.join(allocator, ",", updates.public_keys);
+    defer allocator.free(trusted);
+    const keys = try std.mem.concat(allocator, u8, &.{ updates.public_key orelse return error.InvalidUpdates, if (trusted.len != 0) "," else "", trusted });
+    defer allocator.free(keys);
+    try writeFile(dir, io, "Contents/Resources/native-update.keys", keys);
     if (!runArchiveCommand(io, args.items, null)) return error.UpdateHelperBuildFailed;
 }
 

@@ -13163,12 +13163,12 @@ void native_sdk_appkit_set_dock_icon_file(native_sdk_appkit_host_t *host, const 
     }
 }
 
-void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const char *feed_url, size_t feed_url_len, const char *public_key, size_t public_key_len, int check_on_start, const char *target, size_t target_len) {
+void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const char *feed_url, size_t feed_url_len, const char *public_key, size_t public_key_len, int check_on_start, const char *target, size_t target_len, const char *channel, size_t channel_len) {
     if (!host) return;
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
     @autoreleasepool {
         [object.updates configureFeedURL:feed_url length:feed_url_len publicKey:public_key length:public_key_len
-                       checkOnStart:(check_on_start != 0) target:target length:target_len];
+                       checkOnStart:(check_on_start != 0) target:target length:target_len channel:channel length:channel_len];
         [object buildMenuBar];
     }
 }

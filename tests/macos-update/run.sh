@@ -6,8 +6,10 @@ tmp=$(mktemp -d /private/tmp/native-update-test.XXXXXXXX)
 home=$(mktemp -d "$HOME/.native-update-test.XXXXXXXX")
 trap 'chmod 700 "$home" 2>/dev/null || true; rm -rf "$tmp" "$home"' EXIT
 identity=${NATIVE_TEST_DEVELOPER_ID:--}
-xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Security src/platform/macos/update/helper.m -o "$tmp/native-update"
-xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Security tests/macos-update/install.m -o "$tmp/test"
+zig test src/updater/install_policy.zig
+zig build-obj src/updater/install_policy.zig -O ReleaseSmall -lc -fcompiler-rt "-femit-bin=$tmp/policy.o"
+xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Security src/platform/macos/update/helper.m "$tmp/policy.o" -o "$tmp/native-update"
+xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Security tests/macos-update/install.m "$tmp/policy.o" -o "$tmp/test"
 status=0
 "$tmp/native-update" || status=$?
 [[ $status == 77 ]]
@@ -15,7 +17,7 @@ for v in 1 2; do
     app="$tmp/Installed.app"
     if [[ $v == 2 ]]; then app="$tmp/Candidate.app"; fi
     mkdir -p "$app/Contents/"{MacOS,Helpers,Resources}
-    echo '<plist version="1.0"><dict><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleExecutable</key><string>probe</string><key>CFBundleIdentifier</key><string>dev.native-sdk.update-test</string><key>CFBundleVersion</key><string>'"$v"'</string></dict></plist>' > "$app/Contents/Info.plist"
+    echo '<plist version="1.0"><dict><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleExecutable</key><string>probe</string><key>CFBundleIdentifier</key><string>dev.native-sdk.update-test</string><key>CFBundleVersion</key><string>'"$v.0.0"'</string></dict></plist>' > "$app/Contents/Info.plist"
     echo '#include <unistd.h>
 int main(void) { pause(); return 0; }' | xcrun clang -x c - -o "$app/Contents/MacOS/probe"
     cp "$tmp/native-update" "$app/Contents/Helpers/native-update"

@@ -49,12 +49,18 @@ fn sign(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !voi
     var archive_path: ?[]const u8 = null;
     var archive_url: ?[]const u8 = null;
     var target: ?[]const u8 = null;
+    var channel: ?[]const u8 = null;
+    var allow_downgrade = false;
     var release_notes: []const u8 = "";
     var output_path: []const u8 = "native-update.json";
     var url_policy: update_feed.UrlPolicy = .{};
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         const name = args[index];
+        if (std.mem.eql(u8, name, "--allow-downgrade")) {
+            allow_downgrade = true;
+            continue;
+        }
         if (std.mem.eql(u8, name, "--allow-loopback-http")) {
             url_policy.allow_loopback_http = true;
             continue;
@@ -62,6 +68,11 @@ fn sign(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !voi
         index += 1;
         if (index >= args.len) return error.InvalidArguments;
         const value = args[index];
+        if (std.mem.eql(u8, name, "--channel")) {
+            if (!update_feed.channelNameValid(value)) return error.InvalidArguments;
+            channel = value;
+            continue;
+        }
         if (std.mem.eql(u8, name, "--private-key")) private_path = value else if (std.mem.eql(u8, name, "--manifest")) manifest_path = value else if (std.mem.eql(u8, name, "--archive")) archive_path = value else if (std.mem.eql(u8, name, "--url")) archive_url = value else if (std.mem.eql(u8, name, "--target")) target = value else if (std.mem.eql(u8, name, "--notes")) release_notes = value else if (std.mem.eql(u8, name, "--output")) output_path = value else return error.InvalidArguments;
     }
     const archive = archive_path orelse return error.InvalidArguments;
@@ -130,6 +141,8 @@ fn sign(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !voi
         archive_bytes: u64,
         sha256: []const u8,
         release_notes: []const u8,
+        channel: ?[]const u8,
+        allow_downgrade: ?bool,
     };
     var payload_writer = std.Io.Writer.Allocating.init(allocator);
     defer payload_writer.deinit();
@@ -141,7 +154,9 @@ fn sign(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !voi
         .archive_bytes = archive_stat.size,
         .sha256 = &sha256,
         .release_notes = release_notes,
-    }, .{}, &payload_writer.writer);
+        .channel = channel,
+        .allow_downgrade = if (allow_downgrade) true else null,
+    }, .{ .emit_null_optional_fields = false }, &payload_writer.writer);
     const payload = payload_writer.written();
     const signature = try key_pair.sign(payload, null);
     const payload_size = std.base64.standard.Encoder.calcSize(payload.len);
@@ -834,12 +849,14 @@ test "a Windows release signs its installed image and names loopback http only w
 
     const local_url = "http://127.0.0.1:8080/demo-1.2.3.zip";
     try std.testing.expectError(error.InvalidArchiveUrl, sign(allocator, io, &(common ++ [_][]const u8{ "--url", local_url, "--target", "windows-x86_64" })));
-    try sign(allocator, io, &(common ++ [_][]const u8{ "--url", local_url, "--target", "windows-x86_64", "--allow-loopback-http" }));
+    try sign(allocator, io, &(common ++ [_][]const u8{ "--url", local_url, "--target", "windows-x86_64", "--allow-loopback-http", "--channel", "stable", "--allow-downgrade" }));
     const feed = try std.Io.Dir.cwd().readFileAlloc(io, output_path, allocator, .limited(update_feed.max_envelope_bytes));
     defer allocator.free(feed);
     try std.testing.expectError(error.InvalidUpdatePayload, update_feed.verifyEnvelope(allocator, feed, "wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo="));
     var verified = try update_feed.verifyEnvelopeWithPolicy(allocator, feed, "wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo=", .{ .allow_loopback_http = true });
     defer verified.deinit(allocator);
+    try std.testing.expectEqualStrings("stable", verified.release.channel.?);
+    try std.testing.expect(verified.release.allow_downgrade);
     try std.testing.expectEqualStrings(local_url, verified.release.archive_url);
 }
 

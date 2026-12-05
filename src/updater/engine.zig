@@ -2,6 +2,7 @@
 //! host requests and observes through a channel source.
 //!
 //!   native-sdk.updates.status    the current status
+//!   native-sdk.updates.channel   select a release channel and discard the previous release
 //!   native-sdk.updates.check     start a check
 //!   native-sdk.updates.download  download, verify and stage the available release
 //!   native-sdk.updates.cancel    stop a download
@@ -9,7 +10,7 @@
 //!   native-sdk.updates.restart   request installation and relaunch
 //!   native-sdk.updates.notes     the known release's notes, as plain text
 //!
-//! Every request takes an empty payload and answers at once: `ok`, or
+//! The channel request takes a declared release channel name. Other requests take an empty payload: `ok`, or
 //! `err` with a reason (`unsupported`, `busy`, `not_available`,
 //! `not_ready`, `not_downloading`, `invalid_request`, `restart_failed`).
 //! `status` and `notes` answer with their text; the other requests only
@@ -22,6 +23,8 @@
 //!
 //!   state <unsupported|idle|checking|up_to_date|available|downloading|ready|error>
 //!   installed <version>
+//!   channel <name>                   when the manifest declares channels
+//!   downgrade                        while the known release is older
 //!   version <release version>        while a release is known
 //!   size <archive bytes>             while a release is known, once a check named it
 //!   received <bytes>                 while downloading
@@ -48,6 +51,7 @@
 //! `Backend`.
 
 const std = @import("std");
+const channel_store = @import("channel.zig");
 const feed = @import("feed.zig");
 
 pub const request_prefix = "native-sdk.updates.";
@@ -90,6 +94,7 @@ pub const Release = struct {
     notes_buffer: [feed.max_release_notes_bytes]u8 = undefined,
     notes_len: usize = 0,
     archive_bytes: u64 = 0,
+    allow_downgrade: bool = false,
     sha256: [64]u8 = undefined,
     envelope_buffer: [feed.max_envelope_bytes]u8 = undefined,
     envelope_len: usize = 0,
@@ -116,6 +121,7 @@ pub const Release = struct {
         self.url_len = copyInto(&self.url_buffer, release.archive_url);
         self.notes_len = copyInto(&self.notes_buffer, release.release_notes);
         self.archive_bytes = release.archive_bytes;
+        self.allow_downgrade = release.allow_downgrade;
         @memcpy(&self.sha256, release.sha256[0..64]);
         self.envelope_len = copyInto(&self.envelope_buffer, envelope_bytes);
     }
@@ -194,6 +200,9 @@ pub const Config = struct {
     /// The manifest feed URL, before expansion; empty when updates are
     /// not configured.
     feed_url: []const u8 = "",
+    /// Manifest and resolved directory slices live for the process lifetime.
+    channels: []const []const u8 = &.{},
+    state_dir: ?[]const u8 = null,
     /// Trusted keys, comma-joined.
     public_keys: []const u8 = "",
     bundle_id: []const u8 = "",
@@ -219,6 +228,13 @@ const Engine = struct {
     state: State = .unsupported,
     unsupported: Unsupported = .not_configured,
     failure: Failure = .network,
+    channels: []const []const u8 = &.{},
+    channel: []const u8 = "stable",
+    state_dir: ?[]const u8 = null,
+    template_buffer: [feed.max_feed_url_bytes]u8 = undefined,
+    template_len: usize = 0,
+    switching: bool = false,
+    starting_worker: bool = false,
     feed_url_buffer: [feed.max_feed_url_bytes]u8 = undefined,
     feed_url_len: usize = 0,
     keys_buffer: [256]u8 = undefined,
@@ -267,6 +283,11 @@ fn configureState(config: Config) void {
     engine.bundle_len = copyInto(&engine.bundle_buffer, config.bundle_id);
     engine.policy = config.policy;
     engine.backend = config.backend;
+    engine.channels = config.channels;
+    engine.state_dir = config.state_dir;
+    engine.channel = channel_store.load(config.channels, config.state_dir);
+    if (config.feed_url.len > engine.template_buffer.len) return;
+    engine.template_len = copyInto(&engine.template_buffer, config.feed_url);
     if (config.feed_url.len == 0 or config.public_keys.len == 0) {
         engine.unsupported = .not_configured;
         return;
@@ -279,7 +300,7 @@ fn configureState(config: Config) void {
         engine.unsupported = .platform;
         return;
     };
-    const expanded = feed.expandFeedUrlWithPolicy(&engine.feed_url_buffer, config.feed_url, target, config.version, config.policy) catch {
+    const expanded = feed.expandChannelUrl(&engine.feed_url_buffer, config.feed_url, target, config.version, engine.channel, config.policy) catch {
         engine.unsupported = .not_configured;
         return;
     };
@@ -313,7 +334,8 @@ fn configureState(config: Config) void {
 pub fn handleRequest(name: []const u8, payload: []const u8, output: []u8) Response {
     if (!std.mem.startsWith(u8, name, request_prefix)) return .{ .ok = false, .bytes = "invalid_request" };
     const verb = name[request_prefix.len..];
-    if (payload.len != 0) return .{ .ok = false, .bytes = "invalid_request" };
+    const select_channel = std.mem.eql(u8, verb, "channel");
+    if (payload.len != 0 and !select_channel) return .{ .ok = false, .bytes = "invalid_request" };
     engine.mutex.lock();
     if (std.mem.eql(u8, verb, "status")) {
         defer engine.mutex.unlock();
@@ -323,6 +345,11 @@ pub fn handleRequest(name: []const u8, payload: []const u8, output: []u8) Respon
         engine.mutex.unlock();
         return .{ .ok = false, .bytes = "unsupported" };
     }
+    if (engine.switching or engine.starting_worker) {
+        engine.mutex.unlock();
+        return .{ .ok = false, .bytes = "busy" };
+    }
+    if (select_channel) return selectChannel(payload);
     if (std.mem.eql(u8, verb, "check")) {
         if (engine.state == .checking or engine.state == .downloading) {
             engine.mutex.unlock();
@@ -441,6 +468,52 @@ pub fn handleRequest(name: []const u8, payload: []const u8, output: []u8) Respon
     return .{ .ok = false, .bytes = "invalid_request" };
 }
 
+/// Called with the mutex held. Drain any fetch/stage before discarding its
+/// files, so a late worker cannot restore a release from the old channel.
+fn selectChannel(name: []const u8) Response {
+    const allowed: []const []const u8 = if (engine.channels.len == 0) &.{"stable"} else engine.channels;
+    const selected = channel_store.find(allowed, name) orelse {
+        engine.mutex.unlock();
+        return .{ .ok = false, .bytes = "invalid_request" };
+    };
+    if (engine.authorization_pending or engine.restart_prepared or engine.stopping) {
+        engine.mutex.unlock();
+        return .{ .ok = false, .bytes = "busy" };
+    }
+    var url_buffer: [feed.max_feed_url_bytes]u8 = undefined;
+    const url = feed.expandChannelUrl(&url_buffer, engine.template_buffer[0..engine.template_len], engine.target_buffer[0..engine.target_len], engine.installed_buffer[0..engine.installed_len], selected, engine.policy) catch {
+        engine.mutex.unlock();
+        return .{ .ok = false, .bytes = "invalid_request" };
+    };
+    engine.switching = true;
+    engine.progress.cancel_requested.store(true, .release);
+    engine.mutex.unlock();
+    join();
+    engine.mutex.lock();
+    const backend = engine.backend.?;
+    backend.discard(backend.context);
+    var staged: [max_version_bytes]u8 = undefined;
+    if (backend.staged_version(backend.context, &staged) != null) {
+        engine.switching = false;
+        engine.mutex.unlock();
+        return .{ .ok = false, .bytes = "disk" };
+    }
+    engine.has_release = false;
+    engine.state = .idle;
+    engine.switching = false;
+    const saved = if (engine.state_dir) |dir| blk: {
+        channel_store.save(dir, selected) catch break :blk false;
+        break :blk true;
+    } else engine.channels.len == 0;
+    if (saved) {
+        engine.channel = selected;
+        engine.feed_url_len = copyInto(&engine.feed_url_buffer, url);
+    }
+    engine.mutex.unlock();
+    postStatus();
+    return if (saved) .{ .ok = true, .bytes = "" } else .{ .ok = false, .bytes = "disk" };
+}
+
 fn authorizeMain(backend: Backend) void {
     const auth = backend.authorization.?;
     engine.mutex.lock();
@@ -516,17 +589,20 @@ fn startWorker(comptime main: fn () void, state: State) Response {
     engine.worker = null;
     const restore = engine.state;
     engine.state = state;
+    engine.starting_worker = true;
     engine.mutex.unlock();
     if (previous) |thread| thread.join();
     postStatus();
     const thread = std.Thread.spawn(.{}, main, .{}) catch {
         engine.mutex.lock();
+        engine.starting_worker = false;
         engine.state = restore;
         engine.mutex.unlock();
         postStatus();
         return .{ .ok = false, .bytes = "busy" };
     };
     engine.mutex.lock();
+    engine.starting_worker = false;
     engine.worker = thread;
     engine.mutex.unlock();
     return .{ .ok = true, .bytes = "" };
@@ -560,6 +636,7 @@ fn checkMain() void {
             else => .feed_invalid,
         } };
         defer verified.deinit(std.heap.page_allocator);
+        if (!verified.release.matchesChannel(engine.channel)) break :outcome .{ .failed = .feed_invalid };
         const applies = feed.releaseApplies(verified.release, bundle_id, installed, target) catch |err| break :outcome .{ .failed = switch (err) {
             error.UpdateBundleMismatch => .wrong_app,
             error.UpdateTargetMismatch => .wrong_target,
@@ -701,7 +778,10 @@ fn renderLocked(output: []u8) []const u8 {
 fn renderTo(writer: *std.Io.Writer) !void {
     try writer.print("state {s}\n", .{stateName(engine.state)});
     try writer.print("installed {s}\n", .{engine.installed_buffer[0..engine.installed_len]});
+    if (engine.channels.len != 0) try writer.print("channel {s}\n", .{engine.channel});
     if (engine.has_release) {
+        if ((feed.versionOrder(engine.installed_buffer[0..engine.installed_len], engine.release.version()) catch .eq) == .gt)
+            try writer.writeAll("downgrade\n");
         try writer.print("version {s}\n", .{engine.release.version()});
         if (engine.release.archive_bytes > 0) try writer.print("size {d}\n", .{engine.release.archive_bytes});
     }
@@ -842,6 +922,7 @@ const FakeBackend = struct {
     }
     fn discard(context: *anyopaque) void {
         get(context).discarded = true;
+        get(context).staged = null;
     }
     fn installOnExit(context: *anyopaque) void {
         get(context).exit_installs += 1;
@@ -1124,4 +1205,45 @@ test "authorized restart prompts once, preserves ready on failure and respects s
         finish();
         try std.testing.expectEqual(@as(usize, 0), fake.exit_installs);
     }
+}
+
+test "switching channel clears staging, persists selection and checks the signed channel" {
+    const allocator = std.testing.allocator;
+    const pair = try Ed25519.KeyPair.generateDeterministic([_]u8{1} ** Ed25519.KeyPair.seed_length);
+    var key: [44]u8 = undefined;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+    var fake: FakeBackend = .{ .staged = "2.0.0" };
+    var config = testConfig(&fake, feed.testPublicKey(pair, &key));
+    config.feed_url = "https://example.com/{channel}/{target}";
+    config.channels = &.{ "stable", "beta" };
+    config.state_dir = path;
+    config.version = "1.2.0";
+    configure(config);
+    defer configure(.{});
+    var output: [max_status_bytes]u8 = undefined;
+    try std.testing.expect(!handleRequest(request_prefix ++ "channel", "nightly", &output).ok);
+    try std.testing.expectEqual(State.ready, engine.state);
+    try std.testing.expect(handleRequest(request_prefix ++ "channel", "beta", &output).ok);
+    try std.testing.expect(fake.discarded);
+    try std.testing.expectEqualStrings("state idle\ninstalled 1.2.0\nchannel beta\n", handleRequest(request_prefix ++ "status", "", &output).bytes);
+    configure(config);
+    try std.testing.expectEqualStrings("https://example.com/beta/windows-x86_64", engine.feed_url_buffer[0..engine.feed_url_len]);
+
+    const payload = test_release[0 .. test_release.len - 1] ++ ",\"channel\":\"stable\",\"allow_downgrade\":true}";
+    fake.envelope = try signedFeed(allocator, pair, payload);
+    defer allocator.free(fake.envelope);
+    try std.testing.expect(handleRequest(request_prefix ++ "check", "", &output).ok);
+    join();
+    try std.testing.expectEqual(State.failed, engine.state);
+    try std.testing.expectEqual(Failure.feed_invalid, engine.failure);
+    try std.testing.expect(handleRequest(request_prefix ++ "channel", "stable", &output).ok);
+    try std.testing.expect(handleRequest(request_prefix ++ "check", "", &output).ok);
+    join();
+    try std.testing.expectEqual(State.available, engine.state);
+    try std.testing.expect(std.mem.indexOf(u8, handleRequest(request_prefix ++ "status", "", &output).bytes, "\ndowngrade\n") != null);
+    configure(.{});
+    try std.testing.expectEqualStrings("unsupported", handleRequest(request_prefix ++ "channel", "beta", &output).bytes);
 }

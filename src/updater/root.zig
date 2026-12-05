@@ -37,6 +37,8 @@ pub fn configureApp(comptime host: Host, app_info: *platform_types.AppInfo, envi
     engine.configure(.{
         .feed_url = override orelse app_info.update_feed_url,
         .public_keys = app_info.update_public_key,
+        .channels = app_info.update_channels,
+        .state_dir = app_info.update_state_dir,
         .bundle_id = app_info.bundle_id,
         .version = app_info.version,
         .target = feed.currentTarget(),

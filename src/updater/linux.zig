@@ -28,6 +28,8 @@ const result_suffix = ".native-update-result";
 /// AppImage's own name plus the longest suffix must fit.
 const max_name_bytes: usize = 255;
 const max_version_bytes: usize = 64;
+const downgrade_prefix = "allow-downgrade ";
+const MarkerBuffer = [max_version_bytes + downgrade_prefix.len + 1]u8;
 /// A transfer that receives nothing for this long fails as `network`.
 const idle_timeout_ms: u64 = 60_000;
 const max_redirects: usize = 5;
@@ -221,7 +223,7 @@ fn stagedVersion(context: *anyopaque, output: []u8) ?[]const u8 {
     return stagedVersionIn(threaded.io(), self, output);
 }
 
-/// The staged release's version, when a complete release newer than the
+/// The staged release's version, when a complete release applicable to the
 /// running one waits beside the AppImage. Anything else staged (an
 /// interrupted download, a release this version already passed) is
 /// removed.
@@ -229,7 +231,7 @@ pub fn stagedVersionIn(io: std.Io, self: *const Install, output: []u8) ?[]const 
     const names = Names.init(self.name()) catch return null;
     var parent = std.Io.Dir.cwd().openDir(io, self.dir(), .{}) catch return null;
     defer parent.close(io);
-    var buffer: [max_version_bytes]u8 = undefined;
+    var buffer: MarkerBuffer = undefined;
     const staged = readStaged(io, parent, &names, self.version(), &buffer) orelse {
         removeStaged(io, parent, &names);
         return null;
@@ -237,13 +239,15 @@ pub fn stagedVersionIn(io: std.Io, self: *const Install, output: []u8) ?[]const 
     return output[0..copyInto(output, staged)];
 }
 
-/// The version of a complete staged release newer than `installed`.
-fn readStaged(io: std.Io, parent: std.Io.Dir, names: *const Names, installed: []const u8, buffer: *[max_version_bytes]u8) ?[]const u8 {
+/// The version of a complete stage allowed to replace `installed`.
+fn readStaged(io: std.Io, parent: std.Io.Dir, names: *const Names, installed: []const u8, buffer: *MarkerBuffer) ?[]const u8 {
     parent.access(io, names.staged(), .{}) catch return null;
     const text = parent.readFile(io, names.versionFile(), buffer) catch return null;
-    const staged = std.mem.trim(u8, text, " \r\n");
-    const order = feed.versionOrder(installed, staged) catch return null;
-    if (order != .lt) return null;
+    if (text.len == buffer.len) return null;
+    const marker = std.mem.trim(u8, text, " \r\n");
+    const downgrade = std.mem.startsWith(u8, marker, downgrade_prefix);
+    const staged = if (downgrade) marker[downgrade_prefix.len..] else marker;
+    if (!(feed.versionApplies(installed, staged, downgrade) catch false)) return null;
     return staged;
 }
 
@@ -346,7 +350,12 @@ pub fn stageFrom(io: std.Io, self: *const Install, release: *const engine.Releas
         const current = parent.statFile(io, self.name(), .{ .follow_symlinks = false }) catch return error.Disk;
         parent.setFilePermissions(io, names.staged(), current.permissions, .{}) catch return error.Disk;
     }
-    parent.writeFile(io, .{ .sub_path = names.versionFile(), .data = release.version() }) catch return error.Disk;
+    var marker_buffer: MarkerBuffer = undefined;
+    const marker = if (release.allow_downgrade)
+        std.fmt.bufPrint(&marker_buffer, downgrade_prefix ++ "{s}", .{release.version()}) catch return error.Disk
+    else
+        release.version();
+    parent.writeFile(io, .{ .sub_path = names.versionFile(), .data = marker }) catch return error.Disk;
 }
 
 /// An AppImage starts as a 64-bit little-endian ELF executable for
@@ -381,7 +390,7 @@ pub fn apply(io: std.Io, self: *const Install) ApplyError!void {
     const names = Names.init(self.name()) catch return error.Disk;
     var parent = std.Io.Dir.cwd().openDir(io, self.dir(), .{}) catch return error.Disk;
     defer parent.close(io);
-    var version_buffer: [max_version_bytes]u8 = undefined;
+    var version_buffer: MarkerBuffer = undefined;
     const to = readStaged(io, parent, &names, self.version(), &version_buffer) orelse return error.NotStaged;
     // Still a file of its own, never a link the rename would replace.
     const current = parent.statFile(io, self.name(), .{ .follow_symlinks = false }) catch return error.Disk;
@@ -1044,4 +1053,26 @@ test "redirects resolve against the URL they answer" {
     // A redirect away from HTTPS resolves, and the transfer then refuses it.
     const downgraded = try resolveRedirect("https://example.com/a", "http://example.com/b", &buffer);
     try std.testing.expect(!feed.urlAllowed(downgraded, .{}));
+}
+
+test "staged AppImage downgrade permission survives until install" {
+    var tree = try TestTree.init();
+    defer tree.deinit();
+    const io = std.testing.io;
+    const bytes = fakeAppImage(elf_machine, 'a');
+    try tree.tmp.dir.writeFile(io, .{ .sub_path = "apps/Demo.AppImage", .data = &bytes });
+    const found = tree.detectApp(alwaysWritable);
+    var release: engine.Release = undefined;
+    testRelease(&release, &bytes, "0.9.0");
+    var source: BytesSource = .{ .bytes = &bytes };
+    var progress: engine.Progress = .{};
+    var buffer: [64]u8 = undefined;
+    try stageFrom(io, &found, &release, .{}, &progress, source.source());
+    try std.testing.expectError(error.NotStaged, apply(io, &found));
+    try std.testing.expect(stagedVersionIn(io, &found, &buffer) == null);
+    release.allow_downgrade = true;
+    try stageFrom(io, &found, &release, .{}, &progress, source.source());
+    try std.testing.expectEqualStrings("0.9.0", stagedVersionIn(io, &found, &buffer).?);
+    try apply(io, &found);
+    try std.testing.expectEqualStrings("1.0.0 0.9.0", takeLastUpdateIn(io, &found, &buffer).?);
 }

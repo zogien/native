@@ -108,6 +108,8 @@ pub const RunOptions = struct {
             .bundle_id = self.bundle_id,
             .icon_path = self.icon_path,
             .update_feed_url = manifestUpdateString("feed_url"),
+            .update_channels = manifestUpdateChannels(),
+            .update_state_dir = if (self.app_data) |data| data.state else null,
             .update_public_key = manifestUpdatePublicKeys(),
             .update_check_on_start = manifestUpdateCheckOnStart(),
             .update_mode = manifestUpdateMode(),
@@ -214,6 +216,17 @@ fn manifestUpdatePublicKeys() []const u8 {
     comptime var keys: []const u8 = primary;
     inline for (app_manifest.updates.public_keys) |key| keys = keys ++ "," ++ key;
     return keys;
+}
+
+fn manifestUpdateChannels() []const []const u8 {
+    if (comptime !@hasField(@TypeOf(app_manifest), "updates")) return &.{};
+    if (comptime !@hasField(@TypeOf(app_manifest.updates), "channels")) return &.{};
+    const names = comptime blk: {
+        var list: [app_manifest.updates.channels.len][]const u8 = undefined;
+        for (app_manifest.updates.channels, 0..) |name, i| list[i] = name;
+        break :blk list;
+    };
+    return &names;
 }
 
 fn manifestUpdateCheckOnStart() bool {
@@ -1403,7 +1416,8 @@ test "RunOptions resolves manifest commands menus and shortcuts" {
     };
     var info_buffers: StateBuffers = .{};
     const app_info = options.appInfo(&info_buffers);
-    try std.testing.expectEqualStrings("https://example.com/releases/{target}/native-update.json", app_info.update_feed_url);
+    try std.testing.expectEqualStrings("beta", app_info.update_channels[1]);
+    try std.testing.expectEqualStrings("https://example.com/releases/{channel}/{target}/native-update.json", app_info.update_feed_url);
     try std.testing.expectEqualStrings("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=,wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo=", app_info.update_public_key);
     try std.testing.expect(app_info.update_check_on_start);
     try std.testing.expectEqual(native_sdk.platform.UpdateMode.app, app_info.update_mode);

@@ -6,8 +6,13 @@
 native_sdk_update_verify_result_t native_sdk_update_verify_feed(
     const char *envelope, size_t envelope_len, const char *public_key, size_t public_key_len,
     const char *bundle_id, size_t bundle_id_len, const char *current_version, size_t current_version_len,
-    const char *target, size_t target_len, char *version_out, size_t version_capacity,
+    const char *target, size_t target_len, const char *channel, size_t channel_len,
+    char *version_out, size_t version_capacity,
     char *archive_url_out, size_t archive_url_capacity, char *release_notes_out, size_t release_notes_capacity) {
+    abort();
+}
+int native_sdk_install_release_applies(const char *installed, const char *candidate, const char *bundle_id,
+    const char *keys, const void *envelope, size_t length, uint64_t archive_bytes, const char *digest) {
     abort();
 }
 int native_sdk_update_verify_archive(const char *path, size_t path_len, uint64_t expected_bytes, const char *sha256, size_t sha256_len) {

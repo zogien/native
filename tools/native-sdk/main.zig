@@ -105,7 +105,7 @@ pub fn main(init: std.process.Init) !void {
         };
     } else if (std.mem.eql(u8, command, "update")) {
         tooling.update.run(allocator, init.io, args[2..]) catch |err| switch (err) {
-            error.InvalidArguments => fail("usage: native update keygen [--private-key path] | sign --archive app.zip|app.AppImage --url https://example.com/app.zip --target macos-aarch64|macos-x86_64|windows-x86_64|windows-aarch64|linux-x86_64|linux-aarch64 [--manifest app.json] [--private-key path] [--notes text] [--output native-update.json] [--allow-loopback-http]"),
+            error.InvalidArguments => fail("usage: native update keygen [--private-key path] | sign --archive app.zip|app.AppImage --url https://example.com/app.zip --target macos-aarch64|macos-x86_64|windows-x86_64|windows-aarch64|linux-x86_64|linux-aarch64 [--manifest app.json] [--private-key path] [--notes text] [--channel name] [--allow-downgrade] [--output native-update.json] [--allow-loopback-http]"),
             error.KeyAlreadyExists => fail("the private update key already exists; choose another --private-key path or move the existing key explicitly"),
             error.InvalidArchiveUrl => fail("update archive URLs must use HTTPS and be at most 4096 bytes (--allow-loopback-http also admits http://127.0.0.1, http://[::1] and http://localhost for local testing)"),
             error.InvalidTarget => fail("update target must be macos-aarch64, macos-x86_64, windows-x86_64, windows-aarch64, linux-x86_64 or linux-aarch64"),

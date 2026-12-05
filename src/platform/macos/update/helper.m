@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
     uint64_t uid, size;
     if (argc == 4 && !strcmp(argv[1], "--relaunch") && number(argv[2], UINT32_MAX-1, &uid))
         return openAsUser((uid_t)uid, argv[3]);
-    if (getppid() != 1 || argc != 7 || !number(argv[3], INT64_MAX, &size) || !size ||
+    if (getppid() != 1 || (argc != 7 && argc != 8) || !number(argv[3], INT64_MAX, &size) || !size ||
         strlen(argv[4]) != 64 || !number(argv[6], UINT32_MAX-1, &uid) || uid == 0) return 77;
     @autoreleasepool {
         char exe[PATH_MAX];
@@ -116,10 +116,11 @@ int main(int argc, char **argv) {
         __block int lock = -1;
         __block NSString *work = nil;
         NSString *old = nil;
+        NSData *envelope = argc == 8 ? [[NSData alloc] initWithBase64EncodedString:@(argv[7]) options:0] : nil;
         NativeUpdateInstallResult result = NativeUpdateInstall(target, helper, ^NSString *{
             work = createWork(NativeUpdateInfo(target)[@"CFBundleIdentifier"], (uid_t)uid, &lock);
             return work;
-        }, @(argv[2]), size, argv[4], @(argv[5]), (uid_t)uid, 600,
+        }, @(argv[2]), size, argv[4], @(argv[5]), envelope, (uid_t)uid, 600,
             ^BOOL(const struct stat *st) { return NativeUpdateHasProcesses(st); }, NativeUpdateSameIdentity, &old);
         if (result != NativeUpdateBadTarget && result != NativeUpdateTimedOut) {
             NSString *currentHelper = old ? [old stringByAppendingPathComponent:@"Contents/Helpers/native-update"] : helper;

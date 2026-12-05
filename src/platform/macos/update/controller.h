@@ -12,7 +12,8 @@
                  displayName:(NSString *)displayName version:(NSString *)version;
 - (void)configureFeedURL:(const char *)feedURL length:(size_t)feedLength
                publicKey:(const char *)publicKey length:(size_t)keyLength
-            checkOnStart:(BOOL)checkOnStart target:(const char *)target length:(size_t)targetLength;
+            checkOnStart:(BOOL)checkOnStart target:(const char *)target length:(size_t)targetLength
+                 channel:(const char *)channel length:(size_t)channelLength;
 - (void)addMenuItemToMenu:(NSMenu *)menu;
 - (void)checkOnStartIfConfigured;
 - (BOOL)checkForUpdatesUserInitiated:(BOOL)userInitiated;

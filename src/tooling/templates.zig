@@ -2469,6 +2469,8 @@ fn runnerZig() []const u8 {
     \\            .bundle_id = self.bundle_id,
     \\            .icon_path = self.icon_path,
     \\            .update_feed_url = manifestUpdateString("feed_url"),
+    \\            .update_channels = manifestUpdateChannels(),
+    \\            .update_state_dir = if (self.app_data) |data| data.state else null,
     \\            .update_public_key = manifestUpdatePublicKeys(),
     \\            .update_check_on_start = manifestUpdateCheckOnStart(),
     \\            .update_mode = manifestUpdateMode(),
@@ -2541,6 +2543,17 @@ fn runnerZig() []const u8 {
     \\        .optional => value orelse "",
     \\        else => value,
     \\    };
+    \\}
+    \\
+    \\fn manifestUpdateChannels() []const []const u8 {
+    \\    if (comptime !@hasField(@TypeOf(app_manifest), "updates")) return &.{};
+    \\    if (comptime !@hasField(@TypeOf(app_manifest.updates), "channels")) return &.{};
+    \\    const names = comptime blk: {
+    \\        var list: [app_manifest.updates.channels.len][]const u8 = undefined;
+    \\        for (app_manifest.updates.channels, 0..) |name, i| list[i] = name;
+    \\        break :blk list;
+    \\    };
+    \\    return &names;
     \\}
     \\
     \\fn manifestUpdateCheckOnStart() bool {

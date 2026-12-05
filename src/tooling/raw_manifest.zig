@@ -62,6 +62,7 @@ pub const RawUpdates = struct {
     feed_url: ?[]const u8 = null,
     public_key: ?[]const u8 = null,
     public_keys: []const []const u8 = &.{},
+    channels: ?[]const []const u8 = null,
     check_on_start: bool = false,
     mode: ?[]const u8 = null,
 };

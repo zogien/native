@@ -44,6 +44,8 @@ const Layout = struct {
     version_len: usize = 0,
     /// An installation for all users: releases stage in `staging()`.
     for_all_users: bool = false,
+    key_buffer: [feed.max_public_keys * 45]u8 = undefined,
+    keys_len: usize = 0,
     staging_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined,
     staging_len: usize = 0,
     unsupported: ?engine.Unsupported = .not_installed,
@@ -124,6 +126,8 @@ fn detect(bundle_id: []const u8) !void {
 
     if (machine.isMachineInstall(config.bundle_id, root)) {
         layout.for_all_users = true;
+        if (config.update_public_keys.len > layout.key_buffer.len) return;
+        layout.keys_len = copyInto(&layout.key_buffer, config.update_public_keys);
         setStagingPath(config.bundle_id) catch {
             layout.unsupported = .read_only;
             return;
@@ -201,16 +205,21 @@ fn stagedVersion(context: *anyopaque, output: []u8) ?[]const u8 {
     if (!std.mem.eql(u8, parsed.value.bundle_id, self.bundleId())) return null;
     if (self.for_all_users) {
         // The elevated launcher installs from these two.
-        const complete = exists(io, dir, machine.staging_archive) and exists(io, dir, machine.staging_feed);
-        // A release the elevated launcher has since installed, or one this
-        // version already passed, is done with.
-        const newer = (feed.versionOrder(self.installedVersion(), parsed.value.version) catch .eq) == .lt;
-        if (!complete or !newer) {
+        if (!exists(io, dir, machine.staging_archive) or !stagedFeedApplies(io, dir, self, parsed.value.version)) {
             discardStaging(io, dir);
             return null;
         }
     }
     return output[0..copyInto(output, parsed.value.version)];
+}
+
+fn stagedFeedApplies(io: std.Io, staging: std.Io.Dir, self: *const Layout, version: []const u8) bool {
+    var bytes: [feed.max_envelope_bytes + 1]u8 = undefined;
+    const envelope = staging.readFile(io, machine.staging_feed, &bytes) catch return false;
+    var verified = feed.verifyEnvelopeWithPolicy(std.heap.page_allocator, envelope, self.key_buffer[0..self.keys_len], .{ .allow_loopback_http = true }) catch return false;
+    defer verified.deinit(std.heap.page_allocator);
+    return std.mem.eql(u8, verified.release.version, version) and
+        (feed.releaseApplies(verified.release, self.bundleId(), self.installedVersion(), feed.currentTarget() orelse return false) catch false);
 }
 
 /// The previous launch's switch, `<from> <to>`. The launcher (or, for all
