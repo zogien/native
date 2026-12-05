@@ -69,13 +69,19 @@ fn sign(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !voi
     const release_target = target orelse return error.InvalidArguments;
     if (!update_feed.urlAllowed(url, url_policy)) return error.InvalidArchiveUrl;
     if (!update_feed.isTarget(release_target)) return error.InvalidTarget;
-    if (!std.mem.endsWith(u8, archive, ".zip")) return error.InvalidArchive;
+    const linux_release = std.mem.startsWith(u8, release_target, "linux-");
+    if (!std.mem.endsWith(u8, archive, if (linux_release) ".AppImage" else ".zip")) return error.InvalidArchive;
     const metadata = try manifest_tool.readMetadata(allocator, io, manifest_path orelse manifest_tool.defaultPath(io) orelse "app.json");
     defer metadata.deinit(allocator);
     if (!metadata.updates.enabled()) return error.UpdatesNotConfigured;
     _ = manifest_tool.parseVersion(metadata.version) catch return error.InvalidManifestVersion;
     if (release_notes.len > 16 * 1024) return error.ReleaseNotesTooLarge;
-    const validate = if (std.mem.startsWith(u8, release_target, "windows-")) &validateWindowsUpdateArchive else &validateUpdateArchive;
+    const validate = if (std.mem.startsWith(u8, release_target, "windows-"))
+        &validateWindowsUpdateArchive
+    else if (linux_release)
+        &validateLinuxUpdateArchive
+    else
+        &validateUpdateArchive;
     validate(allocator, io, archive, metadata.id, metadata.version, metadata.name, release_target) catch |err| switch (err) {
         error.UpdateArchitectureMismatch => return error.UpdateArchitectureMismatch,
         else => return error.InvalidArchive,
@@ -287,6 +293,50 @@ fn validateWindowsUpdateArchive(
     if (!has_launcher) return error.InvalidArchive;
     const machine = executable_machine orelse return error.InvalidArchive;
     if (machine != expected_machine) return error.UpdateArchitectureMismatch;
+}
+
+/// A Linux release is the AppImage `native package --appimage` writes: a
+/// 64-bit little-endian ELF runtime for the target's architecture with
+/// the type-2 AppImage magic, and a squashfs image where the runtime's
+/// ELF file ends (its section header table or its last section, as the
+/// runtime itself finds it). The app inside the image is not read, so
+/// its bundle id and version are not checked here.
+fn validateLinuxUpdateArchive(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    archive_path: []const u8,
+    expected_bundle_id: []const u8,
+    expected_version: []const u8,
+    expected_name: []const u8,
+    expected_target: []const u8,
+) !void {
+    _ = allocator;
+    _ = expected_bundle_id;
+    _ = expected_version;
+    _ = expected_name;
+    const expected_machine: u16 = if (std.mem.eql(u8, expected_target, "linux-x86_64")) 62 else if (std.mem.eql(u8, expected_target, "linux-aarch64")) 183 else return error.InvalidTarget;
+    var file = try std.Io.Dir.cwd().openFile(io, archive_path, .{});
+    defer file.close(io);
+    var reader_buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &reader_buffer);
+    var header: [64]u8 = undefined;
+    reader.interface.readSliceAll(&header) catch return error.InvalidArchive;
+    if (!std.mem.eql(u8, header[0..4], "\x7fELF") or header[4] != 2 or header[5] != 1) return error.InvalidArchive;
+    if (!std.mem.eql(u8, header[8..11], "AI\x02")) return error.InvalidArchive;
+    if (std.mem.readInt(u16, header[18..20], .little) != expected_machine) return error.UpdateArchitectureMismatch;
+    const table_offset = std.mem.readInt(u64, header[0x28..0x30], .little);
+    const entry_size: u64 = std.mem.readInt(u16, header[0x3a..0x3c], .little);
+    const entry_count: u64 = std.mem.readInt(u16, header[0x3c..0x3e], .little);
+    if (entry_count == 0 or entry_size < 0x40) return error.InvalidArchive;
+    const table_end = std.math.add(u64, table_offset, std.math.mul(u64, entry_size, entry_count) catch return error.InvalidArchive) catch return error.InvalidArchive;
+    reader.seekTo(table_offset + entry_size * (entry_count - 1)) catch return error.InvalidArchive;
+    var last: [0x40]u8 = undefined;
+    reader.interface.readSliceAll(&last) catch return error.InvalidArchive;
+    const last_end = std.math.add(u64, std.mem.readInt(u64, last[0x18..0x20], .little), std.mem.readInt(u64, last[0x20..0x28], .little)) catch return error.InvalidArchive;
+    reader.seekTo(@max(table_end, last_end)) catch return error.InvalidArchive;
+    var magic: [4]u8 = undefined;
+    reader.interface.readSliceAll(&magic) catch return error.InvalidArchive;
+    if (!std.mem.eql(u8, &magic, "hsqs")) return error.InvalidArchive;
 }
 
 fn peMachine(header: []const u8) ?u16 {
@@ -791,4 +841,84 @@ test "a Windows release signs its installed image and names loopback http only w
     var verified = try update_feed.verifyEnvelopeWithPolicy(allocator, feed, "wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo=", .{ .allow_loopback_http = true });
     defer verified.deinit(allocator);
     try std.testing.expectEqualStrings(local_url, verified.release.archive_url);
+}
+
+/// An AppImage's shape: an ELF header for `machine` with the type-2
+/// magic, one section header right after it, and the squashfs magic
+/// where the ELF file ends.
+fn testAppImage(machine: u16, image_magic: *const [4]u8) [0x84]u8 {
+    var bytes = [_]u8{0} ** 0x84;
+    @memcpy(bytes[0..4], "\x7fELF");
+    bytes[4] = 2;
+    bytes[5] = 1;
+    @memcpy(bytes[8..11], "AI\x02");
+    std.mem.writeInt(u16, bytes[18..20], machine, .little);
+    std.mem.writeInt(u64, bytes[0x28..0x30], 0x40, .little);
+    std.mem.writeInt(u16, bytes[0x3a..0x3c], 0x40, .little);
+    std.mem.writeInt(u16, bytes[0x3c..0x3e], 1, .little);
+    @memcpy(bytes[0x80..0x84], image_magic);
+    return bytes;
+}
+
+test "a Linux release signs the AppImage built for its architecture" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+
+    const key = try Ed25519.KeyPair.generateDeterministic([_]u8{0x51} ** Ed25519.KeyPair.seed_length);
+    const seed = key.secret_key.seed();
+    try tmp.dir.writeFile(io, .{ .sub_path = "release.key", .data = &seed });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.json", .data =
+        \\{
+        \\  "id": "com.example.demo",
+        \\  "name": "demo",
+        \\  "version": "1.2.3",
+        \\  "updates": {
+        \\    "feed_url": "https://example.com/releases/{target}/native-update.json",
+        \\    "public_key": "wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo="
+        \\  }
+        \\}
+    });
+    const appimage = testAppImage(62, "hsqs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "demo-1.2.3-linux-x86_64.AppImage", .data = &appimage });
+    try tmp.dir.writeFile(io, .{ .sub_path = "demo-1.2.3-linux-x86_64.zip", .data = &appimage });
+    const no_image = testAppImage(62, "\x00\x00\x00\x00");
+    try tmp.dir.writeFile(io, .{ .sub_path = "truncated.AppImage", .data = &no_image });
+    var not_appimage = testAppImage(62, "hsqs");
+    not_appimage[9] = 'X';
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain-elf.AppImage", .data = &not_appimage });
+
+    const manifest_path = try std.fmt.allocPrint(allocator, "{s}/app.json", .{root});
+    defer allocator.free(manifest_path);
+    const key_path = try std.fmt.allocPrint(allocator, "{s}/release.key", .{root});
+    defer allocator.free(key_path);
+    const output_path = try std.fmt.allocPrint(allocator, "{s}/native-update.json", .{root});
+    defer allocator.free(output_path);
+    const common = [_][]const u8{ "--private-key", key_path, "--manifest", manifest_path, "--output", output_path, "--url", "https://example.com/demo-1.2.3-linux-x86_64.AppImage" };
+    const archive = try std.fmt.allocPrint(allocator, "{s}/demo-1.2.3-linux-x86_64.AppImage", .{root});
+    defer allocator.free(archive);
+
+    try sign(allocator, io, &(common ++ [_][]const u8{ "--archive", archive, "--target", "linux-x86_64" }));
+    const feed = try std.Io.Dir.cwd().readFileAlloc(io, output_path, allocator, .limited(update_feed.max_envelope_bytes));
+    defer allocator.free(feed);
+    var verified = try update_feed.verifyEnvelope(allocator, feed, "wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo=");
+    defer verified.deinit(allocator);
+    try std.testing.expectEqualStrings("linux-x86_64", verified.release.target);
+    try std.testing.expectEqual(@as(u64, appimage.len), verified.release.archive_bytes);
+
+    try std.testing.expectError(error.UpdateArchitectureMismatch, sign(allocator, io, &(common ++ [_][]const u8{ "--archive", archive, "--target", "linux-aarch64" })));
+    const zip = try std.fmt.allocPrint(allocator, "{s}/demo-1.2.3-linux-x86_64.zip", .{root});
+    defer allocator.free(zip);
+    try std.testing.expectError(error.InvalidArchive, sign(allocator, io, &(common ++ [_][]const u8{ "--archive", zip, "--target", "linux-x86_64" })));
+    const truncated = try std.fmt.allocPrint(allocator, "{s}/truncated.AppImage", .{root});
+    defer allocator.free(truncated);
+    try std.testing.expectError(error.InvalidArchive, sign(allocator, io, &(common ++ [_][]const u8{ "--archive", truncated, "--target", "linux-x86_64" })));
+    const plain = try std.fmt.allocPrint(allocator, "{s}/plain-elf.AppImage", .{root});
+    defer allocator.free(plain);
+    try std.testing.expectError(error.InvalidArchive, sign(allocator, io, &(common ++ [_][]const u8{ "--archive", plain, "--target", "linux-x86_64" })));
+    // An AppImage is no macOS or Windows release.
+    try std.testing.expectError(error.InvalidArchive, sign(allocator, io, &(common ++ [_][]const u8{ "--archive", archive, "--target", "windows-x86_64" })));
 }

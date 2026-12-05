@@ -2,7 +2,7 @@
 title: "Updates"
 ---
 
-Native SDK includes its own signed updater. It does not use Sparkle, Squirrel, or another updater framework: a release is a ZIP archive described by a feed signed with Ed25519, and an installed app verifies the feed with the keys in its manifest before it downloads anything.
+Native SDK includes its own signed updater. It does not use Sparkle, Squirrel, or another updater framework: a release is an archive (a ZIP, or on Linux the AppImage itself) described by a feed signed with Ed25519, and an installed app verifies the feed with the keys in its manifest before it downloads anything.
 
 Who runs the update depends on the platform:
 
@@ -24,7 +24,7 @@ Who runs the update depends on the platform:
     </tr>
     <tr>
       <td>Linux</td>
-      <td>Not supported yet.</td>
+      <td>The app runs it, as on Windows. Apps packaged as an <a href="/docs/packaging#appimage">AppImage</a>: like electron-updater and Tauri, the updater downloads the new AppImage into the folder that holds the running one and replaces that file in place, as the user. It applies when the app restarts, or when the app quits with a release ready.</td>
     </tr>
   </tbody>
 </table>
@@ -67,7 +67,7 @@ Legacy `app.zon` uses the same fields:
 
 `check_on_start` checks after launch. With the macOS host's own flow the check is quiet: no-update results stay silent and failures go to the app log. When the app drives updates, it sees the result like any other check's.
 
-`mode` picks who drives updates on macOS: `"host"` (the default) keeps the host's menu item and prompts, and `"app"` turns them off and hands updates to the app through the same requests and channel Windows apps use (see [Drive updates from the app](#drive-updates-from-the-app)). Windows apps always drive updates themselves, whatever `mode` says.
+`mode` picks who drives updates on macOS: `"host"` (the default) keeps the host's menu item and prompts, and `"app"` turns them off and hands updates to the app through the same requests and channel Windows apps use (see [Drive updates from the app](#drive-updates-from-the-app)). Windows and Linux apps always drive updates themselves, whatever `mode` says.
 
 Each installed app expands two placeholders in the path or query of `feed_url` before it checks:
 
@@ -81,7 +81,7 @@ Each installed app expands two placeholders in the path or query of `feed_url` b
   <tbody>
     <tr>
       <td><code>{"{target}"}</code></td>
-      <td>The release target of the running build: <code>macos-aarch64</code>, <code>macos-x86_64</code>, <code>windows-x86_64</code>, or <code>windows-aarch64</code></td>
+      <td>The release target of the running build: <code>macos-aarch64</code>, <code>macos-x86_64</code>, <code>windows-x86_64</code>, <code>windows-aarch64</code>, <code>linux-x86_64</code>, or <code>linux-aarch64</code></td>
     </tr>
     <tr>
       <td><code>{"{current_version}"}</code></td>
@@ -135,9 +135,26 @@ zig-out/package/my-app-1.1.0-windows-x86_64-update.zip
 
 The update archive is the same install image the setup program carries. Code-sign `zig-out/bin/my-app.exe` before `native package` so both carry the signed executable. When the manifest enables updates, `zig build package` on Windows requests both.
 
+### Linux
+
+On a Linux host, package the app as an [AppImage](/docs/packaging#appimage); the AppImage users download is also the release:
+
+```bash
+native build
+native package --target linux --appimage --update-archive
+```
+
+Beside the artifact directory, the command writes:
+
+```text
+zig-out/package/my-app-1.1.0-linux-x86_64.AppImage
+```
+
+and prints it as both the AppImage and the update archive. `zig build package` does not build AppImages; run `native package` directly.
+
 ## Sign the release feed
 
-Upload the ZIP to its final HTTPS URL, then sign its immutable URL, size, digest, app identity, version, target, and release notes:
+Upload the archive to its final HTTPS URL, then sign its immutable URL, size, digest, app identity, version, target, and release notes:
 
 ```bash
 native update sign \
@@ -150,9 +167,9 @@ native update sign \
   --output native-update.json
 ```
 
-Use `macos-aarch64` for Apple silicon, `macos-x86_64` for Intel, `windows-x86_64` for x64 Windows, and `windows-aarch64` for Arm64 Windows. Publish the resulting `native-update.json` at the manifest's `feed_url` with `{target}` replaced by that target. Sign and publish one feed per target.
+Use `macos-aarch64` for Apple silicon, `macos-x86_64` for Intel, `windows-x86_64` for x64 Windows, `windows-aarch64` for Arm64 Windows, `linux-x86_64` for x64 Linux, and `linux-aarch64` for Arm64 Linux. Publish the resulting `native-update.json` at the manifest's `feed_url` with `{target}` replaced by that target. Sign and publish one feed per target.
 
-`native update sign` refuses a private key that the manifest does not trust (its `public_key` or one of its `public_keys`), and refuses an archive whose executable does not contain the architecture named by `--target`. A Windows archive must be the install image `--update-archive` wrote for this app and version.
+`native update sign` refuses a private key that the manifest does not trust (its `public_key` or one of its `public_keys`), and refuses an archive whose executable does not contain the architecture named by `--target`. A Windows archive must be the install image `--update-archive` wrote for this app and version. A Linux archive must be an `.AppImage` file with a SquashFS image behind the runtime; the command does not read the app inside it, so check that you sign the AppImage of this app and version.
 
 Installed apps ignore feed fields they do not know, so later SDK versions can add fields to the feed without breaking existing installs. Apps built with SDK versions up to `0.11.0-fork.3` reject unknown fields; keep their feed URLs serving feeds signed by those versions.
 
@@ -187,7 +204,7 @@ The runtime consumes this command as a host action. Do not map it through a Type
 
 ## Drive updates from the app
 
-On Windows, and on macOS with `"mode": "app"`, the app controls the update UI. On protected macOS installs, an explicit restart request can show the system administrator prompt. The app sends requests and follows a channel; what to show, when to download, and when to restart are the app's decisions.
+On Windows and Linux, and on macOS with `"mode": "app"`, the app controls the update UI. On protected macOS installs, an explicit restart request can show the system administrator prompt. The app sends requests and follows a channel; what to show, when to download, and when to restart are the app's decisions.
 
 <table>
   <thead>
@@ -262,7 +279,7 @@ The `native-sdk.updates` channel source, opened with empty arguments, delivers t
     </tr>
     <tr>
       <td><code>reason</code></td>
-      <td>Why updates are unsupported: <code>not_configured</code> (no <code>updates</code> block), <code>platform</code> (this platform's updater is not app-driven, as on macOS without <code>"mode": "app"</code>), <code>not_installed</code> (not running from an installation: on Windows a development build or a copied folder, on macOS a binary outside a <code>.app</code> bundle), or <code>read_only</code> (this installation cannot be replaced by the current user or the authorized helper; see Current limits)</td>
+      <td>Why updates are unsupported: <code>not_configured</code> (no <code>updates</code> block), <code>platform</code> (this platform's updater is not app-driven, as on macOS without <code>"mode": "app"</code>), <code>not_installed</code> (not running from an installation: on Windows a development build or a copied folder, on macOS a binary outside a <code>.app</code> bundle, on Linux an app not started from an AppImage), or <code>read_only</code> (this installation cannot be replaced by the current user or the authorized helper; see Current limits)</td>
     </tr>
     <tr>
       <td><code>error</code></td>
@@ -359,10 +376,11 @@ A staged release waits in `ready` until the app asks to restart, and otherwise:
 
 - On a per-user Windows install it applies at the next launch: the launcher the setup program installed moves it into place before it starts the app, whichever way the app is opened (Start menu, a document, a link). An install for all users never installs a release at launch; it stays `ready` until the app asks to restart.
 - On a user-writable macOS install it installs when the app quits normally: a helper replaces the `.app` once the process has exited, without reopening it. A release staged before a crash or a forced quit stays `ready` at the next launch and installs at the next quit.
+- On Linux it installs when the app quits normally: the new AppImage replaces the running one, which the AppImage runtime keeps open until the app exits. A release staged before a crash or a forced quit stays `ready` at the next launch and installs at the next quit.
 
 Protected macOS installs keep the verified ZIP in the current user’s temporary directory for this launch. Quitting before submitting a restart discards that release at the next launch. If its ZIP disappears or changes size, restart returns `restart_failed` and the app can download again. The next launch reports `last updated` only if the submitted target version is running. Installation failures have no separate result record.
 
-For a user-writable install, after `restart` the helper waits up to a minute for the app to exit; an app that does not quit keeps running, and its release applies as above.
+For a user-writable install, after `restart` the helper waits up to a minute for the app to exit; an app that does not quit keeps running, and its release applies as above. On Linux, `restart` replaces the AppImage at once and starts the new one when the app has exited, so a single-instance app does not hand the new launch to the quitting one; if the app is still running a minute later, the new version starts at the next launch instead.
 
 ## Test an update locally
 
@@ -408,6 +426,14 @@ On Windows it then:
 
 An install for all users runs steps 6 and 7 in a folder of the current user, `%LOCALAPPDATA%\native-sdk-updates\<bundle-id>\`, and keeps the signed feed there with the archive. On `restart`, the launcher it starts through the UAC prompt waits for the app to exit and copies the feed and the archive into the install folder. From those copies it verifies the feed again with the keys of the installed version, matches bundle ID, target, a newer version, size, and SHA-256, and repeats step 6 before the switch. The user's own launcher then starts the new version, without administrator rights.
 
+On Linux it then:
+
+6. Downloads into a hidden `.<file name>.native-update` file beside the running AppImage, so installing is a rename on the same file system, and requires a 64-bit ELF file for this architecture that carries the type-2 AppImage magic.
+7. Gives the file the running AppImage's permissions and records its version, which marks it complete.
+8. Renames it over the running AppImage on `restart` or when the app quits, and records `last updated` for the next launch.
+
+The updater acts only on the AppImage the runtime started: `APPIMAGE` must name a regular file and the app's executable must run from inside `APPDIR`, so an app that inherited the variables from another AppImage (a terminal, an editor) reports `not_installed`. Like electron-updater and Tauri, it does not verify the AppImage's own embedded signature; the Ed25519 feed is the trust path.
+
 Unsigned and ad-hoc apps can use the Ed25519 trust path for development. Public releases should still be Developer ID signed and notarized so Gatekeeper can identify the developer and validate the downloaded app independently.
 
 ## Current limits
@@ -415,6 +441,6 @@ Unsigned and ad-hoc apps can use the Ed25519 trust path for development. Public 
 - macOS requests administrator approval when the bundle or its parent is not writable, or the bundle belongs to another user. Authorized installs require a canonical path on the writable system Data volume, a Developer ID app without the App Sandbox entitlement, and its same-team helper. Translocated apps, external or network volumes, and read-only disks cannot use authorization.
 - The system job starts the bundled helper by path using the deprecated `SMJobSubmit` API. For this launch, each path component must belong to root, an administrator, or the user requesting the update. Group write access is allowed only for wheel or admin. World write access and ACL entries that grant write access prevent the launch. A standard user can update an app an administrator installed in `/Applications`, and an app they dragged there with Finder themselves; the bundle keeps its owner. A path another standard user can modify reports `read_only`.
 - Windows: apps installed by the SDK's setup program update; a development build or a copied folder reports `not_installed`. An install for all users updates through one UAC prompt on an explicit `restart`, never automatically at launch; declining the prompt answers `restart_failed`, and the release stays `ready`. Its elevated launcher verifies the signed feed again with the keys the installed version carries. The updater does not check the Authenticode signature of a release, and the previous version stays in `app.prev\` without an automatic rollback.
-- Linux support is pending.
-- Full ZIP releases are supported. Delta updates, channels, phased rollout, skipped-version preferences, and automatic background installation are not implemented yet.
+- Linux: only AppImages update. An app installed from a `.deb` or `.rpm` package, a Flatpak, or the plain artifact directory reports `not_installed`. An AppImage in a folder the user cannot write, or reached through a symbolic link, reports `read_only`: the rename would fail, or would replace the link instead of the AppImage. The updated AppImage keeps the file name the user gave it, so links and launchers that point at it keep working, and a version in that name stays the old one. The previous AppImage is not kept.
+- Full releases are supported: a ZIP, or the whole AppImage. Delta updates, channels, phased rollout, skipped-version preferences, and automatic background installation are not implemented yet.
 - An app renamed in Finder is supported; the update ZIP may keep its original bundle filename.

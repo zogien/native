@@ -7,6 +7,7 @@ const cef = @import("cef.zig");
 const codesign = @import("codesign.zig");
 const diagnostics = @import("diagnostics");
 const ios_tool = @import("ios.zig");
+const linux_appimage = @import("linux_appimage.zig");
 const manifest_tool = @import("manifest.zig");
 const web_engine_tool = @import("web_engine.zig");
 const windows_installer = @import("windows_installer.zig");
@@ -87,10 +88,11 @@ pub const PackageOptions = struct {
     /// then staple and validate its ticket. Requires identity signing and a
     /// notarytool Keychain profile in `signing.profile`.
     notarize: bool = false,
-    /// Emit the ZIP consumed by the native updater. On macOS it contains
-    /// exactly the packaged .app (unlike the user-facing DMG); on Windows
-    /// it is the install image a setup program carries
-    /// (windows_installer.zig).
+    /// Emit the archive consumed by the native updater. On macOS it is a
+    /// ZIP containing exactly the packaged .app (unlike the user-facing
+    /// DMG); on Windows a ZIP of the install image a setup program
+    /// carries (windows_installer.zig); on Linux the AppImage itself,
+    /// so it needs `appimage`.
     update_archive: bool = false,
     /// Emit a setup program beside a Windows artifact
     /// (windows_installer.zig). Windows only.
@@ -98,6 +100,16 @@ pub const PackageOptions = struct {
     /// `--install-scope`: who the setup program installs for. Only with
     /// `installer`; null when the flag was not given (per user).
     install_scope: ?InstallScope = null,
+    /// Emit an AppImage beside a Linux artifact (linux_appimage.zig).
+    /// Linux targets, built on a Linux host with mksquashfs.
+    appimage: bool = false,
+    /// `--appimage-runtime`: a local copy of the pinned AppImage runtime
+    /// to use instead of the cached download. Only with `appimage`.
+    appimage_runtime: ?[]const u8 = null,
+    /// The runtime `appimage_runtime` is held to instead of the pinned
+    /// release for the executable's architecture. Tests only: they hand in
+    /// a stand-in runtime, since the real one would be downloaded.
+    appimage_runtime_pin: ?linux_appimage.Runtime = null,
     /// The process environment, when the caller has one (the CLI). The
     /// Android artifact probes it for the SDK/NDK toolchain to assemble
     /// the debug APK; without it the generated project is still complete
@@ -171,6 +183,7 @@ pub const PackageStats = struct {
     archive_path: ?[]const u8 = null,
     update_archive_path: ?[]const u8 = null,
     installer_path: ?[]const u8 = null,
+    appimage_path: ?[]const u8 = null,
     /// The Windows subsystem verdict: `console` when the package
     /// wrapped a CONSOLE-subsystem exe (the app will flash a terminal
     /// window behind itself on every launch), `gui` for a GUI-subsystem
@@ -223,6 +236,7 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
         std.debug.print("error: --install-scope applies to the Windows setup program; pass it with --target windows --installer\n", .{});
         return error.InstallScopeRequiresInstaller;
     }
+    try validateAppImageOptions(options);
     // Keep the manifest's accessory-app safety invariant at the artifact
     // boundary too. CLI package verbs and direct callers receive Metadata,
     // not the typed manifest that `native validate` checks, so without this
@@ -291,11 +305,16 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
     if (options.notarize) {
         stats.notarized = true;
     }
+    if (options.appimage) {
+        stats.appimage_path = try createAppImageFile(allocator, io, options);
+    }
     if (options.update_archive) {
         if (!options.metadata.updates.enabled()) return error.UpdatesNotConfigured;
         stats.update_archive_path = switch (options.target) {
             .macos => try createUpdateArchive(allocator, io, options),
             .windows => try createWindowsImageFile(allocator, io, options, .update_archive),
+            // The AppImage is the release (validateAppImageOptions).
+            .linux => try allocator.dupe(u8, stats.appimage_path.?),
             else => return error.UnsupportedUpdateTarget,
         };
     }
@@ -336,6 +355,76 @@ fn createWindowsImageFile(allocator: std.mem.Allocator, io: std.Io, options: Pac
         .update_archive => try windows_installer.createUpdateArchive(allocator, io, image_options),
     }
     return path;
+}
+
+/// The AppImage flags' rules, checked before any artifact is written.
+fn validateAppImageOptions(options: PackageOptions) !void {
+    if (options.appimage and options.target != .linux) {
+        std.debug.print("error: --appimage builds a Linux AppImage; pass it with --target linux\n", .{});
+        return error.AppImageRequiresLinuxTarget;
+    }
+    if (options.appimage_runtime != null and !options.appimage) {
+        std.debug.print("error: --appimage-runtime names the runtime of an AppImage; pass it with --appimage\n", .{});
+        return error.AppImageRuntimeRequiresAppImage;
+    }
+    if (options.target == .linux and options.update_archive and !options.appimage) {
+        std.debug.print("error: a Linux release is an AppImage; pass --appimage with --update-archive\n", .{});
+        return error.UpdateArchiveRequiresAppImage;
+    }
+    if (options.appimage and @import("builtin").os.tag != .linux) {
+        std.debug.print("error: an AppImage builds on a Linux host, with mksquashfs from squashfs-tools; package --target linux --appimage there\n", .{});
+        return error.UnsupportedAppImageHost;
+    }
+}
+
+/// The AppImage beside the Linux artifact directory, for the
+/// architecture of the packaged executable.
+fn createAppImageFile(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) ![]const u8 {
+    const binary_path = options.binary_path orelse {
+        std.debug.print("error: --appimage needs the app executable; pass --binary\n", .{});
+        return error.MissingBinary;
+    };
+    const arch = linux_appimage.executableArchAtPath(io, binary_path) catch |err| {
+        std.debug.print("error: {s} is not a 64-bit x86_64 or aarch64 Linux executable, so no AppImage runtime fits it\n", .{binary_path});
+        return err;
+    };
+    const file_name = try linux_appimage.fileName(allocator, options.metadata.name, options.metadata.version, arch);
+    defer allocator.free(file_name);
+    const path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(options.output_path) orelse ".", file_name });
+    errdefer allocator.free(path);
+    const runtime = try linux_appimage.resolveRuntime(allocator, io, options.env_map, options.appimage_runtime_pin orelse arch.runtime(), options.appimage_runtime);
+    defer allocator.free(runtime);
+    const icon = try appImageIconAlloc(allocator, io, options.output_path);
+    defer allocator.free(icon);
+    try linux_appimage.create(allocator, io, .{
+        .artifact_dir = options.output_path,
+        .bundle_id = options.metadata.id,
+        .executable = options.metadata.name,
+        .icon_png = icon,
+        .runtime = runtime,
+        .output_path = path,
+    });
+    return path;
+}
+
+/// The AppImage's icon: the artifact's 256-pixel hicolor icon, or the
+/// SDK's default icon when the app configures none.
+fn appImageIconAlloc(allocator: std.mem.Allocator, io: std.Io, artifact_dir: []const u8) ![]u8 {
+    const icon_path = try std.fs.path.join(allocator, &.{ artifact_dir, "share", "icons", "hicolor", "256x256", "apps", "app-icon.png" });
+    defer allocator.free(icon_path);
+    if (readPath(allocator, io, icon_path)) |bytes| return bytes else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    var source = switch (try app_icon_tool.loadSource(allocator, default_icon_png, .png)) {
+        .ok => |loaded| loaded,
+        .issue => return error.InvalidIconSource,
+    };
+    defer source.deinit(allocator);
+    return app_icon_tool.buildSquarePng(allocator, &source, 256) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidIconSource,
+    };
 }
 
 fn metadataHasCapability(metadata: manifest_tool.Metadata, name: []const u8) bool {
@@ -387,6 +476,9 @@ pub fn printDiagnostic(stats: PackageStats) void {
     }
     if (stats.installer_path) |installer| {
         std.debug.print("  installer: {s}\n", .{installer});
+    }
+    if (stats.appimage_path) |appimage| {
+        std.debug.print("  appimage: {s}\n", .{appimage});
     }
 }
 
@@ -1078,7 +1170,7 @@ fn artifactSuffix(target: PackageTarget) []const u8 {
 fn artifactReadme(target: PackageTarget) []const u8 {
     return switch (target) {
         .windows => "Windows native-sdk artifact directory. Installer generation is future work.\n",
-        .linux => "Linux native-sdk artifact directory. AppImage, Flatpak, and tarball generation are future work.\n",
+        .linux => "Linux native-sdk artifact directory. `native package --target linux --appimage` builds an AppImage from it; Flatpak and distribution packages are future work.\n",
         else => "native-sdk artifact directory.\n",
     };
 }
@@ -4090,6 +4182,108 @@ test "an install scope is refused without a Windows setup program, before artifa
         .install_scope = .user,
     }));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, ".zig-cache/test-install-scope-no-installer", .{}));
+}
+
+test "AppImage flags are refused off a Linux target and host, before artifact creation" {
+    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.appimage", .name = "appimage-demo", .version = "1.0.0", .updates = .{ .feed_url = "https://example.com/{target}/native-update.json", .public_key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=" } };
+    const output = ".zig-cache/test-appimage-flags";
+    try std.testing.expectError(error.AppImageRequiresLinuxTarget, createPackage(std.testing.allocator, std.testing.io, .{
+        .metadata = metadata,
+        .target = .windows,
+        .output_path = output,
+        .appimage = true,
+    }));
+    try std.testing.expectError(error.AppImageRuntimeRequiresAppImage, createPackage(std.testing.allocator, std.testing.io, .{
+        .metadata = metadata,
+        .target = .linux,
+        .output_path = output,
+        .appimage_runtime = "runtime-x86_64",
+    }));
+    // A Linux release is the AppImage, so there is no archive without one.
+    try std.testing.expectError(error.UpdateArchiveRequiresAppImage, createPackage(std.testing.allocator, std.testing.io, .{
+        .metadata = metadata,
+        .target = .linux,
+        .output_path = output,
+        .update_archive = true,
+    }));
+    if (@import("builtin").os.tag != .linux) {
+        try std.testing.expectError(error.UnsupportedAppImageHost, createPackage(std.testing.allocator, std.testing.io, .{
+            .metadata = metadata,
+            .target = .linux,
+            .output_path = output,
+            .appimage = true,
+        }));
+    }
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, output, .{}));
+}
+
+test "an AppImage carries the artifact's 256-pixel icon, or the default icon" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-package-appimage-icon";
+    try cwd.deleteTree(io, root);
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root);
+    const fallback = try appImageIconAlloc(allocator, io, root);
+    defer allocator.free(fallback);
+    try std.testing.expect(std.mem.startsWith(u8, fallback, "\x89PNG\r\n\x1a\n"));
+    // 256 pixels wide (the IHDR width).
+    try std.testing.expectEqual(@as(u32, 256), std.mem.readInt(u32, fallback[16..20], .big));
+
+    try cwd.createDirPath(io, root ++ "/share/icons/hicolor/256x256/apps");
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/share/icons/hicolor/256x256/apps/app-icon.png", .data = "the app's icon" });
+    const icon = try appImageIconAlloc(allocator, io, root);
+    defer allocator.free(icon);
+    try std.testing.expectEqualStrings("the app's icon", icon);
+}
+
+test "a Linux package with --appimage --update-archive names the AppImage as the release" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    if (!linux_appimage.mksquashfsAvailable(io)) return error.SkipZigTest;
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-package-appimage";
+    try cwd.deleteTree(io, root);
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/assets");
+    var elf = [_]u8{0} ** 64;
+    @memcpy(elf[0..4], "\x7fELF");
+    elf[4] = 2;
+    elf[5] = 1;
+    std.mem.writeInt(u16, elf[18..20], 183, .little);
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/appimage-demo", .data = &elf });
+    // A stand-in for the pinned runtime, which would be downloaded.
+    const runtime = "\x7fELF stand-in type-2 runtime";
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/runtime", .data = runtime });
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(runtime, &digest, .{});
+    const sha256 = std.fmt.bytesToHex(digest, .lower);
+
+    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.appimage", .name = "appimage-demo", .version = "1.2.0", .updates = .{ .feed_url = "https://example.com/{target}/native-update.json", .public_key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=" } };
+    const stats = try createPackage(allocator, io, .{
+        .metadata = metadata,
+        .target = .linux,
+        .output_path = root ++ "/appimage-demo-linux",
+        .binary_path = root ++ "/appimage-demo",
+        .assets_dir = root ++ "/assets",
+        .appimage = true,
+        .appimage_runtime = root ++ "/runtime",
+        .appimage_runtime_pin = .{ .name = "runtime-aarch64", .bytes = runtime.len, .sha256 = &sha256 },
+        .update_archive = true,
+    });
+    const appimage_path = stats.appimage_path.?;
+    defer allocator.free(appimage_path);
+    const archive_path = stats.update_archive_path.?;
+    defer allocator.free(archive_path);
+    // Named for the executable's architecture, beside the artifact.
+    try std.testing.expectEqualStrings(root ++ "/appimage-demo-1.2.0-linux-aarch64.AppImage", appimage_path);
+    try std.testing.expectEqualStrings(appimage_path, archive_path);
+    const appimage = try cwd.readFileAlloc(io, appimage_path, allocator, .unlimited);
+    defer allocator.free(appimage);
+    try std.testing.expect(std.mem.startsWith(u8, appimage, runtime));
+    try std.testing.expectEqualStrings("hsqs", appimage[runtime.len..][0..4]);
 }
 
 test "a Windows package with --install-scope machine writes a setup program for all users" {

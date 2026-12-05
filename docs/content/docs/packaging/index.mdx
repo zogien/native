@@ -244,6 +244,50 @@ native package --target linux --manifest app.json --binary zig-out/bin/MyApp
 
 Configured file associations and URL schemes are added to the desktop file `MimeType` list. Extension-only associations get generated `application/x-...` MIME types with glob patterns in the shared MIME package.
 
+### AppImage
+
+```bash
+native package --target linux --manifest app.json --binary zig-out/bin/MyApp --appimage
+```
+
+`--appimage` also writes `<name>-<version>-linux-<arch>.AppImage` beside the artifact directory, for the architecture of the packaged executable (`x86_64` or `aarch64`). Users download the one file, mark it executable, and run it; it needs no installation and no administrator rights. An AppImage can [update itself](/docs/updates): add `--update-archive`, and the AppImage is also the release the updater downloads.
+
+The AppImage is the artifact directory as a compressed SquashFS image, behind the AppImage runtime. Its root also holds what the runtime and desktop integrations look for:
+
+<table>
+  <thead>
+    <tr>
+      <th>Entry</th>
+      <th>What it is</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>AppRun</code></td>
+      <td>A link to <code>bin/&lt;name&gt;</code>, which the runtime starts. The app runs from <code>bin/</code> as in the artifact directory and reads its assets from <code>resources/</code>.</td>
+    </tr>
+    <tr>
+      <td><code>&lt;bundle-id&gt;.desktop</code></td>
+      <td>The artifact's desktop entry</td>
+    </tr>
+    <tr>
+      <td><code>app-icon.png</code>, <code>.DirIcon</code></td>
+      <td>The 256-pixel icon, or the SDK's default icon when the manifest names no icon source</td>
+    </tr>
+  </tbody>
+</table>
+
+Build AppImages on a Linux host. Packaging needs:
+
+- `mksquashfs` on `PATH`, from squashfs-tools (`sudo apt install squashfs-tools` on Debian and Ubuntu). It builds the image with zstd compression.
+- The AppImage runtime. The SDK pins release `20251108` of [AppImage type2-runtime](https://github.com/AppImage/type2-runtime/releases/tag/20251108), a static runtime that mounts the image with FUSE and otherwise extracts and runs it. The first package downloads `runtime-x86_64` or `runtime-aarch64` with `curl` into `~/.cache/native/appimage-runtime/20251108/` (under `$XDG_CACHE_HOME` when it is set) and reuses it afterwards.
+
+To build without a download, pass the runtime file with `--appimage-runtime <path>`. Packaging checks every runtime against the pinned size and SHA-256 and refuses a file that does not match, downloaded or not.
+
+`--appimage` requires `--target linux` and the app executable. On Linux, `--update-archive` requires `--appimage`: a Linux release is an AppImage, not a ZIP.
+
+The Linux WebView host still serves a frontend from the working directory (see [Windows](#windows)), which in an AppImage is wherever the user started it. An app that embeds web content therefore cannot ship as an AppImage yet; native-rendered apps are unaffected.
+
 ## Windows
 
 ```bash
