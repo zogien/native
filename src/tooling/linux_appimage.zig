@@ -148,7 +148,7 @@ fn download(io: std.Io, output_path: []const u8, url: []const u8) !void {
     var child = std.process.spawn(io, .{
         .argv = &.{ "curl", "--fail", "--location", "--silent", "--show-error", "--output", output_path, url },
         .stdin = .ignore,
-        .stdout = .inherit,
+        .stdout = .ignore,
         .stderr = .inherit,
     }) catch |err| switch (err) {
         error.FileNotFound => {
@@ -290,9 +290,12 @@ pub fn mksquashfsAvailable(io: std.Io) bool {
 
 fn makeSquashfs(io: std.Io, appdir: []const u8, output_path: []const u8) !void {
     var child = std.process.spawn(io, .{
-        .argv = &.{ "mksquashfs", appdir, output_path, "-root-owned", "-noappend", "-comp", "zstd", "-quiet" },
+        .argv = &.{ "mksquashfs", appdir, output_path, "-root-owned", "-noappend", "-comp", "zstd", "-quiet", "-no-progress" },
         .stdin = .ignore,
-        .stdout = .inherit,
+        // Never this process's stdout: under `zig build test` it carries
+        // the test runner's protocol, and a progress bar written there
+        // stalls the run. Errors still reach stderr.
+        .stdout = .ignore,
         .stderr = .inherit,
     }) catch |err| switch (err) {
         error.FileNotFound => {
