@@ -680,6 +680,17 @@ static void caseTitleBarActions(void) {
     native_sdk_appkit_host_t *handle = (__bridge native_sdk_appkit_host_t *)host;
     uint64_t windowId = restoreWindow(3, 0, normalFrame, NO);
     NSWindow *window = windowOf(windowId);
+    const NSRect before = window.frame;
+    for (int click = 0; click < 2; click++) {
+        int mark = recordMark();
+        BOOL expected = click == 0;
+        [window performZoom:nil]; // The zoom action selected by a title-bar double-click.
+        CHECK(pumpUntil(1.0, ^BOOL {
+            const frame_record_t *record = lastRecord(windowId, mark);
+            return record && record->maximized == expected && zoomed(windowId) == expected;
+        }), "chromeless title-bar zoom action %d reports maximized=%d", click + 1, expected);
+    }
+    CHECK(NSEqualRects(window.frame, before), "second title-bar zoom restores the original frame");
     CHECK(native_sdk_appkit_set_window_zoomed(handle, windowId, 1) == 1 && zoomed(windowId), "chromeless maximize");
     CHECK(native_sdk_appkit_set_window_zoomed(handle, windowId, 1) == 1 && zoomed(windowId), "maximize is idempotent");
     CHECK(native_sdk_appkit_set_window_zoomed(handle, windowId, 0) == 1 && !zoomed(windowId), "chromeless restore");

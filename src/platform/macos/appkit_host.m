@@ -387,6 +387,14 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
     if (![self.delegate respondsToSelector:@selector(windowShouldClose:)] ||
         [self.delegate windowShouldClose:self]) [self close];
 }
+// NSWindow's performZoom: clicks the standard zoom button, which this
+// borderless window does not have. Let AppKit manage both zoom frames.
+- (void)performZoom:(id)sender {
+    if (!(self.styleMask & NSWindowStyleMaskResizable) ||
+        (self.styleMask & NSWindowStyleMaskFullScreen) || self.attachedSheet ||
+        self.miniaturized || !self.visible) return;
+    [self zoom:sender];
+}
 - (BOOL)canBecomeKeyWindow {
     return YES;
 }
