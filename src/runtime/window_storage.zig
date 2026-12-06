@@ -207,12 +207,27 @@ pub fn RuntimeWindowStorage(comptime Runtime: type) type {
         /// Copy `source` into the window's source storage, allocating that
         /// storage the first time the window takes a source.
         pub fn copySource(self: *Runtime, index: usize, source: platform.WebViewSource) !platform.WebViewSource {
-            const storage = self.windows[index].source_storage orelse created: {
+            return copySourceInto(try Self.sourceStorage(self, index), source);
+        }
+
+        /// Record the page of the app's frontend that the window at
+        /// `index` shows (`RuntimeWindow.app_page`); null when it shows
+        /// the app source itself or a page outside the app.
+        pub fn setAppPage(self: *Runtime, index: usize, page: ?[]const u8) !void {
+            const value = page orelse {
+                self.windows[index].app_page = null;
+                return;
+            };
+            const storage = try Self.sourceStorage(self, index);
+            self.windows[index].app_page = try copyInto(&storage.app_page, value);
+        }
+
+        fn sourceStorage(self: *Runtime, index: usize) !*RuntimeSourceStorage {
+            return self.windows[index].source_storage orelse created: {
                 const created = try self.owned_allocator.create(RuntimeSourceStorage);
                 self.windows[index].source_storage = created;
                 break :created created;
             };
-            return copySourceInto(storage, source);
         }
 
         pub fn copyLoadedSource(self: *Runtime, source: platform.WebViewSource) !platform.WebViewSource {

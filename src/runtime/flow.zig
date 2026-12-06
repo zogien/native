@@ -901,8 +901,14 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             self.windows[runtime_index].info.label = try copyInto(&self.windows[runtime_index].label_storage, shell_window.label);
             self.windows[runtime_index].info.title = try copyInto(&self.windows[runtime_index].title_storage, shell_window.title orelse app_info.resolvedWindowTitle());
             self.windows[runtime_index].info.frame = startup_frame;
-            self.windows[runtime_index].source = if (source) |source_value| try WindowViewMethods().copySource(self, runtime_index, source_value) else null;
-            self.windows[runtime_index].source_reloads_from_app = source != null;
+            // The window loads the page its `main` view names: the app
+            // source unless that view names another page.
+            if (source) |app_source| {
+                try WindowViewMethods().adoptShellWindowSource(self, runtime_index, shell_window, app_source);
+            } else {
+                self.windows[runtime_index].source = null;
+                self.windows[runtime_index].source_reloads_from_app = false;
+            }
             self.windows[runtime_index].source_policy = source_policy;
             // The host created this startup window from AppInfo before
             // the scene loaded. Overlay presentation is immutable host
@@ -957,7 +963,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             for (self.windows[0..self.window_count], 0..) |*window, index| {
                 if (window.source_policy == .never_source) continue;
                 if (window.source == null or window.source_reloads_from_app) {
-                    window.source = try WindowViewMethods().copySource(self, index, source);
+                    window.source = try WindowViewMethods().reloadedWindowSource(self, index, source);
                 }
                 const window_source = window.source orelse source;
                 try self.options.platform.services.loadWindowWebView(window.info.id, window_source);

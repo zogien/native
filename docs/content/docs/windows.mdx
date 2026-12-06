@@ -29,6 +29,41 @@ On Linux, GTK 4 leaves window positions to the compositor, so a saved frame rest
 
 On macOS, maximized means zoomed: the size the Window menu's Zoom item or a title-bar double-click gives a window, filling the screen without entering fullscreen. The saved frame is the one the window had before it zoomed, so a window saved zoomed reopens zoomed, whatever its show policy, and unzooming it returns to that frame. A window in native fullscreen is saved with the frame it had before it entered fullscreen, zoomed if it was zoomed then, and a minimized window with the frame and zoom it had before it was minimized. A frame is the window's content rectangle in points, in the screen coordinates that frame events use (AppKit's, where `x` and `y` are the content's bottom-left corner measured from the bottom-left corner of the primary display), so a restored window gets back its position as well as its size. A move or resize the user drags is saved when the mouse button is released; any other change, such as zooming, minimizing, or entering fullscreen, is saved at once.
 
+## A page per window
+
+In an app that [embeds web content](/docs/frontend), each scene window has its own `main` WebView, and the `url` of the window's `main` view names the page it loads:
+
+```zig
+const editor_views = [_]native_sdk.ShellView{
+    .{ .label = "main", .kind = .webview, .url = "zero://app/index.html", .fill = true },
+};
+const palette_views = [_]native_sdk.ShellView{
+    .{ .label = "main", .kind = .webview, .url = "zero://app/palette.html", .fill = true },
+};
+const scene_windows = [_]native_sdk.ShellWindow{
+    .{ .label = "main", .title = "Editor", .width = 900, .height = 600, .views = &editor_views },
+    .{ .label = "palette", .title = "Palette", .width = 360, .height = 480, .views = &palette_views },
+};
+```
+
+- `zero://app/<path>` is a page of the app's frontend, whatever origin the app serves its assets from. With packaged assets, the window serves the file `<path>` from the app's asset tree, with the app's root, origin, and SPA fallback. With a [dev server](/docs/frontend#dev-server), the window loads `<path>` relative to the dev server URL: `http://127.0.0.1:5173/` gives `http://127.0.0.1:5173/palette.html`.
+- `zero://app/index.html` and the app's asset entry name the page the app source already opens, so those windows load the app source unchanged.
+- `zero://app` alone, and `zero://inline`, load the app's own source, as a window without a `main` view does. Use `zero://inline` when the app source is inline HTML.
+- Any other URL, such as `https://example.com/help`, loads as written. Its origin must be in `security.navigation.allowed_origins`. The page runs in the window's `main` WebView, which always has the bridge, so it gets `window.zero` like the app's own pages, and bridge commands answer it as far as their origin and permission rules allow. List only origins you trust.
+
+In packaged builds the page must be a file, such as an HTML page of a multi-page build. An unknown path falls back to the window's own page, so a client-side route like `zero://app/settings` does not load there, although a dev server that serves its `index.html` for unknown routes shows it.
+
+Hot reload resolves each window's app page again against the reloaded app source, and loads an outside URL again as declared. When a WebView process exits, recovery reloads the window's own page.
+
+Loading the scene fails when a window's page cannot load:
+
+- `error.InvalidWebViewUrl`: the path has an empty, `.` or `..` segment, a query or fragment, or a `\` or `:`, or `zero://inline` has a path.
+- `error.MissingAppPages`: the page is under `zero://app` but the app source is inline HTML or missing, so there are no pages to serve.
+- `error.WebViewUrlTooLarge`: the page joined to the dev server URL is longer than a WebView URL can be.
+- `error.NavigationDenied`: the navigation policy does not allow an outside URL.
+
+`runtime.createShellWindow(window, null)` follows the same rules. A source passed explicitly as its second argument wins over the view's `url`.
+
 ## Overlay windows
 
 Window creation accepts four overlay controls:

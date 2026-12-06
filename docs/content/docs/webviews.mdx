@@ -6,7 +6,7 @@ Apps that [embed web content](/docs/frontend) can model a native window as a sta
 
 This is the right model for browser chrome, dashboards, previews, auth flows, and any app that needs trusted web UI next to isolated page content. (Canvas-first apps that want one live web pane beside native-rendered widgets should use `web_panes` instead — see [Native Surfaces](/docs/native-surfaces#canvas-webview-in-one-window).)
 
-The startup app source is the default trusted WebView named `main`. Simple apps can ignore this and keep using one page. Advanced apps can resize `main` and place isolated child WebViews beneath or above it. `main` is reserved; child WebViews cannot be created with that label.
+The startup app source is the default trusted WebView named `main`. Simple apps can ignore this and keep using one page. Advanced apps can resize `main` and place isolated child WebViews beneath or above it. `main` is reserved; child WebViews cannot be created with that label. Every window has its own `main` WebView, and a scene window's `main` view `url` picks the page that window loads; see [A page per window](/docs/windows#a-page-per-window).
 
 ## Inspection
 

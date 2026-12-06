@@ -1,3 +1,4 @@
+const std = @import("std");
 const geometry = @import("geometry");
 const platform = @import("../platform/root.zig");
 
@@ -6,6 +7,9 @@ pub const RuntimeSourceStorage = struct {
     asset_root_path: [platform.max_window_source_path_bytes]u8 = undefined,
     asset_entry: [platform.max_window_source_path_bytes]u8 = undefined,
     asset_origin: [platform.max_window_source_path_bytes]u8 = undefined,
+    /// A window's `RuntimeWindow.app_page`; unused in the runtime's copy
+    /// of the app source.
+    app_page: [platform.max_window_source_path_bytes]u8 = undefined,
 };
 
 pub fn copySourceInto(storage: *RuntimeSourceStorage, source: platform.WebViewSource) !platform.WebViewSource {
@@ -29,6 +33,11 @@ pub const RuntimeWindow = struct {
     main_view_id: platform.ViewId = 0,
     source: ?platform.WebViewSource = null,
     source_reloads_from_app: bool = false,
+    /// The page of the app's frontend that the window's `main` WebView
+    /// shows instead of the app's entry (`zero://app/<page>` on a shell
+    /// window's `main` view), or null. Hot reload resolves it again
+    /// against the reloaded app source. Slices into `source_storage`.
+    app_page: ?[]const u8 = null,
     /// Retained so hot reload never materializes an app WebView in a
     /// deliberately sourceless canvas window.
     source_policy: WindowSourcePolicy = .allow_source_less,
@@ -181,6 +190,163 @@ pub fn sourceWebViewUrl(source: ?platform.WebViewSource) []const u8 {
         .html => "zero://inline",
         .url, .assets => value.bytes,
     };
+}
+
+/// What a shell window's `main` WebView view shows, read from its `url`.
+pub const MainViewPage = union(enum) {
+    /// The app's own WebView source: `zero://inline`, or the app origin
+    /// alone.
+    app_source,
+    /// A page of the app's frontend, as a path below its root.
+    app_page: []const u8,
+    /// A page outside the app's frontend, loaded as declared.
+    url: []const u8,
+};
+
+/// Classify a `main` view `url`. The app's pages live under `zero://app`
+/// whatever origin the app serves its assets from, so one url names the
+/// same page with packaged assets and with a dev server, the way Tauri
+/// resolves a window's app path against either. `zero://inline` names
+/// the app's inline source, so it only stands alone.
+pub fn mainViewPage(url: []const u8) error{InvalidWebViewUrl}!MainViewPage {
+    if (originPath(url, "zero://inline")) |path| {
+        if (path.len > 0) return error.InvalidWebViewUrl;
+        return .app_source;
+    }
+    const path = originPath(url, "zero://app") orelse return .{ .url = url };
+    if (path.len == 0) return .app_source;
+    try validateAppPage(path);
+    return .{ .app_page = path };
+}
+
+/// The source that shows `page` of the app's frontend: the app's asset
+/// tree with `page` as its entry, or `page` resolved against the app's
+/// dev server URL (written into `url_buffer`). The page the app source
+/// already opens keeps that source. An inline or missing app source has
+/// no pages to resolve against.
+pub fn appPageSource(app_source: ?platform.WebViewSource, page: []const u8, url_buffer: []u8) !platform.WebViewSource {
+    const source = app_source orelse return error.MissingAppPages;
+    if (isAppEntry(page, source)) return source;
+    switch (source.kind) {
+        .html => return error.MissingAppPages,
+        .assets => {
+            var resolved = source;
+            resolved.asset_options.?.entry = page;
+            return resolved;
+        },
+        .url => return platform.WebViewSource.url(try joinUrl(source.bytes, page, url_buffer)),
+    }
+}
+
+/// The path after `origin` in `url` without its leading slashes, or null
+/// when `url` is not under `origin`. A query or fragment right after the
+/// origin stays in the path so the caller can refuse it.
+fn originPath(url: []const u8, origin: []const u8) ?[]const u8 {
+    if (origin.len == 0 or !std.mem.startsWith(u8, url, origin)) return null;
+    const rest = url[origin.len..];
+    if (rest.len > 0 and rest[0] != '/' and rest[0] != '?' and rest[0] != '#') return null;
+    return std.mem.trimStart(u8, rest, "/");
+}
+
+/// A page path every host serves from the asset tree as written: named
+/// segments without `.`/`..`, no query or fragment (the hosts load an
+/// asset entry as a path), and none of the bytes a host refuses.
+fn validateAppPage(path: []const u8) error{InvalidWebViewUrl}!void {
+    var segments = std.mem.splitScalar(u8, path, '/');
+    while (segments.next()) |segment| {
+        if (segment.len == 0 or std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return error.InvalidWebViewUrl;
+        for (segment) |ch| {
+            if (ch < 0x20 or ch == 0x7f or ch == '\\' or ch == ':' or ch == '?' or ch == '#') return error.InvalidWebViewUrl;
+        }
+    }
+}
+
+/// Whether `page` names the page the app source already opens: its asset
+/// entry, or `index.html`, which names the entry under every source, the
+/// way Tauri's default window url `index.html` is the app's own URL. A
+/// `main` view could only ever load the app source before its `url` was
+/// honored, so `zero://app/index.html` placeholders keep doing that.
+fn isAppEntry(page: []const u8, source: platform.WebViewSource) bool {
+    if (std.mem.eql(u8, page, "index.html")) return true;
+    return source.kind == .assets and std.mem.eql(u8, page, std.mem.trimStart(u8, source.asset_options.?.entry, "/"));
+}
+
+/// `page` resolved against the directory of `base`, as a browser
+/// resolves a relative path: the query and fragment of `base` drop, and
+/// its last path segment is replaced.
+fn joinUrl(base: []const u8, page: []const u8, buffer: []u8) ![]const u8 {
+    const authority = (std.mem.indexOf(u8, base, "://") orelse return error.InvalidWebViewUrl) + 3;
+    const end = std.mem.indexOfAnyPos(u8, base, authority, "?#") orelse base.len;
+    const directory = if (std.mem.indexOfScalarPos(u8, base[0..end], authority, '/')) |path_start|
+        base[0 .. path_start + std.mem.lastIndexOfScalar(u8, base[path_start..end], '/').? + 1]
+    else
+        base[0..end];
+    const separator: []const u8 = if (directory[directory.len - 1] == '/') "" else "/";
+    const joined = std.fmt.bufPrint(buffer, "{s}{s}{s}", .{ directory, separator, page }) catch return error.WebViewUrlTooLarge;
+    if (joined.len > platform.max_webview_url_bytes) return error.WebViewUrlTooLarge;
+    return joined;
+}
+
+test "main view urls name the app source, an app page, or an outside page" {
+    // The inline placeholder and the bare app origin name the app source.
+    for ([_][]const u8{ "zero://inline", "zero://inline/", "zero://app", "zero://app/" }) |url| {
+        try std.testing.expectEqual(MainViewPage.app_source, try mainViewPage(url));
+    }
+
+    try std.testing.expectEqualStrings("main.html", (try mainViewPage("zero://app//main.html")).app_page);
+    try std.testing.expectEqualStrings("palette.html", (try mainViewPage("zero://app/palette.html")).app_page);
+    try std.testing.expectEqualStrings("tools/palette.html", (try mainViewPage("zero://app/tools/palette.html")).app_page);
+    // Only `zero://app` names the app's pages: a longer host, or a custom
+    // asset origin, is another site.
+    try std.testing.expectEqualStrings("zero://application/x.html", (try mainViewPage("zero://application/x.html")).url);
+    try std.testing.expectEqualStrings("https://example.com/docs", (try mainViewPage("https://example.com/docs")).url);
+    try std.testing.expectEqualStrings("https://app.example/x.html", (try mainViewPage("https://app.example/x.html")).url);
+
+    for ([_][]const u8{
+        "zero://inline/child",   "zero://inline?x",            "zero://app?mode=compact",
+        "zero://app/p.html?x=1", "zero://app/p.html#section",  "zero://app/../secret.html",
+        "zero://app/a/./b.html", "zero://app/tools/",          "zero://app/a//b.html",
+        "zero://app/C:/x.html",  "zero://app/a\\b.html",       "zero://app/a\x00.html",
+    }) |url| {
+        try std.testing.expectError(error.InvalidWebViewUrl, mainViewPage(url));
+    }
+}
+
+test "app pages resolve against the asset tree or the dev server" {
+    var buffer: [platform.max_webview_url_bytes]u8 = undefined;
+    const assets = platform.WebViewSource.assets(.{ .root_path = "assets", .entry = "main.html", .origin = "zero://app", .spa_fallback = false });
+    const page = try appPageSource(assets, "palette.html", &buffer);
+    try std.testing.expectEqual(platform.WebViewSourceKind.assets, page.kind);
+    try std.testing.expectEqualStrings("assets", page.asset_options.?.root_path);
+    try std.testing.expectEqualStrings("palette.html", page.asset_options.?.entry);
+    try std.testing.expectEqualStrings("zero://app", page.asset_options.?.origin);
+    try std.testing.expect(!page.asset_options.?.spa_fallback);
+
+    // The page the app source opens keeps it: the asset entry, and
+    // `index.html` under every source, like Tauri's bare app URL.
+    try std.testing.expectEqualDeep(assets, try appPageSource(assets, "main.html", &buffer));
+    try std.testing.expectEqualDeep(assets, try appPageSource(assets, "index.html", &buffer));
+    const dev = platform.WebViewSource.url("http://127.0.0.1:5173/?debug=1");
+    try std.testing.expectEqualDeep(dev, try appPageSource(dev, "index.html", &buffer));
+    const inline_source = platform.WebViewSource.html("<p>app</p>");
+    try std.testing.expectEqualDeep(inline_source, try appPageSource(inline_source, "index.html", &buffer));
+
+    const cases = [_]struct { base: []const u8, expected: []const u8 }{
+        .{ .base = "http://127.0.0.1:5173/", .expected = "http://127.0.0.1:5173/tools/palette.html" },
+        .{ .base = "http://127.0.0.1:5173", .expected = "http://127.0.0.1:5173/tools/palette.html" },
+        .{ .base = "http://127.0.0.1:5173/app/index.html?debug=1#top", .expected = "http://127.0.0.1:5173/app/tools/palette.html" },
+        .{ .base = "http://127.0.0.1:5173?debug=1", .expected = "http://127.0.0.1:5173/tools/palette.html" },
+    };
+    for (cases) |case| {
+        const resolved = try appPageSource(platform.WebViewSource.url(case.base), "tools/palette.html", &buffer);
+        try std.testing.expectEqual(platform.WebViewSourceKind.url, resolved.kind);
+        try std.testing.expectEqualStrings(case.expected, resolved.bytes);
+    }
+
+    try std.testing.expectError(error.MissingAppPages, appPageSource(platform.WebViewSource.html("<p>app</p>"), "palette.html", &buffer));
+    try std.testing.expectError(error.MissingAppPages, appPageSource(null, "palette.html", &buffer));
+    var small: [24]u8 = undefined;
+    try std.testing.expectError(error.WebViewUrlTooLarge, appPageSource(platform.WebViewSource.url("http://127.0.0.1:5173/"), "palette.html", &small));
 }
 
 fn copyWindowSourceField(buffer: []u8, value: []const u8) ![]const u8 {

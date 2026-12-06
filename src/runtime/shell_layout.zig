@@ -242,10 +242,16 @@ pub fn shellWindowShowMode(shell_window: app_manifest.ShellWindow) platform.Wind
 
 /// Whether this window declares the app source as its `main` WebView.
 pub fn shellWindowNeedsMainWebView(window: app_manifest.ShellWindow) bool {
+    return shellWindowMainView(window) != null;
+}
+
+/// The window's `main` WebView view, whose `url` names the page the
+/// window loads; null when the window declares none.
+pub fn shellWindowMainView(window: app_manifest.ShellWindow) ?app_manifest.ShellView {
     for (window.views) |view| {
-        if (view.kind == .webview and validation.isMainWebViewLabel(view.label)) return true;
+        if (view.kind == .webview and validation.isMainWebViewLabel(view.label)) return view;
     }
-    return false;
+    return null;
 }
 
 /// A canvas-owned window has no WebView content of its own. It must stay

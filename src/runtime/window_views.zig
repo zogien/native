@@ -320,6 +320,16 @@ pub fn RuntimeWindowViews(comptime Runtime: type) type {
         }
 
         pub fn createShellWindowWithSourcePolicy(self: *Runtime, shell_window: app_manifest.ShellWindow, source: ?platform.WebViewSource, source_reloads_from_app: bool, source_policy: runtime_state.WindowSourcePolicy) anyerror!platform.WindowInfo {
+            // A window that shows the app's content loads the page its
+            // `main` view names; an explicit source is the caller's.
+            var url_buffer: [platform.max_webview_url_bytes]u8 = undefined;
+            const page: ShellWindowSource = if (source_policy != .never_source and source_reloads_from_app)
+                try Self.shellWindowSource(self, shell_window, source orelse self.loaded_source, &url_buffer)
+            else
+                .{ .source = source, .reloads_from_app = source_reloads_from_app };
+            // The app source itself stays as passed: a null source still
+            // means the loaded one, under the source policy.
+            const window_source = if (page.app_page == null and page.reloads_from_app) source else page.source;
             const window_frame = geometry.RectF.init(
                 shell_window.x orelse 0,
                 shell_window.y orelse 0,
@@ -345,12 +355,60 @@ pub fn RuntimeWindowViews(comptime Runtime: type) type {
                 .min_height = shell_window.min_height,
                 .close_policy = shell_layout.shellClosePolicy(shell_window.close_policy),
                 .window_drag_regions = shell_window.window_drag_regions,
-                .source = source,
-            }, source_reloads_from_app, source_policy);
+                .source = window_source,
+            }, page.reloads_from_app, source_policy);
             errdefer Self.closeWindow(self, info.id) catch {};
 
+            try WindowStorageMethods.setAppPage(self, Self.findWindowIndexById(self, info.id).?, page.app_page);
             try Self.createShellViews(self, info.id, shell_window.views, Self.shellBoundsForWindow(self, info.id));
             return info;
+        }
+
+        /// What a shell window that shows the app's content loads: the
+        /// page its `main` view `url` names (`runtime_state.mainViewPage`)
+        /// resolved against `app_source`, which every window without a
+        /// `main` view, or whose `main` view names the app source, loads
+        /// as is. Like a child WebView's url, a page outside the app must
+        /// pass the navigation policy.
+        pub const ShellWindowSource = struct {
+            source: ?platform.WebViewSource,
+            /// Whether hot reload replaces the source from the reloaded
+            /// app source: false for a page outside the app.
+            reloads_from_app: bool,
+            /// The page of the app's frontend, for `RuntimeWindow.app_page`.
+            app_page: ?[]const u8 = null,
+        };
+
+        pub fn shellWindowSource(self: *Runtime, shell_window: app_manifest.ShellWindow, app_source: ?platform.WebViewSource, url_buffer: []u8) !ShellWindowSource {
+            const main_view = shell_layout.shellWindowMainView(shell_window) orelse return .{ .source = app_source, .reloads_from_app = true };
+            const url = main_view.url orelse return .{ .source = app_source, .reloads_from_app = true };
+            return switch (try runtime_state.mainViewPage(url)) {
+                .app_source => .{ .source = app_source, .reloads_from_app = true },
+                .app_page => |page| .{ .source = try runtime_state.appPageSource(app_source, page, url_buffer), .reloads_from_app = true, .app_page = page },
+                .url => |outside| blk: {
+                    try Self.validateWebViewUrl(self, outside);
+                    break :blk .{ .source = platform.WebViewSource.url(outside), .reloads_from_app = false };
+                },
+            };
+        }
+
+        /// Give the startup window at `index` the page its shell `main`
+        /// view names (see `shellWindowSource`) in place of `app_source`.
+        pub fn adoptShellWindowSource(self: *Runtime, index: usize, shell_window: app_manifest.ShellWindow, app_source: platform.WebViewSource) !void {
+            var url_buffer: [platform.max_webview_url_bytes]u8 = undefined;
+            const page = try Self.shellWindowSource(self, shell_window, app_source, &url_buffer);
+            self.windows[index].source = try Self.copySource(self, index, page.source.?);
+            self.windows[index].source_reloads_from_app = page.reloads_from_app;
+            try WindowStorageMethods.setAppPage(self, index, page.app_page);
+        }
+
+        /// The source of the window at `index` after the app source
+        /// reloads: a page of the app's frontend resolves again against
+        /// `app_source`; any other window takes `app_source` itself.
+        pub fn reloadedWindowSource(self: *Runtime, index: usize, app_source: platform.WebViewSource) !platform.WebViewSource {
+            const page = self.windows[index].app_page orelse return Self.copySource(self, index, app_source);
+            var url_buffer: [platform.max_webview_url_bytes]u8 = undefined;
+            return Self.copySource(self, index, try runtime_state.appPageSource(app_source, page, &url_buffer));
         }
 
         pub fn createShellViews(self: *Runtime, window_id: platform.WindowId, views: []const app_manifest.ShellView, bounds: geometry.RectF) anyerror!void {
