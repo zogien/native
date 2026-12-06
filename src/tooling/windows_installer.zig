@@ -1,28 +1,29 @@
-//! `native package --target windows --installer`: turns the Windows
-//! artifact directory into a setup program that installs per user, or,
-//! with `--install-scope machine`, for all users.
+//! `native package --target windows --installer` and `--update-archive`:
+//! the install image and what is built from it.
 //!
 //! The artifact directory becomes the install image: it gains
 //! `native-install.json` (the install configuration) and
-//! `native-launcher.exe` (the launcher the setup program copies to the
-//! stable `<root>\<name>.exe`). setup.exe is the launcher program with the
-//! configuration and a ZIP of the image appended, followed by a trailer
-//! carrying their SHA-256 (src/windows_install/payload.zig). The image is
-//! the same for both scopes, and so is the update archive; only the
-//! configuration the setup program carries names the scope.
+//! `native-launcher.exe` (the launcher the installer copies to the stable
+//! `<root>\<name>.exe`), and, when the manifest's `installer` object names
+//! a `sign_command`, its executables and that launcher are signed in
+//! place. The update archive is a ZIP of the image; the installer is an
+//! NSIS program that installs it (windows_nsis.zig). Both carry the same
+//! image, which records no scope, so one update archive serves
+//! installations for the current user and for all users.
 
 const std = @import("std");
 const manifest_tool = @import("manifest.zig");
 const package = @import("package.zig");
+const windows_nsis = @import("windows_nsis.zig");
 const zip_writer = @import("zip_writer.zig");
 const install_config = @import("windows_install_config");
-const setup_payload = @import("windows_install_payload");
 
-pub const launcher_file_in_image = "native-launcher.exe";
+pub const launcher_file_in_image = windows_nsis.launcher_file_in_image;
 pub const launcher_x86_64 = @embedFile("windows_launcher_x86_64");
 pub const launcher_aarch64 = @embedFile("windows_launcher_aarch64");
 
-/// Who a setup program installs for (`--install-scope`).
+/// `--install-scope`: who the installer installs for, replacing the
+/// manifest's `install_mode`.
 pub const Scope = install_config.Scope;
 
 pub const Arch = enum {
@@ -45,12 +46,19 @@ pub const Options = struct {
     executable: []const u8,
     arch: Arch,
     output_path: []const u8,
-    /// The setup program's scope; the image and update archive do not
-    /// depend on it.
-    scope: Scope = .user,
+    /// The installer's scope when `--install-scope` was given.
+    scope: ?Scope = null,
+    /// The manifest's folder: the license and hooks are relative to it,
+    /// and sign commands run in it.
+    project_dir: []const u8 = ".",
+    /// The makensis that compiles the installer (windows_nsis.find).
+    makensis: []const u8 = "makensis",
+    /// The package ships the WebView2 layer, so the installer makes sure
+    /// the runtime is there (unless the manifest says `skip`).
+    webview2_layer: bool = false,
 };
 
-/// The setup program's file name: `<name>-<version>-windows-<arch>-setup.exe`.
+/// The installer's file name: `<name>-<version>-windows-<arch>-setup.exe`.
 pub fn setupFileName(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata, arch: Arch) ![]const u8 {
     return std.fmt.allocPrint(allocator, "{s}-{s}-windows-{s}-setup.exe", .{ metadata.name, metadata.version, @tagName(arch) });
 }
@@ -60,51 +68,14 @@ pub fn updateArchiveFileName(allocator: std.mem.Allocator, metadata: manifest_to
     return std.fmt.allocPrint(allocator, "{s}-{s}-windows-{s}-update.zip", .{ metadata.name, metadata.version, @tagName(arch) });
 }
 
-pub fn createSetup(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
+/// Turns the artifact directory into the install image: writes the install
+/// configuration and the launcher, and signs the app's executables and
+/// the launcher with the manifest's `sign_command`. Runs once, before the
+/// update archive and the installer are built from the image.
+pub fn prepareImage(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const image = try buildImage(arena, io, options);
-    const setup_config = switch (options.scope) {
-        .user => image.config,
-        .machine => machine: {
-            var config = image.install_config;
-            config.scope = .machine;
-            var writer: std.Io.Writer.Allocating = .init(arena);
-            try install_config.write(config, &writer.writer);
-            break :machine writer.written();
-        },
-    };
-
-    const program = options.arch.launcher();
-    const trailer = setup_payload.encode(.{
-        .config_offset = program.len,
-        .config_size = setup_config.len,
-        .zip_offset = program.len + setup_config.len,
-        .zip_size = image.zip.len,
-        .sha256 = setup_payload.digest(setup_config, image.zip),
-    });
-    try writeAtomically(io, options.output_path, &.{ program, setup_config, image.zip, &trailer });
-}
-
-/// The ZIP of the install image the updater downloads: the same image a
-/// setup program carries, signed into a feed by `native update sign`.
-pub fn createUpdateArchive(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const image = try buildImage(arena_state.allocator(), io, options);
-    try writeAtomically(io, options.output_path, &.{image.zip});
-}
-
-const Image = struct {
-    install_config: install_config.InstallConfig,
-    config: []const u8,
-    zip: []const u8,
-};
-
-/// Adds the install configuration and launcher to the artifact directory
-/// and zips it, without the portable registration script.
-fn buildImage(arena: std.mem.Allocator, io: std.Io, options: Options) !Image {
     var artifact = try std.Io.Dir.cwd().openDir(io, options.artifact_dir, .{});
     defer artifact.close(io);
     const has_icon = if (artifact.access(io, "app-icon.ico", .{})) |_| true else |_| false;
@@ -113,21 +84,151 @@ fn buildImage(arena: std.mem.Allocator, io: std.Io, options: Options) !Image {
 
     var config_writer: std.Io.Writer.Allocating = .init(arena);
     try install_config.write(config, &config_writer.writer);
-    const config_bytes = config_writer.written();
-    try artifact.writeFile(io, .{ .sub_path = install_config.file_name, .data = config_bytes });
+    try artifact.writeFile(io, .{ .sub_path = install_config.file_name, .data = config_writer.written() });
     try artifact.writeFile(io, .{ .sub_path = launcher_file_in_image, .data = options.arch.launcher() });
 
+    const command = options.metadata.installer.sign_command orelse return;
+    const words = windows_nsis.parseSignCommand(arena, command) catch {
+        std.debug.print("error: {s}\n", .{manifest_tool.installer_settings_message});
+        return error.InvalidSignCommand;
+    };
+    const services = try std.fmt.allocPrint(arena, "{s}_services.exe", .{options.metadata.name});
+    const candidates = [_][]const u8{
+        try std.fs.path.join(arena, &.{ "bin", options.executable }),
+        try std.fs.path.join(arena, &.{ "bin", services }),
+        launcher_file_in_image,
+    };
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    const image_dir = try std.fs.path.resolve(arena, &.{ cwd, options.artifact_dir });
+    const project_dir = try std.fs.path.resolve(arena, &.{ cwd, options.project_dir });
+    for (candidates) |relative| {
+        artifact.access(io, relative, .{}) catch continue;
+        const file = try std.fs.path.join(arena, &.{ image_dir, relative });
+        try runSignCommand(io, try windows_nsis.signArgv(arena, words, file), project_dir, file);
+    }
+}
+
+/// Runs one sign command without a shell, in the manifest's folder. Its
+/// stdout is dropped (it may be a build runner's protocol pipe); its
+/// stderr is the user's.
+fn runSignCommand(io: std.Io, argv: []const []const u8, cwd: []const u8, file: []const u8) !void {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    }) catch |err| {
+        std.debug.print("error: the installer's sign_command could not run {s} ({t})\n", .{ argv[0], err });
+        return error.SignCommandFailed;
+    };
+    switch (try child.wait(io)) {
+        .exited => |code| if (code == 0) return,
+        else => {},
+    }
+    std.debug.print("error: the installer's sign_command failed for {s}\n", .{file});
+    return error.SignCommandFailed;
+}
+
+/// The ZIP of the install image the updater downloads, signed into a feed
+/// by `native update sign`. The image is prepared (prepareImage).
+pub fn createUpdateArchive(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     const collected = try zip_writer.collectDirectory(arena, io, options.artifact_dir);
     var image: std.ArrayList(zip_writer.Entry) = .empty;
     for (collected) |entry| {
         // The portable artifact's registration script points at bin\; an
-        // installed app registers through the setup program instead.
+        // installed app registers through the installer instead.
         if (std.mem.startsWith(u8, entry.name, "install/")) continue;
         try image.append(arena, entry);
     }
     var zip: std.Io.Writer.Allocating = .init(arena);
     try zip_writer.write(arena, &zip.writer, image.items);
-    return .{ .install_config = config, .config = config_bytes, .zip = zip.written() };
+    try writeAtomically(io, options.output_path, &.{zip.written()});
+}
+
+/// Builds the installer for the prepared image: writes the NSIS script
+/// beside the output and compiles it. The script stays only when makensis
+/// fails, for the error's line numbers.
+pub fn createSetup(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const script = try nsisScript(arena, io, options);
+    var text: std.Io.Writer.Allocating = .init(arena);
+    windows_nsis.write(&text.writer, script) catch |err| switch (err) {
+        error.InvalidInstallerPath => {
+            std.debug.print("error: the Windows installer cannot be built from a path that holds $, a quote or a control character: makensis reads such paths differently - rename the folder or file ({s}, {s})\n", .{ script.image_dir, script.output_path });
+            return err;
+        },
+        else => |other| return other,
+    };
+    const script_path = try std.fmt.allocPrint(arena, "{s}.nsi", .{script.output_path[0 .. script.output_path.len - std.fs.path.extension(script.output_path).len]});
+    if (std.fs.path.dirname(script_path)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = text.written() });
+    const project_dir = try std.fs.path.resolve(arena, &.{ try std.process.currentPathAlloc(io, arena), options.project_dir });
+    try windows_nsis.compile(arena, io, options.makensis, script_path, project_dir);
+    std.Io.Dir.cwd().deleteFile(io, script_path) catch {};
+}
+
+/// The installer the manifest's `installer` object describes for the
+/// prepared image, every path absolute.
+pub fn nsisScript(arena: std.mem.Allocator, io: std.Io, options: Options) !windows_nsis.Script {
+    const metadata = options.metadata;
+    const installer = metadata.installer;
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    const image_dir = try std.fs.path.resolve(arena, &.{ cwd, options.artifact_dir });
+    const project_dir = try std.fs.path.resolve(arena, &.{ cwd, options.project_dir });
+    const image = try windows_nsis.collectImage(arena, io, image_dir);
+    var has_icon = false;
+    for (image) |entry| {
+        if (std.mem.eql(u8, entry.path, "app-icon.ico")) has_icon = true;
+    }
+    const config = try installConfig(arena, metadata, options.executable, has_icon);
+    const folder_buffer = try arena.alloc(u8, install_config.max_text_bytes);
+    const folder = try install_config.installFolderName(folder_buffer, config.display_name, config.bundle_id);
+
+    const tags = installer.languageTags();
+    const languages = try arena.alloc(*const windows_nsis.Language, tags.len);
+    for (tags, languages) |tag, *language| language.* = windows_nsis.findLanguage(tag) orelse return error.InvalidInstallerLanguages;
+    const install_mode: windows_nsis.InstallMode = if (options.scope) |scope| switch (scope) {
+        .user => .current_user,
+        .machine => .per_machine,
+    } else try installer.installMode();
+    const webview2: ?windows_nsis.Script.WebView2 = if (options.webview2_layer and try installer.webView2Mode() == .download_bootstrapper)
+        .{ .min_version = installer.webview2_min_version }
+    else
+        null;
+
+    return .{
+        .bundle_id = config.bundle_id,
+        .name = config.name,
+        .display_name = config.display_name,
+        .version = config.version,
+        .publisher = config.publisher,
+        .folder_name = folder,
+        .arch = switch (options.arch) {
+            .x86_64 => .x86_64,
+            .aarch64 => .aarch64,
+        },
+        .image_dir = image_dir,
+        .image = image,
+        .icon = if (has_icon) config.icon else null,
+        .registry = config.registry,
+        .registry_cleanup = config.registry_cleanup,
+        .output_path = try std.fs.path.resolve(arena, &.{ cwd, options.output_path }),
+        .install_mode = install_mode,
+        .allow_change_directory = installer.allow_change_directory,
+        .license = if (installer.license) |path| try std.fs.path.resolve(arena, &.{ project_dir, path }) else null,
+        .hooks = if (installer.hooks) |path| try std.fs.path.resolve(arena, &.{ project_dir, path }) else null,
+        .languages = languages,
+        .desktop_shortcut = installer.desktop_shortcut,
+        .run_after_finish = installer.run_after_finish,
+        .webview2 = webview2,
+        .sign_command = if (installer.sign_command) |command| try windows_nsis.parseSignCommand(arena, command) else null,
+    };
 }
 
 fn writeAtomically(io: std.Io, path: []const u8, parts: []const []const u8) !void {
@@ -235,15 +336,17 @@ test "an app's associations and URL schemes register through the installed launc
     try std.testing.expectEqual(Scope.user, config.scope);
 }
 
-test "a setup program for all users names its scope, and every image carries the update keys" {
+test "the image carries the launcher and the update keys, and the update archive is the image" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var cwd = std.Io.Dir.cwd();
-    const root = ".zig-cache/test-windows-machine-setup";
+    const root = ".zig-cache/test-windows-image";
     try cwd.deleteTree(io, root);
     defer cwd.deleteTree(io, root) catch {};
     try cwd.createDirPath(io, root ++ "/artifact/bin");
+    try cwd.createDirPath(io, root ++ "/artifact/install");
     try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/notes.exe", .data = "app" });
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/install/register-file-types.ps1", .data = "script" });
 
     const metadata: manifest_tool.Metadata = .{
         .id = "dev.example.notes",
@@ -255,71 +358,23 @@ test "a setup program for all users names its scope, and every image carries the
             .public_keys = &.{"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="},
         },
     };
-    const keys = "wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo=,11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
-    const options: Options = .{ .artifact_dir = root ++ "/artifact", .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/notes-setup.exe", .scope = .machine };
-    try createSetup(allocator, io, options);
+    const options: Options = .{ .artifact_dir = root ++ "/artifact", .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/notes-update.zip" };
+    try prepareImage(allocator, io, options);
+    try createUpdateArchive(allocator, io, options);
 
-    const setup = try cwd.readFileAlloc(io, root ++ "/notes-setup.exe", allocator, .unlimited);
-    defer allocator.free(setup);
-    const trailer = setup_payload.find(setup[setup.len - setup_payload.trailer_len ..], setup.len).?;
-    const config_bytes = setup[@intCast(trailer.config_offset)..][0..@intCast(trailer.config_size)];
-    const zip_bytes = setup[@intCast(trailer.zip_offset)..][0..@intCast(trailer.zip_size)];
-    try std.testing.expectEqualSlices(u8, &trailer.sha256, &setup_payload.digest(config_bytes, zip_bytes));
-    var setup_config = try install_config.parse(allocator, config_bytes);
-    defer setup_config.deinit();
-    try std.testing.expectEqual(Scope.machine, setup_config.value.scope);
-    try std.testing.expectEqualStrings(keys, setup_config.value.update_public_keys);
+    // The image's configuration records no scope (the registry does) and
+    // every update key.
+    const config_bytes = try cwd.readFileAlloc(io, root ++ "/artifact/" ++ install_config.file_name, allocator, .limited(install_config.max_config_bytes));
+    defer allocator.free(config_bytes);
+    var config = try install_config.parse(allocator, config_bytes);
+    defer config.deinit();
+    try std.testing.expectEqual(Scope.user, config.value.scope);
+    try std.testing.expectEqualStrings("wFDFY3pE+oYp//PMzOIwDLNipj2Z2V/FQUUmb0MyRFo=,11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=", config.value.update_public_keys);
 
-    // The image keeps the default scope, so the update archive serves
-    // installations of either scope.
-    const image_config_bytes = try cwd.readFileAlloc(io, root ++ "/artifact/" ++ install_config.file_name, allocator, .limited(install_config.max_config_bytes));
-    defer allocator.free(image_config_bytes);
-    var image_config = try install_config.parse(allocator, image_config_bytes);
-    defer image_config.deinit();
-    try std.testing.expectEqual(Scope.user, image_config.value.scope);
-    try std.testing.expectEqualStrings(keys, image_config.value.update_public_keys);
-
-    var archive_options = options;
-    archive_options.output_path = root ++ "/notes-update.zip";
-    try createUpdateArchive(allocator, io, archive_options);
-    const update_archive = try cwd.readFileAlloc(io, root ++ "/notes-update.zip", allocator, .unlimited);
-    defer allocator.free(update_archive);
-    try std.testing.expectEqualSlices(u8, zip_bytes, update_archive);
-}
-
-test "setup.exe carries the launcher, its configuration and the install image" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var cwd = std.Io.Dir.cwd();
-    const root = ".zig-cache/test-windows-setup";
-    try cwd.deleteTree(io, root);
-    defer cwd.deleteTree(io, root) catch {};
-    try cwd.createDirPath(io, root ++ "/artifact/bin");
-    try cwd.createDirPath(io, root ++ "/artifact/install");
-    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/notes.exe", .data = "app" });
-    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/install/register-file-types.ps1", .data = "script" });
-    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/app-icon.ico", .data = "icon" });
-
-    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.notes", .name = "notes", .version = "1.2.3" };
-    try createSetup(allocator, io, .{ .artifact_dir = root ++ "/artifact", .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/notes-setup.exe" });
-
-    const setup = try cwd.readFileAlloc(io, root ++ "/notes-setup.exe", allocator, .unlimited);
-    defer allocator.free(setup);
-    try std.testing.expect(std.mem.startsWith(u8, setup, launcher_x86_64));
-    const trailer = setup_payload.find(setup[setup.len - setup_payload.trailer_len ..], setup.len).?;
-    try std.testing.expectEqual(@as(u64, launcher_x86_64.len), trailer.config_offset);
-    const config_bytes = setup[@intCast(trailer.config_offset)..][0..@intCast(trailer.config_size)];
-    const zip_bytes = setup[@intCast(trailer.zip_offset)..][0..@intCast(trailer.zip_size)];
-    try std.testing.expectEqualSlices(u8, &trailer.sha256, &setup_payload.digest(config_bytes, zip_bytes));
-    var parsed = try install_config.parse(allocator, config_bytes);
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("notes", parsed.value.name);
-
-    try cwd.writeFile(io, .{ .sub_path = root ++ "/image.zip", .data = zip_bytes });
     try cwd.createDirPath(io, root ++ "/extracted");
     var extracted = try cwd.openDir(io, root ++ "/extracted", .{});
     defer extracted.close(io);
-    var archive = try cwd.openFile(io, root ++ "/image.zip", .{});
+    var archive = try cwd.openFile(io, root ++ "/notes-update.zip", .{});
     defer archive.close(io);
     var buffer: [4096]u8 = undefined;
     var reader = archive.reader(io, &buffer);
@@ -330,10 +385,97 @@ test "setup.exe carries the launcher, its configuration and the install image" {
     try std.testing.expectError(error.FileNotFound, extracted.access(io, "install/register-file-types.ps1", .{}));
     try extracted.access(io, "bin/notes.exe", .{});
     try extracted.access(io, install_config.file_name, .{});
+}
 
-    // The updater downloads the very image the setup program carries.
-    try createUpdateArchive(allocator, io, .{ .artifact_dir = root ++ "/artifact", .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/notes-update.zip" });
-    const update_archive = try cwd.readFileAlloc(io, root ++ "/notes-update.zip", allocator, .unlimited);
-    defer allocator.free(update_archive);
-    try std.testing.expectEqualSlices(u8, zip_bytes, update_archive);
+test "the installer follows the manifest's installer object, and --install-scope replaces its mode" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-windows-installer-script";
+    try cwd.deleteTree(io, root);
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/project/artifact/bin");
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/project/artifact/bin/notes.exe", .data = "app" });
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/project/artifact/app-icon.ico", .data = "icon" });
+
+    const languages = [_][]const u8{"zh-CN"};
+    const metadata: manifest_tool.Metadata = .{
+        .id = "dev.example.notes",
+        .name = "notes",
+        .display_name = "Acme: Notes",
+        .version = "1.2.3",
+        .installer = .{
+            .install_mode = "both",
+            .license = "LICENSE.txt",
+            .languages = &languages,
+            .webview2_min_version = "110.0.1587.40",
+            .sign_command = "signtool sign /a %1",
+        },
+    };
+    var options: Options = .{
+        .artifact_dir = root ++ "/project/artifact",
+        .metadata = metadata,
+        .executable = "notes.exe",
+        .arch = .aarch64,
+        .output_path = root ++ "/project/notes-setup.exe",
+        .project_dir = root ++ "/project",
+        .webview2_layer = true,
+    };
+    try prepareImage(allocator, io, blk: {
+        var unsigned = options;
+        unsigned.metadata.installer.sign_command = null;
+        break :blk unsigned;
+    });
+    const script = try nsisScript(arena, io, options);
+    try std.testing.expectEqual(windows_nsis.InstallMode.both, script.install_mode);
+    try std.testing.expectEqualStrings("Acme Notes", script.folder_name);
+    try std.testing.expectEqual(windows_nsis.Arch.aarch64, script.arch);
+    try std.testing.expectEqualStrings("app-icon.ico", script.icon.?);
+    try std.testing.expect(std.fs.path.isAbsolute(script.image_dir));
+    try std.testing.expect(std.fs.path.isAbsolute(script.output_path));
+    try std.testing.expect(std.mem.endsWith(u8, script.license.?, "LICENSE.txt"));
+    try std.testing.expect(std.fs.path.isAbsolute(script.license.?));
+    try std.testing.expectEqual(@as(usize, 1), script.languages.len);
+    try std.testing.expectEqualStrings("SimpChinese", script.languages[0].nsis_name);
+    try std.testing.expectEqualStrings("110.0.1587.40", script.webview2.?.min_version.?);
+    try std.testing.expectEqual(@as(usize, 4), script.sign_command.?.len);
+    // The image the updater replaces: launcher, configuration, binaries.
+    var names: usize = 0;
+    for (script.image) |entry| {
+        if (std.mem.eql(u8, entry.path, launcher_file_in_image) or std.mem.eql(u8, entry.path, install_config.file_name) or std.mem.eql(u8, entry.path, "bin/notes.exe")) names += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), names);
+
+    options.scope = .machine;
+    options.webview2_layer = false;
+    const machine = try nsisScript(arena, io, options);
+    try std.testing.expectEqual(windows_nsis.InstallMode.per_machine, machine.install_mode);
+    try std.testing.expect(machine.webview2 == null);
+    options.scope = .user;
+    try std.testing.expectEqual(windows_nsis.InstallMode.current_user, (try nsisScript(arena, io, options)).install_mode);
+    options.metadata.installer.webview2 = "skip";
+    options.webview2_layer = true;
+    try std.testing.expect((try nsisScript(arena, io, options)).webview2 == null);
+}
+
+test "sign_command signs the app's executables and the launcher, and a failure stops packaging" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-windows-image-sign";
+    try cwd.deleteTree(io, root);
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/artifact/bin");
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/notes.exe", .data = "app" });
+
+    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.notes", .name = "notes", .version = "1.2.3" };
+    var options: Options = .{ .artifact_dir = root ++ "/artifact", .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/unused" };
+    // A command that succeeds without changing anything.
+    options.metadata.installer.sign_command = if (@import("builtin").os.tag == .windows) "cmd.exe /d /c rem %1" else "true %1";
+    try prepareImage(allocator, io, options);
+    options.metadata.installer.sign_command = "native-sdk-test-no-such-signer %1";
+    try std.testing.expectError(error.SignCommandFailed, prepareImage(allocator, io, options));
 }

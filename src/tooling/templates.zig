@@ -1599,7 +1599,8 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    if (cef_auto_install) package.addArg("--cef-auto-install");
         \\    if (app_config.updates_enabled and package_target == .macos and b.graph.host.result.os.tag == .macos) package.addArg("--update-archive");
         \\    // Windows updates reach only installed apps, so an app with updates
-        \\    // ships the per-user setup program beside the archive its feed names.
+        \\    // ships the installer (built with NSIS) beside the archive its feed
+        \\    // names.
         \\    if (app_config.updates_enabled and package_target == .windows) package.addArgs(&.{ "--installer", "--update-archive" });
         \\    package.step.dependOn(&package_exe.step);
         \\    package.step.dependOn(&frontend_build.step);

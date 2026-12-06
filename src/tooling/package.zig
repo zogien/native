@@ -11,6 +11,7 @@ const linux_appimage = @import("linux_appimage.zig");
 const manifest_tool = @import("manifest.zig");
 const web_engine_tool = @import("web_engine.zig");
 const windows_installer = @import("windows_installer.zig");
+const windows_nsis = @import("windows_nsis.zig");
 const xcodeproj_tool = @import("xcodeproj.zig");
 
 /// The SDK's default app icon (kept in sync by `zig build generate-icon`):
@@ -90,16 +91,21 @@ pub const PackageOptions = struct {
     notarize: bool = false,
     /// Emit the archive consumed by the native updater. On macOS it is a
     /// ZIP containing exactly the packaged .app (unlike the user-facing
-    /// DMG); on Windows a ZIP of the install image a setup program
-    /// carries (windows_installer.zig); on Linux the AppImage itself,
-    /// so it needs `appimage`.
+    /// DMG); on Windows a ZIP of the install image the installer installs
+    /// (windows_installer.zig); on Linux the AppImage itself, so it needs
+    /// `appimage`.
     update_archive: bool = false,
-    /// Emit a setup program beside a Windows artifact
-    /// (windows_installer.zig). Windows only.
+    /// Emit the NSIS installer beside a Windows artifact
+    /// (windows_installer.zig, windows_nsis.zig). Windows only; needs
+    /// makensis 3.08 or later on the packaging host.
     installer: bool = false,
-    /// `--install-scope`: who the setup program installs for. Only with
-    /// `installer`; null when the flag was not given (per user).
+    /// `--install-scope`: who the installer installs for, replacing the
+    /// manifest's `installer.install_mode`. Only with `installer`; null
+    /// when the flag was not given.
     install_scope: ?InstallScope = null,
+    /// `--makensis`: the makensis to build the installer with, instead of
+    /// looking for one (windows_nsis.find). Only with `installer`.
+    makensis_path: ?[]const u8 = null,
     /// Emit an AppImage beside a Linux artifact (linux_appimage.zig).
     /// Linux targets, built on a Linux host with mksquashfs.
     appimage: bool = false,
@@ -227,14 +233,19 @@ pub fn artifactName(buffer: []u8, metadata: manifest_tool.Metadata, target: Pack
     });
 }
 
-/// Who a Windows setup program installs for: `user` (the default) or
-/// `machine` (all users, under Program Files, with administrator approval).
+/// Who the Windows installer installs for: `user` (the current user,
+/// under %LOCALAPPDATA%\Programs) or `machine` (all users, under Program
+/// Files, with administrator approval).
 pub const InstallScope = windows_installer.Scope;
 
 pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) !PackageStats {
     if (options.install_scope != null and (!options.installer or options.target != .windows)) {
-        std.debug.print("error: --install-scope applies to the Windows setup program; pass it with --target windows --installer\n", .{});
+        std.debug.print("error: --install-scope applies to the Windows installer; pass it with --target windows --installer\n", .{});
         return error.InstallScopeRequiresInstaller;
+    }
+    if (options.makensis_path != null and (!options.installer or options.target != .windows)) {
+        std.debug.print("error: --makensis applies to the Windows installer; pass it with --target windows --installer\n", .{});
+        return error.MakensisRequiresInstaller;
     }
     try validateAppImageOptions(options);
     // Keep the manifest's accessory-app safety invariant at the artifact
@@ -281,6 +292,15 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
             return error.InvalidDmgSource;
         }
     }
+    // The installer's settings, and makensis, before any artifact exists.
+    if (options.target == .windows and (options.installer or options.update_archive)) {
+        try checkInstallerSettings(allocator, io, options);
+    }
+    const makensis: ?[]const u8 = if (options.target == .windows and options.installer)
+        try windows_nsis.find(allocator, io, .{ .explicit = options.makensis_path, .env_map = options.env_map })
+    else
+        null;
+    defer if (makensis) |path| allocator.free(path);
     var stats = switch (options.target) {
         .macos => try createMacosApp(allocator, io, options),
         .windows, .linux => try createDesktopArtifact(allocator, io, options),
@@ -308,11 +328,18 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
     if (options.appimage) {
         stats.appimage_path = try createAppImageFile(allocator, io, options);
     }
+    // One install image for the update archive and the installer, signed
+    // once.
+    const windows_image: ?WindowsImage = if (options.target == .windows and (options.update_archive or options.installer))
+        try prepareWindowsImage(allocator, io, options, makensis)
+    else
+        null;
+    defer if (windows_image) |image| image.deinit(allocator);
     if (options.update_archive) {
         if (!options.metadata.updates.enabled()) return error.UpdatesNotConfigured;
         stats.update_archive_path = switch (options.target) {
             .macos => try createUpdateArchive(allocator, io, options),
-            .windows => try createWindowsImageFile(allocator, io, options, .update_archive),
+            .windows => try windows_image.?.build(allocator, io, .update_archive),
             // The AppImage is the release (validateAppImageOptions).
             .linux => try allocator.dupe(u8, stats.appimage_path.?),
             else => return error.UnsupportedUpdateTarget,
@@ -320,41 +347,78 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
     }
     if (options.installer) {
         if (options.target != .windows) return error.UnsupportedInstallerTarget;
-        stats.installer_path = try createWindowsImageFile(allocator, io, options, .setup);
+        stats.installer_path = try windows_image.?.build(allocator, io, .setup);
     }
     return stats;
 }
 
-/// The setup program or the update archive, beside the artifact
-/// directory, for the architecture of the packaged executable.
-fn createWindowsImageFile(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions, kind: enum { setup, update_archive }) ![]const u8 {
+/// The manifest's `installer` object: its values, and for an installer
+/// the license and hooks files it names.
+fn checkInstallerSettings(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) !void {
+    manifest_tool.validateInstallerSettings(allocator, options.metadata.installer) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            std.debug.print("error: {s}\n", .{manifest_tool.installer_settings_message});
+            return error.InvalidInstallerSettings;
+        },
+    };
+    if (!options.installer) return;
+    if (try manifest_tool.checkInstallerSources(allocator, io, options.project_dir, options.metadata.installer)) |message| {
+        defer allocator.free(message);
+        std.debug.print("error: {s}\n", .{message});
+        return error.InvalidInstallerSource;
+    }
+}
+
+/// The Windows artifact directory as an install image (prepareImage), for
+/// the architecture of the packaged executable.
+const WindowsImage = struct {
+    options: windows_installer.Options,
+
+    fn deinit(self: WindowsImage, allocator: std.mem.Allocator) void {
+        allocator.free(self.options.executable);
+    }
+
+    /// The installer or the update archive, beside the artifact directory.
+    fn build(self: WindowsImage, allocator: std.mem.Allocator, io: std.Io, kind: enum { setup, update_archive }) ![]const u8 {
+        const file_name = switch (kind) {
+            .setup => try windows_installer.setupFileName(allocator, self.options.metadata, self.options.arch),
+            .update_archive => try windows_installer.updateArchiveFileName(allocator, self.options.metadata, self.options.arch),
+        };
+        defer allocator.free(file_name);
+        const path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(self.options.artifact_dir) orelse ".", file_name });
+        errdefer allocator.free(path);
+        var options = self.options;
+        options.output_path = path;
+        switch (kind) {
+            .setup => try windows_installer.createSetup(allocator, io, options),
+            .update_archive => try windows_installer.createUpdateArchive(allocator, io, options),
+        }
+        return path;
+    }
+};
+
+fn prepareWindowsImage(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions, makensis: ?[]const u8) !WindowsImage {
     const binary_path = options.binary_path orelse {
         std.debug.print("error: --installer and --update-archive need the app executable; pass --binary\n", .{});
         return error.MissingBinary;
     };
     const arch: windows_installer.Arch = if (try peExecutableIsArm64(io, binary_path)) .aarch64 else .x86_64;
     const executable = try std.fmt.allocPrint(allocator, "{s}.exe", .{options.metadata.name});
-    defer allocator.free(executable);
-    const file_name = switch (kind) {
-        .setup => try windows_installer.setupFileName(allocator, options.metadata, arch),
-        .update_archive => try windows_installer.updateArchiveFileName(allocator, options.metadata, arch),
-    };
-    defer allocator.free(file_name);
-    const path = try std.fs.path.join(allocator, &.{ std.fs.path.dirname(options.output_path) orelse ".", file_name });
-    errdefer allocator.free(path);
-    const image_options: windows_installer.Options = .{
+    errdefer allocator.free(executable);
+    const image: WindowsImage = .{ .options = .{
         .artifact_dir = options.output_path,
         .metadata = options.metadata,
         .executable = executable,
         .arch = arch,
-        .output_path = path,
-        .scope = options.install_scope orelse .user,
-    };
-    switch (kind) {
-        .setup => try windows_installer.createSetup(allocator, io, image_options),
-        .update_archive => try windows_installer.createUpdateArchive(allocator, io, image_options),
-    }
-    return path;
+        .output_path = "",
+        .scope = options.install_scope,
+        .project_dir = options.project_dir,
+        .makensis = makensis orelse "makensis",
+        .webview2_layer = options.web_engine == .system and webLayerFor(options).enabled,
+    } };
+    try windows_installer.prepareImage(allocator, io, image.options);
+    return image;
 }
 
 /// The AppImage flags' rules, checked before any artifact is written.
@@ -4173,7 +4237,7 @@ test "notarization refuses unsigned non-macos and uncredentialed packages before
     }));
 }
 
-test "an install scope is refused without a Windows setup program, before artifact creation" {
+test "an install scope is refused without the Windows installer, before artifact creation" {
     const metadata: manifest_tool.Metadata = .{ .id = "dev.example.scope", .name = "scope-demo", .version = "1.0.0" };
     try std.testing.expectError(error.InstallScopeRequiresInstaller, createPackage(std.testing.allocator, std.testing.io, .{
         .metadata = metadata,
@@ -4293,9 +4357,43 @@ test "a Linux package with --appimage --update-archive names the AppImage as the
     try std.testing.expectEqualStrings("hsqs", appimage[runtime.len..][0..4]);
 }
 
-test "a Windows package with --install-scope machine writes a setup program for all users" {
+test "the Windows installer needs makensis and says how to install it, before artifact creation" {
+    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.scope", .name = "scope-demo", .version = "1.0.0" };
+    const output = ".zig-cache/test-package-no-makensis";
+    try std.testing.expectError(error.MakensisNotFound, createPackage(std.testing.allocator, std.testing.io, .{
+        .metadata = metadata,
+        .target = .windows,
+        .output_path = output,
+        .installer = true,
+        .makensis_path = ".zig-cache/test-package-no-makensis-tool/makensis.exe",
+    }));
+    // --makensis belongs to the installer.
+    try std.testing.expectError(error.MakensisRequiresInstaller, createPackage(std.testing.allocator, std.testing.io, .{
+        .metadata = metadata,
+        .target = .windows,
+        .output_path = output,
+        .makensis_path = "makensis",
+    }));
+    // So do the manifest's installer settings, refused before makensis.
+    var bad = metadata;
+    bad.installer.install_mode = "everyone";
+    try std.testing.expectError(error.InvalidInstallerSettings, createPackage(std.testing.allocator, std.testing.io, .{
+        .metadata = bad,
+        .target = .windows,
+        .output_path = output,
+        .installer = true,
+    }));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, output, .{}));
+}
+
+test "a Windows package builds the installer and the update archive from one image (skipped without makensis)" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+    const found = windows_nsis.find(allocator, io, .{ .env_map = &env }) catch return error.SkipZigTest;
+    allocator.free(found);
+
     var cwd = std.Io.Dir.cwd();
     const root = ".zig-cache/test-package-install-scope";
     try cwd.deleteTree(io, root);
@@ -4304,7 +4402,12 @@ test "a Windows package with --install-scope machine writes a setup program for 
     const pe = testSubsystemPeBytes(2);
     try cwd.writeFile(io, .{ .sub_path = root ++ "/scope-demo.exe", .data = &pe });
 
-    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.scope", .name = "scope-demo", .version = "1.0.0" };
+    const metadata: manifest_tool.Metadata = .{
+        .id = "dev.example.scope",
+        .name = "scope-demo",
+        .version = "1.0.0",
+        .updates = .{ .feed_url = "https://example.com/{target}/native-update.json", .public_key = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=" },
+    };
     const stats = try createPackage(allocator, io, .{
         .metadata = metadata,
         .target = .windows,
@@ -4313,17 +4416,21 @@ test "a Windows package with --install-scope machine writes a setup program for 
         .assets_dir = root ++ "/assets",
         .installer = true,
         .install_scope = .machine,
+        .update_archive = true,
+        .env_map = &env,
     });
     const installer_path = stats.installer_path.?;
     defer allocator.free(installer_path);
-    const setup = try cwd.readFileAlloc(io, installer_path, allocator, .unlimited);
-    defer allocator.free(setup);
-    const setup_payload = @import("windows_install_payload");
-    const install_config = @import("windows_install_config");
-    const trailer = setup_payload.find(setup[setup.len - setup_payload.trailer_len ..], setup.len).?;
-    var parsed = try install_config.parse(allocator, setup[@intCast(trailer.config_offset)..][0..@intCast(trailer.config_size)]);
-    defer parsed.deinit();
-    try std.testing.expectEqual(InstallScope.machine, parsed.value.scope);
+    const update_archive_path = stats.update_archive_path.?;
+    defer allocator.free(update_archive_path);
+    try std.testing.expectEqualStrings("scope-demo-1.0.0-windows-x86_64-setup.exe", std.fs.path.basename(installer_path));
+    const installer = try cwd.readFileAlloc(io, installer_path, allocator, .unlimited);
+    defer allocator.free(installer);
+    try std.testing.expect(std.mem.startsWith(u8, installer, "MZ"));
+    try cwd.access(io, update_archive_path, .{});
+    // The script goes once makensis has built the installer.
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, root ++ "/scope-demo-1.0.0-windows-x86_64-setup.nsi", .{}));
+    try cwd.access(io, root ++ "/scope-demo-windows/native-launcher.exe", .{});
 }
 
 test "native-only windows package ships no WebView2 loader and reports web layer none" {

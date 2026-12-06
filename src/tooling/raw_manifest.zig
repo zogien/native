@@ -56,6 +56,7 @@ pub const RawManifest = struct {
     url_schemes: []const RawUrlScheme = &.{},
     updates: RawUpdates = .{},
     dmg: RawDmg = .{},
+    installer: RawInstaller = .{},
 };
 
 pub const RawUpdates = struct {
@@ -324,4 +325,32 @@ pub const RawDmg = struct {
     applications_position: RawDmgPosition = .{ .x = 486, .y = 182 },
     applications_link: bool = true,
     items: []const RawDmgItem = &.{},
+};
+
+/// The Windows installer `native package --installer` builds
+/// (windows_nsis.zig). Every field is optional; the defaults are a
+/// per-user wizard in English and Simplified Chinese with a directory
+/// page, Start menu folder, desktop shortcut and run-after-finish
+/// checkboxes, and a WebView2 runtime check for apps that ship the
+/// WebView2 layer.
+pub const RawInstaller = struct {
+    /// "current_user" (the default), "per_machine" or "both".
+    install_mode: ?[]const u8 = null,
+    allow_change_directory: bool = true,
+    /// A project-relative .txt or .rtf license shown before installing.
+    license: ?[]const u8 = null,
+    /// BCP 47 tags; the first is the fallback ("en-US", "zh-CN").
+    languages: ?[]const []const u8 = null,
+    desktop_shortcut: bool = true,
+    run_after_finish: bool = true,
+    /// A project-relative .nsh defining NATIVE_HOOK_PREINSTALL,
+    /// NATIVE_HOOK_POSTINSTALL, NATIVE_HOOK_PREUNINSTALL or
+    /// NATIVE_HOOK_POSTUNINSTALL macros.
+    hooks: ?[]const u8 = null,
+    /// "download_bootstrapper" (the default) or "skip".
+    webview2: ?[]const u8 = null,
+    webview2_min_version: ?[]const u8 = null,
+    /// A command line with %1 for the file, run on the app's executables,
+    /// the launcher, the installer and the uninstaller.
+    sign_command: ?[]const u8 = null,
 };

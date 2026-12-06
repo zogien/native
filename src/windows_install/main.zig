@@ -1,12 +1,9 @@
-//! The Windows setup program, launcher and uninstaller of an installed
-//! Native SDK app: one small program in three roles.
+//! The launcher and helper of an installed Native SDK app, and the
+//! uninstaller of installations the SDK's earlier setup program made: one
+//! small program in several roles. The installer itself is an NSIS
+//! program (src/tooling/windows_nsis.zig) that copies this one to the
+//! stable `<root>\<name>.exe`.
 //!
-//!   setup.exe            this program with an install payload appended:
-//!                        installs the app for the current user, under
-//!                        %LOCALAPPDATA%\Programs\<display name>, or, when
-//!                        the payload's scope is `machine`, for every user
-//!                        under %ProgramFiles%\<display name>, relaunching
-//!                        itself through the UAC prompt.
 //!   <root>\<name>.exe    the launcher at a stable path: finishes a staged
 //!                        version switch while the app is not running, then
 //!                        starts app\bin\<executable> with the same
@@ -14,10 +11,16 @@
 //!                        associations and URL schemes point here. An
 //!                        installation for all users never switches here:
 //!                        its root is not writable by the user.
+//!   <name>.exe --installer-helper <verb> ...
+//!                        what the NSIS installer and uninstaller cannot do
+//!                        with NSIS's own plugins (see `Helper`). Shows
+//!                        nothing and answers with its exit code.
 //!   <name>.exe --uninstall [--silent]
-//!                        removes the shortcut, the registry entries and the
+//!                        removes an installation the earlier setup program
+//!                        made: the shortcut, the registry entries and the
 //!                        install folder. User data under the app's data
-//!                        directories stays.
+//!                        directories stays. The NSIS installer's own
+//!                        installations uninstall with `uninstall.exe`.
 //!   <name>.exe --apply-elevated <app pid> <staging dir>
 //!                        started with administrator approval when an app
 //!                        installed for all users restarts into a release
@@ -31,7 +34,6 @@ const feed = @import("update_feed");
 const install_config = @import("config.zig");
 const elevated_apply = @import("elevated_apply.zig");
 const machine = @import("machine.zig");
-const payload = @import("payload.zig");
 const install_switch = @import("switch.zig");
 const win = @import("win32.zig");
 
@@ -39,7 +41,6 @@ const InstallConfig = install_config.InstallConfig;
 const Scope = install_config.Scope;
 
 pub const launcher_file_in_image = "native-launcher.exe";
-const setup_zip_name = ".native-setup.zip";
 
 const exit_ok: u8 = 0;
 const exit_failed: u8 = 1;
@@ -54,7 +55,7 @@ const Context = struct {
 };
 
 pub fn main(init: std.process.Init) u8 {
-    if (comptime builtin.os.tag != .windows) @compileError("the Native SDK setup program targets Windows");
+    if (comptime builtin.os.tag != .windows) @compileError("the Native SDK launcher targets Windows");
     var arena_state = std.heap.ArenaAllocator.init(init.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -65,6 +66,11 @@ pub fn main(init: std.process.Init) u8 {
     const args = if (argv.items.len > 0) argv.items[1..] else argv.items;
 
     var context: Context = .{ .gpa = arena, .io = init.io, .silent = hasFlag(args, "--silent"), .title = "Setup" };
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "--installer-helper")) {
+        context.silent = true;
+        const helper = parseHelper(args[1..]) orelse return helper_usage;
+        return runHelper(&context, helper);
+    }
     const own_path = ownPath(arena) catch return exit_failed;
 
     if (args.len >= 1 and std.mem.eql(u8, args[0], "--apply-after")) {
@@ -78,9 +84,6 @@ pub fn main(init: std.process.Init) u8 {
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "--uninstall")) {
         return uninstall(&context, own_path) catch |err| fail(&context, "The app could not be uninstalled ({s}).", .{@errorName(err)});
-    }
-    if (readSetupPayload(&context, own_path) catch |err| return fail(&context, "This installer could not be read ({s}).", .{@errorName(err)})) |setup| {
-        return install(&context, own_path, setup) catch |err| fail(&context, "The app could not be installed ({s}).", .{@errorName(err)});
     }
     return launch(&context, own_path) catch |err| fail(&context, "The app could not be started ({s}).", .{@errorName(err)});
 }
@@ -268,294 +271,153 @@ fn refreshRunningLauncher(context: *Context, root: std.Io.Dir, root_path: []cons
 }
 
 // ---------------------------------------------------------------------------
-// Setup
+// Installer helper
 
-const Setup = struct {
-    trailer: payload.Trailer,
-    config_bytes: []const u8,
+/// What the NSIS installer and uninstaller ask of this program with
+/// `--installer-helper <verb> <arguments>`: the steps NSIS's own plugins
+/// cannot take. Every path is absolute. A helper shows nothing; it
+/// answers with its exit code, and 3 for arguments it does not accept.
+pub const Helper = union(enum) {
+    /// `running <root>`: exits 1 while any process runs from <root>\app\,
+    /// 0 otherwise.
+    running: []const u8,
+    /// `owner <root> <bundle id>`: exits 1 when <root> holds the install
+    /// image of another app (or an `app\` folder that is no install
+    /// image), 0 when it holds this app's or none.
+    owner: struct { root: []const u8, bundle_id: []const u8 },
+    /// `shortcut <root> <link>`: writes the shortcut <link> to the
+    /// installed launcher, carrying the app's bundle id as its
+    /// AppUserModelID like the app's windows; 1 when it fails.
+    shortcut: struct { root: []const u8, link: []const u8 },
+    /// `run-as-user <root>`: starts the installed launcher as the signed-in
+    /// user. From an elevated installer the desktop's shell starts it, so
+    /// the app never runs as administrator; 1 when it fails.
+    run_as_user: []const u8,
+    /// `webview2-bootstrapper <file>`: downloads Microsoft's Evergreen
+    /// WebView2 bootstrapper over HTTPS to <file>; 1 when it fails.
+    webview2_bootstrapper: []const u8,
 };
 
-fn readSetupPayload(context: *Context, own_path: []const u8) !?Setup {
-    var file = try std.Io.Dir.cwd().openFile(context.io, own_path, .{});
-    defer file.close(context.io);
-    const size = (try file.stat(context.io)).size;
-    var buffer: [64 * 1024]u8 = undefined;
-    var reader = file.reader(context.io, &buffer);
+const helper_no: u8 = 0;
+const helper_yes: u8 = 1;
+const helper_usage: u8 = 3;
 
-    var headers: [4096]u8 = undefined;
-    const header_len: usize = @intCast(@min(size, headers.len));
-    try reader.seekTo(0);
-    try reader.interface.readSliceAll(headers[0..header_len]);
-    const end = payload.dataEnd(headers[0..header_len], size);
-    const tail_len: usize = @intCast(@min(end, payload.trailer_len + 7));
-    var tail: [payload.trailer_len + 7]u8 = undefined;
-    try reader.seekTo(end - tail_len);
-    try reader.interface.readSliceAll(tail[0..tail_len]);
-    const trailer = payload.find(tail[0..tail_len], end) orelse return null;
-    if (trailer.config_size > install_config.max_config_bytes) return error.InvalidInstaller;
+/// Microsoft's permanent link to the Evergreen WebView2 bootstrapper
+/// (MicrosoftEdgeWebview2Setup.exe), the one Tauri's installer fetches.
+pub const webview2_bootstrapper_url = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
 
-    const config_bytes = try context.gpa.alloc(u8, @intCast(trailer.config_size));
-    try reader.seekTo(trailer.config_offset);
-    try reader.interface.readSliceAll(config_bytes);
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(config_bytes);
-    var remaining = trailer.zip_size;
-    var chunk: [64 * 1024]u8 = undefined;
-    while (remaining > 0) {
-        const count: usize = @intCast(@min(remaining, chunk.len));
-        try reader.interface.readSliceAll(chunk[0..count]);
-        hasher.update(chunk[0..count]);
-        remaining -= count;
-    }
-    var digest: [32]u8 = undefined;
-    hasher.final(&digest);
-    if (!std.crypto.timing_safe.eql([32]u8, digest, trailer.sha256)) return error.InstallerDamaged;
-    return .{ .trailer = trailer, .config_bytes = config_bytes };
+pub fn parseHelper(args: []const []const u8) ?Helper {
+    if (args.len == 0) return null;
+    const verb = args[0];
+    const rest = args[1..];
+    for (rest) |argument| if (argument.len == 0) return null;
+    if (std.mem.eql(u8, verb, "running") and rest.len == 1 and isAbsolute(rest[0])) return .{ .running = rest[0] };
+    if (std.mem.eql(u8, verb, "owner") and rest.len == 2 and isAbsolute(rest[0])) return .{ .owner = .{ .root = rest[0], .bundle_id = rest[1] } };
+    if (std.mem.eql(u8, verb, "shortcut") and rest.len == 2 and isAbsolute(rest[0]) and isAbsolute(rest[1])) return .{ .shortcut = .{ .root = rest[0], .link = rest[1] } };
+    if (std.mem.eql(u8, verb, "run-as-user") and rest.len == 1 and isAbsolute(rest[0])) return .{ .run_as_user = rest[0] };
+    if (std.mem.eql(u8, verb, "webview2-bootstrapper") and rest.len == 1 and isAbsolute(rest[0])) return .{ .webview2_bootstrapper = rest[0] };
+    return null;
 }
 
-fn install(context: *Context, own_path: []const u8, setup: Setup) !u8 {
-    var parsed = try install_config.parse(context.gpa, setup.config_bytes);
-    defer parsed.deinit();
-    const config = parsed.value;
-    context.title = config.display_name;
+fn isAbsolute(path: []const u8) bool {
+    return std.fs.path.isAbsoluteWindows(path);
+}
 
-    var uninstall_key_buffer: [512]u8 = undefined;
-    const uninstall_key = try install_config.uninstallKey(&uninstall_key_buffer, config.bundle_id);
-    if (config.scope == .machine) {
-        // The user's own copy would shadow an installation for all users:
-        // its HKCU classes win over HKLM's, and its shortcut sits beside
-        // the common one.
-        if (machine.userInstallExists(config.bundle_id)) {
-            if (!context.silent) {
-                const text = try std.fmt.allocPrint(context.gpa, "{s} is already installed for your account only. Uninstall it from Settings > Apps, then run this installer again to install it for all users.", .{config.display_name});
-                _ = messageBox(context, text, win.MB_OK | win.MB_ICONERROR);
-            }
-            return exit_failed;
-        }
-        if (!win.isElevated()) {
-            const code = try relaunchElevated(context, own_path);
-            if (code == exit_ok and !context.silent) startInstalledApp(context, config, uninstall_key);
-            return code;
+fn runHelper(context: *Context, helper: Helper) u8 {
+    switch (helper) {
+        // A process list that cannot be read counts as running: the
+        // installer asks the user rather than replace files in use.
+        .running => |root| return if (appRunning(context, root) catch true) helper_yes else helper_no,
+        .owner => |owner| return switch (folderOwner(context, owner.root, owner.bundle_id)) {
+            .free, .this_app => helper_no,
+            .other_app => helper_yes,
+        },
+        .shortcut => |shortcut| {
+            writeInstalledShortcut(context, shortcut.root, shortcut.link) catch return helper_yes;
+            return helper_no;
+        },
+        .run_as_user => |root| {
+            runInstalledAsUser(context, root) catch return helper_yes;
+            return helper_no;
+        },
+        .webview2_bootstrapper => |file| {
+            const file_w = wide(context.gpa, file) catch return helper_yes;
+            _ = win.DeleteFileW(file_w);
+            const url_w = std.unicode.utf8ToUtf16LeStringLiteral(webview2_bootstrapper_url);
+            return if (win.URLDownloadToFileW(null, url_w, file_w, 0, null) == 0) helper_no else helper_yes;
+        },
+    }
+}
+
+const FolderOwner = enum { free, this_app, other_app };
+
+/// Whose install image the folder `root_path` holds. `app\` decides: it
+/// is this app's only when its install configuration names `bundle_id`.
+/// Without `app\`, a staged or previous version (`app.next\`,
+/// `app.prev\`) that names another app makes the folder that app's.
+fn folderOwner(context: *Context, root_path: []const u8, bundle_id: []const u8) FolderOwner {
+    var root = std.Io.Dir.cwd().openDir(context.io, root_path, .{}) catch return .free;
+    defer root.close(context.io);
+    switch (imageAt(context, root, install_switch.current)) {
+        .absent => {},
+        .unreadable => return .other_app,
+        .bundle => |id| return if (std.mem.eql(u8, id, bundle_id)) .this_app else .other_app,
+    }
+    for ([_][]const u8{ install_switch.staged, install_switch.previous }) |name| {
+        switch (imageAt(context, root, name)) {
+            .absent, .unreadable => {},
+            .bundle => |id| if (!std.mem.eql(u8, id, bundle_id)) return .other_app,
         }
     }
-    const hive = hiveFor(config.scope);
-    const root_path = try installRoot(context, config, hive, uninstall_key);
-    try std.Io.Dir.cwd().createDirPath(context.io, root_path);
+    return .free;
+}
+
+const ImageAt = union(enum) { absent, unreadable, bundle: []const u8 };
+
+fn imageAt(context: *Context, root: std.Io.Dir, name: []const u8) ImageAt {
+    var image = root.openDir(context.io, name, .{}) catch |err| return switch (err) {
+        error.FileNotFound => .absent,
+        else => .unreadable,
+    };
+    defer image.close(context.io);
+    const bytes = image.readFileAlloc(context.io, install_config.file_name, context.gpa, .limited(install_config.max_config_bytes)) catch return .unreadable;
+    const parsed = install_config.parse(context.gpa, bytes) catch return .unreadable;
+    return .{ .bundle = parsed.value.bundle_id };
+}
+
+/// The shortcut the earlier setup program wrote: to the launcher, in the
+/// install folder, with the app's icon, display name and AppUserModelID.
+fn writeInstalledShortcut(context: *Context, root_path: []const u8, link_path: []const u8) !void {
     var root = try std.Io.Dir.cwd().openDir(context.io, root_path, .{});
     defer root.close(context.io);
-    if (readInstalledConfig(context, root)) |installed| {
-        if (!std.mem.eql(u8, installed.bundle_id, config.bundle_id)) return error.FolderHoldsAnotherApp;
-    } else |_| {}
-
-    while (try appRunning(context, root_path)) {
-        if (context.silent) return exit_app_running;
-        const text = try std.fmt.allocPrint(context.gpa, "{s} is running. Close it, then choose Retry to continue.", .{config.display_name});
-        if (messageBox(context, text, win.MB_RETRYCANCEL | win.MB_ICONQUESTION) != win.IDRETRY) return exit_cancelled;
-    }
-
-    // Stage the new version beside the current one, then switch.
-    try install_switch.recover(root, context.io);
-    try install_switch.clearStaged(root, context.io);
-    try extractImage(context, own_path, setup.trailer, root);
-    try install_switch.markStaged(root, context.io);
-    switch (try install_switch.applyStaged(root, context.io)) {
-        .switched => {},
-        .busy => return error.InstallFolderInUse,
-        .nothing_staged => return error.InstallImageMissing,
-    }
-    if (root.access(context.io, install_switch.previous, .{})) |_| {
-        root.deleteTree(context.io, install_switch.previous) catch {};
-    } else |_| {}
-
+    const config = try readInstalledConfig(context, root);
     const launcher_path = try launcherPath(context.gpa, root_path, config.name);
-    // A launcher an update moved aside (refreshRunningLauncher).
-    deleteFileIfPresent(context.gpa, try std.fmt.allocPrint(context.gpa, "{s}.old", .{launcher_path}));
-    try installLauncher(context, root_path, launcher_path);
-    const shortcut_path = try registerInstall(context, config, hive, root, root_path, launcher_path, uninstall_key);
-    _ = shortcut_path;
-
-    // This process is elevated for an installation for all users; the
-    // user's own process that relaunched it starts the app instead.
-    if (!context.silent and config.scope == .user) {
-        const process = try startProcess(context.gpa, launcher_path, &.{});
-        _ = win.AllowSetForegroundWindow(process.dwProcessId);
-        _ = win.CloseHandle(process.hThread);
-        _ = win.CloseHandle(process.hProcess);
-    }
-    return exit_ok;
-}
-
-/// Runs this program again with the same arguments through the UAC
-/// prompt, waits for it, and answers its exit code. A declined prompt
-/// cancels without a message.
-fn relaunchElevated(context: *Context, own_path: []const u8) !u8 {
-    const tail = commandLineTail(std.mem.span(win.GetCommandLineW()));
-    const parameters = try context.gpa.allocSentinel(u16, tail.len, 0);
-    @memcpy(parameters, tail);
-    const process = win.startElevated(try wide(context.gpa, own_path), parameters.ptr) catch |err| switch (err) {
-        error.ElevationCancelled => return exit_cancelled,
-        error.ElevationFailed => return err,
-    };
-    defer _ = win.CloseHandle(process);
-    _ = win.WaitForSingleObject(process, win.INFINITE);
-    var code: win.DWORD = exit_failed;
-    if (win.GetExitCodeProcess(process, &code) == 0) return exit_failed;
-    return std.math.cast(u8, code) orelse exit_failed;
-}
-
-/// Starts an app the elevated setup program just installed for all
-/// users, from this unelevated process, so the app runs as the user.
-fn startInstalledApp(context: *Context, config: InstallConfig, uninstall_key: []const u8) void {
-    const location = (queryRegistryString(context.gpa, win.HKEY_LOCAL_MACHINE, uninstall_key, "InstallLocation") catch return) orelse return;
-    const launcher = launcherPath(context.gpa, location, config.name) catch return;
-    const process = startProcess(context.gpa, launcher, &.{}) catch return;
-    _ = win.AllowSetForegroundWindow(process.dwProcessId);
-    _ = win.CloseHandle(process.hThread);
-    _ = win.CloseHandle(process.hProcess);
-}
-
-fn hiveFor(scope: Scope) win.HKEY {
-    return switch (scope) {
-        .user => win.HKEY_CURRENT_USER,
-        .machine => win.HKEY_LOCAL_MACHINE,
-    };
-}
-
-/// The scope of the installation at `root_path`, as the registry records
-/// it. The installed configuration does not say: an update replaces it
-/// with the update archive's, which is the same for both scopes.
-fn installedScope(bundle_id: []const u8, root_path: []const u8) Scope {
-    return if (machine.isMachineInstall(bundle_id, root_path)) .machine else .user;
-}
-
-/// Where the app installs: the folder its existing installation recorded,
-/// or, for a first install, %LOCALAPPDATA%\Programs\<display name> (for
-/// the current user) or %ProgramFiles%\<display name> (for all users).
-fn installRoot(context: *Context, config: InstallConfig, hive: win.HKEY, uninstall_key: []const u8) ![]const u8 {
-    if (try queryRegistryString(context.gpa, hive, uninstall_key, "InstallLocation")) |location| {
-        if (std.fs.path.isAbsolute(location)) {
-            if (std.Io.Dir.cwd().openDir(context.io, location, .{})) |dir_value| {
-                var dir = dir_value;
-                defer dir.close(context.io);
-                if (readInstalledConfig(context, dir)) |installed| {
-                    if (std.mem.eql(u8, installed.bundle_id, config.bundle_id)) return location;
-                } else |_| {}
-            } else |_| {}
-        }
-    }
-    var folder_buffer: [install_config.max_text_bytes]u8 = undefined;
-    const folder = try install_config.installFolderName(&folder_buffer, config.display_name, config.bundle_id);
-    return switch (config.scope) {
-        .user => std.fs.path.join(context.gpa, &.{ try knownFolder(context.gpa, &win.FOLDERID_LocalAppData), "Programs", folder }),
-        // The setup program is built for the app's architecture, so this
-        // is the Program Files folder of the app's architecture.
-        .machine => std.fs.path.join(context.gpa, &.{ try knownFolder(context.gpa, &win.FOLDERID_ProgramFiles), folder }),
-    };
-}
-
-fn extractImage(context: *Context, own_path: []const u8, trailer: payload.Trailer, root: std.Io.Dir) !void {
-    {
-        var source = try std.Io.Dir.cwd().openFile(context.io, own_path, .{});
-        defer source.close(context.io);
-        var read_buffer: [64 * 1024]u8 = undefined;
-        var reader = source.reader(context.io, &read_buffer);
-        try reader.seekTo(trailer.zip_offset);
-        var destination = try root.createFile(context.io, setup_zip_name, .{ .truncate = true });
-        defer destination.close(context.io);
-        var write_buffer: [64 * 1024]u8 = undefined;
-        var writer = destination.writer(context.io, &write_buffer);
-        var remaining = trailer.zip_size;
-        var chunk: [64 * 1024]u8 = undefined;
-        while (remaining > 0) {
-            const count: usize = @intCast(@min(remaining, chunk.len));
-            try reader.interface.readSliceAll(chunk[0..count]);
-            try writer.interface.writeAll(chunk[0..count]);
-            remaining -= count;
-        }
-        try writer.interface.flush();
-    }
-    defer root.deleteFile(context.io, setup_zip_name) catch {};
-
-    try root.createDirPath(context.io, install_switch.staged);
-    var staged = try root.openDir(context.io, install_switch.staged, .{});
-    defer staged.close(context.io);
-    var archive = try root.openFile(context.io, setup_zip_name, .{});
-    defer archive.close(context.io);
-    var buffer: [64 * 1024]u8 = undefined;
-    var reader = archive.reader(context.io, &buffer);
-    try std.zip.extract(staged, &reader, .{});
-}
-
-/// Copies the launcher the image carries to the stable <root>\<name>.exe.
-fn installLauncher(context: *Context, root_path: []const u8, launcher_path: []const u8) !void {
-    const source = try std.fs.path.join(context.gpa, &.{ root_path, install_switch.current, launcher_file_in_image });
-    const source_w = try wide(context.gpa, source);
-    const target_w = try wide(context.gpa, launcher_path);
-    var attempt: usize = 0;
-    while (win.CopyFileW(source_w, target_w, 0) == 0) : (attempt += 1) {
-        if (attempt == 20) return error.LauncherInUse;
-        win.Sleep(250);
-    }
-}
-
-/// Writes the shortcut, the uninstall entry and the app's registry values,
-/// in `hive` and the Start menu of the current user (HKCU) or of every
-/// user (HKLM). Returns the shortcut path.
-fn registerInstall(context: *Context, config: InstallConfig, hive: win.HKEY, root: std.Io.Dir, root_path: []const u8, launcher_path: []const u8, uninstall_key: []const u8) ![]const u8 {
-    const programs = try knownFolder(context.gpa, switch (config.scope) {
-        .user => &win.FOLDERID_Programs,
-        .machine => &win.FOLDERID_CommonPrograms,
-    });
-    var folder_buffer: [install_config.max_text_bytes]u8 = undefined;
-    const shortcut_name = try install_config.installFolderName(&folder_buffer, config.display_name, config.bundle_id);
-    const shortcut_path = try std.fmt.allocPrint(context.gpa, "{s}\\{s}.lnk", .{ programs, shortcut_name });
-    if (try queryRegistryString(context.gpa, hive, uninstall_key, "NativeSdkShortcut")) |previous| {
-        if (!std.ascii.eqlIgnoreCase(previous, shortcut_path)) deleteFileIfPresent(context.gpa, previous);
-    }
     const icon_path = if (config.icon.len > 0)
         try std.fs.path.join(context.gpa, &.{ root_path, install_switch.current, config.icon })
     else
         launcher_path;
-    try createShortcut(context.gpa, shortcut_path, launcher_path, root_path, icon_path, config.display_name, config.bundle_id);
-
-    const uninstall_command = try std.fmt.allocPrint(context.gpa, "\"{s}\" --uninstall", .{launcher_path});
-    const quiet_command = try std.fmt.allocPrint(context.gpa, "\"{s}\" --uninstall --silent", .{launcher_path});
-    try setRegistryString(context.gpa, hive, uninstall_key, "DisplayName", config.display_name);
-    try setRegistryString(context.gpa, hive, uninstall_key, "DisplayVersion", config.version);
-    if (config.publisher.len > 0) try setRegistryString(context.gpa, hive, uninstall_key, "Publisher", config.publisher);
-    try setRegistryString(context.gpa, hive, uninstall_key, "DisplayIcon", icon_path);
-    try setRegistryString(context.gpa, hive, uninstall_key, "InstallLocation", root_path);
-    try setRegistryString(context.gpa, hive, uninstall_key, "UninstallString", uninstall_command);
-    try setRegistryString(context.gpa, hive, uninstall_key, "QuietUninstallString", quiet_command);
-    try setRegistryString(context.gpa, hive, uninstall_key, "NativeSdkShortcut", shortcut_path);
-    try setRegistryDword(context.gpa, hive, uninstall_key, "NoModify", 1);
-    try setRegistryDword(context.gpa, hive, uninstall_key, "NoRepair", 1);
-    try setRegistryDword(context.gpa, hive, uninstall_key, "EstimatedSize", @intCast(@min(try directorySizeKiB(context, root), std.math.maxInt(u32))));
-
-    for (config.registry) |entry| {
-        const with_launcher = try std.mem.replaceOwned(u8, context.gpa, entry.value, install_config.launcher_placeholder, launcher_path);
-        const value = try std.mem.replaceOwned(u8, context.gpa, with_launcher, install_config.install_placeholder, root_path);
-        try setRegistryString(context.gpa, hive, entry.key, entry.name, value);
-    }
-    if (config.registry.len > 0) win.SHChangeNotify(win.SHCNE_ASSOCCHANGED, win.SHCNF_IDLIST, null, null);
-    return shortcut_path;
+    try createShortcut(context.gpa, link_path, launcher_path, root_path, icon_path, config.display_name, config.bundle_id);
 }
 
-fn directorySizeKiB(context: *Context, root: std.Io.Dir) !u64 {
-    var dir = try root.openDir(context.io, install_switch.current, .{ .iterate = true });
-    defer dir.close(context.io);
-    var walker = try dir.walk(context.gpa);
-    defer walker.deinit();
-    var total: u64 = 0;
-    while (try walker.next(context.io)) |entry| {
-        if (entry.kind != .file) continue;
-        total += (dir.statFile(context.io, entry.path, .{}) catch continue).size;
+fn runInstalledAsUser(context: *Context, root_path: []const u8) !void {
+    var root = try std.Io.Dir.cwd().openDir(context.io, root_path, .{});
+    defer root.close(context.io);
+    const config = try readInstalledConfig(context, root);
+    const launcher_path = try launcherPath(context.gpa, root_path, config.name);
+    if (!win.isElevated()) {
+        const process = try startProcess(context.gpa, launcher_path, &.{});
+        _ = win.AllowSetForegroundWindow(process.dwProcessId);
+        _ = win.CloseHandle(process.hThread);
+        _ = win.CloseHandle(process.hProcess);
+        return;
     }
-    return (total + 1023) / 1024;
+    // An elevated process starts others elevated. The desktop's shell runs
+    // as the signed-in user, so it starts the launcher on our behalf.
+    if (!win.shellExecuteAsDesktopUser(try wide(context.gpa, launcher_path), try wide(context.gpa, root_path))) return error.ShellExecuteFailed;
 }
 
 // ---------------------------------------------------------------------------
-// Uninstall
+// Uninstall (installations the earlier setup program made)
 
 fn uninstall(context: *Context, own_path: []const u8) !u8 {
     const root_path = std.fs.path.dirname(own_path) orelse return error.InvalidInstallRoot;
@@ -637,6 +499,38 @@ fn uninstallFinish(context: *Context, args: []const []const u8) !u8 {
     }
     scheduleSelfDelete(context.gpa);
     return exit_ok;
+}
+
+/// Runs this program again with the same arguments through the UAC
+/// prompt, waits for it, and answers its exit code. A declined prompt
+/// cancels without a message.
+fn relaunchElevated(context: *Context, own_path: []const u8) !u8 {
+    const tail = commandLineTail(std.mem.span(win.GetCommandLineW()));
+    const parameters = try context.gpa.allocSentinel(u16, tail.len, 0);
+    @memcpy(parameters, tail);
+    const process = win.startElevated(try wide(context.gpa, own_path), parameters.ptr) catch |err| switch (err) {
+        error.ElevationCancelled => return exit_cancelled,
+        error.ElevationFailed => return err,
+    };
+    defer _ = win.CloseHandle(process);
+    _ = win.WaitForSingleObject(process, win.INFINITE);
+    var code: win.DWORD = exit_failed;
+    if (win.GetExitCodeProcess(process, &code) == 0) return exit_failed;
+    return std.math.cast(u8, code) orelse exit_failed;
+}
+
+fn hiveFor(scope: Scope) win.HKEY {
+    return switch (scope) {
+        .user => win.HKEY_CURRENT_USER,
+        .machine => win.HKEY_LOCAL_MACHINE,
+    };
+}
+
+/// The scope of the installation at `root_path`, as the registry records
+/// it. The installed configuration does not say: an update replaces it
+/// with the update archive's, which is the same for both scopes.
+fn installedScope(bundle_id: []const u8, root_path: []const u8) Scope {
+    return if (machine.isMachineInstall(bundle_id, root_path)) .machine else .user;
 }
 
 /// The uninstall helper runs from the temporary directory and cannot
@@ -746,13 +640,6 @@ fn ownPath(allocator: std.mem.Allocator) ![]const u8 {
     return std.unicode.wtf16LeToWtf8Alloc(allocator, buffer[0..length]);
 }
 
-fn knownFolder(allocator: std.mem.Allocator, id: *const win.GUID) ![]const u8 {
-    var path: ?[*:0]u16 = null;
-    if (win.SHGetKnownFolderPath(id, 0, null, &path) < 0) return error.KnownFolderUnavailable;
-    defer win.CoTaskMemFree(path);
-    return std.unicode.wtf16LeToWtf8Alloc(allocator, std.mem.span(path.?));
-}
-
 /// A NUL-terminated wide copy of a WTF-8 string, for Win32 parameters.
 fn wide(allocator: std.mem.Allocator, value: []const u8) ![*:0]const u16 {
     return (try std.unicode.wtf8ToWtf16LeAllocZ(allocator, value)).ptr;
@@ -765,24 +652,6 @@ fn wideSlice(allocator: std.mem.Allocator, value: []const u8) ![]u16 {
 fn deleteFileIfPresent(allocator: std.mem.Allocator, path: []const u8) void {
     const path_w = wide(allocator, path) catch return;
     _ = win.DeleteFileW(path_w);
-}
-
-fn setRegistryString(allocator: std.mem.Allocator, hive: win.HKEY, key_path: []const u8, name: []const u8, value: []const u8) !void {
-    var key: win.HKEY = undefined;
-    if (win.RegCreateKeyExW(hive, try wide(allocator, key_path), 0, null, 0, win.KEY_WRITE, null, &key, null) != win.ERROR_SUCCESS) return error.RegistryWriteFailed;
-    defer _ = win.RegCloseKey(key);
-    const value_w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, value);
-    const bytes = std.mem.sliceAsBytes(value_w[0 .. value_w.len + 1]);
-    const name_w: ?[*:0]const u16 = if (name.len == 0) null else try wide(allocator, name);
-    if (win.RegSetValueExW(key, name_w, 0, win.REG_SZ, bytes.ptr, @intCast(bytes.len)) != win.ERROR_SUCCESS) return error.RegistryWriteFailed;
-}
-
-fn setRegistryDword(allocator: std.mem.Allocator, hive: win.HKEY, key_path: []const u8, name: []const u8, value: u32) !void {
-    var key: win.HKEY = undefined;
-    if (win.RegCreateKeyExW(hive, try wide(allocator, key_path), 0, null, 0, win.KEY_WRITE, null, &key, null) != win.ERROR_SUCCESS) return error.RegistryWriteFailed;
-    defer _ = win.RegCloseKey(key);
-    const bytes = std.mem.asBytes(&value);
-    if (win.RegSetValueExW(key, try wide(allocator, name), 0, win.REG_DWORD, bytes.ptr, bytes.len) != win.ERROR_SUCCESS) return error.RegistryWriteFailed;
 }
 
 fn queryRegistryString(allocator: std.mem.Allocator, hive: win.HKEY, key_path: []const u8, name: []const u8) !?[]const u8 {
@@ -888,4 +757,59 @@ test "process image paths match the install folder case-insensitively" {
     const prefix = std.unicode.utf8ToUtf16LeStringLiteral("C:\\Users\\Me\\AppData\\Local\\Programs\\Demo\\app\\");
     try std.testing.expect(startsWithIgnoreCaseWide(std.unicode.utf8ToUtf16LeStringLiteral("c:\\users\\me\\appdata\\local\\programs\\demo\\APP\\bin\\demo.exe"), prefix));
     try std.testing.expect(!startsWithIgnoreCaseWide(std.unicode.utf8ToUtf16LeStringLiteral("C:\\Users\\Me\\AppData\\Local\\Programs\\Demo\\app.prev\\bin\\demo.exe"), prefix));
+}
+
+test "installer helper verbs take absolute paths and exact arguments" {
+    const running = parseHelper(&.{ "running", "C:\\Users\\Me\\AppData\\Local\\Programs\\Acme Notes" }).?;
+    try std.testing.expectEqualStrings("C:\\Users\\Me\\AppData\\Local\\Programs\\Acme Notes", running.running);
+    const owner = parseHelper(&.{ "owner", "D:\\Apps\\Notes", "dev.example.notes" }).?;
+    try std.testing.expectEqualStrings("dev.example.notes", owner.owner.bundle_id);
+    const shortcut = parseHelper(&.{ "shortcut", "C:\\Program Files\\Acme Notes", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Acme Notes\\Acme Notes.lnk" }).?;
+    try std.testing.expectEqualStrings("C:\\Program Files\\Acme Notes", shortcut.shortcut.root);
+    try std.testing.expect(parseHelper(&.{ "run-as-user", "\\\\server\\share\\Acme" }) != null);
+    try std.testing.expect(parseHelper(&.{ "webview2-bootstrapper", "C:\\Temp\\nsis\\MicrosoftEdgeWebview2Setup.exe" }) != null);
+
+    try std.testing.expect(parseHelper(&.{}) == null);
+    try std.testing.expect(parseHelper(&.{"running"}) == null);
+    try std.testing.expect(parseHelper(&.{ "running", "relative\\root" }) == null);
+    try std.testing.expect(parseHelper(&.{ "running", "C:\\A", "extra" }) == null);
+    try std.testing.expect(parseHelper(&.{ "owner", "C:\\A", "" }) == null);
+    try std.testing.expect(parseHelper(&.{ "shortcut", "C:\\A", "link.lnk" }) == null);
+    try std.testing.expect(parseHelper(&.{ "download", "C:\\A" }) == null);
+}
+
+test "a folder belongs to another app when its install image names another bundle id" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var context: Context = .{ .gpa = arena_state.allocator(), .io = std.testing.io, .silent = true, .title = "test" };
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-installer-helper-owner";
+    try cwd.deleteTree(context.io, root);
+    defer cwd.deleteTree(context.io, root) catch {};
+    const notes =
+        \\{"bundle_id":"dev.example.notes","name":"notes","display_name":"Acme Notes","version":"1.2.3","executable":"notes.exe"}
+    ;
+    const other =
+        \\{"bundle_id":"dev.example.other","name":"other","display_name":"Other","version":"1.0.0","executable":"other.exe"}
+    ;
+
+    // A folder that does not exist yet, or holds no install image.
+    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.notes"));
+    try cwd.createDirPath(context.io, root ++ "/docs");
+    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.notes"));
+
+    // app\ decides.
+    try cwd.createDirPath(context.io, root ++ "/app");
+    try std.testing.expectEqual(FolderOwner.other_app, folderOwner(&context, root, "dev.example.notes"));
+    try cwd.writeFile(context.io, .{ .sub_path = root ++ "/app/" ++ install_config.file_name, .data = notes });
+    try std.testing.expectEqual(FolderOwner.this_app, folderOwner(&context, root, "dev.example.notes"));
+    try std.testing.expectEqual(FolderOwner.other_app, folderOwner(&context, root, "dev.example.other"));
+
+    // Without app\, a staged or previous version of another app.
+    try cwd.deleteTree(context.io, root ++ "/app");
+    try cwd.createDirPath(context.io, root ++ "/app.next");
+    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.notes"));
+    try cwd.writeFile(context.io, .{ .sub_path = root ++ "/app.next/" ++ install_config.file_name, .data = other });
+    try std.testing.expectEqual(FolderOwner.other_app, folderOwner(&context, root, "dev.example.notes"));
+    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.other"));
 }
