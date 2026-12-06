@@ -890,7 +890,7 @@ test "runtime lays out startup shell windows with native configured bounds" {
     const TestApp = struct {
         const scene_views = [_]app_manifest.ShellView{
             .{ .label = "toolbar", .kind = .toolbar, .edge = .top, .height = 50 },
-            .{ .label = "main", .kind = .webview, .url = "zero://app/main.html", .fill = true },
+            .{ .label = "main", .kind = .webview, .url = "zero://inline", .fill = true },
             .{ .label = "statusbar", .kind = .statusbar, .edge = .bottom, .height = 40 },
         };
         const scene_windows = [_]app_manifest.ShellWindow{.{
@@ -1190,6 +1190,183 @@ test "hybrid scenes keep transparent canvas overlay windows sourceless" {
     try reloadWindows(&harness.runtime, app);
     try std.testing.expect(harness.null_platform.window_sources[1] == null);
     try std.testing.expect(harness.runtime.windows[1].source == null);
+}
+
+const PageScene = struct {
+    source: platform.WebViewSource = platform.WebViewSource.assets(.{ .root_path = "assets", .entry = "main.html" }),
+    windows: []const app_manifest.ShellWindow = &page_windows,
+
+    fn view(comptime url: []const u8) []const app_manifest.ShellView {
+        return &.{.{ .label = "main", .kind = .webview, .url = url, .fill = true }};
+    }
+
+    const page_windows = [_]app_manifest.ShellWindow{
+        .{ .label = "main", .width = 800, .height = 600, .views = view("zero://app/main.html") },
+        .{ .label = "palette", .width = 320, .height = 240, .views = view("zero://app/palette.html") },
+        .{ .label = "docs", .width = 320, .height = 240, .views = view("https://docs.example/guide") },
+        .{ .label = "plain", .width = 320, .height = 240 },
+        .{ .label = "tools", .width = 320, .height = 240, .views = view("zero://app/tools/index.html") },
+    };
+
+    fn scene(context: *anyopaque) anyerror!app_manifest.ShellConfig {
+        const self: *PageScene = @ptrCast(@alignCast(context));
+        return .{ .windows = self.windows };
+    }
+
+    fn appSource(context: *anyopaque) anyerror!platform.WebViewSource {
+        const self: *PageScene = @ptrCast(@alignCast(context));
+        return self.source;
+    }
+
+    fn app(self: *PageScene) App {
+        return .{ .context = self, .name = "window-pages", .source_fn = appSource, .scene_fn = scene };
+    }
+
+    fn harness() !*TestHarness() {
+        const h = try TestHarness().create(std.testing.allocator, .{ .id = 1, .size = geometry.SizeF.init(800, 600) });
+        h.runtime.options.security.navigation.allowed_origins = &.{ "zero://app", "https://docs.example" };
+        return h;
+    }
+
+    fn expectAssetPage(h: *TestHarness(), index: usize, root: []const u8, entry: []const u8) !void {
+        const source = h.null_platform.window_sources[index].?;
+        try std.testing.expectEqual(platform.WebViewSourceKind.assets, source.kind);
+        try std.testing.expectEqualStrings(root, source.asset_options.?.root_path);
+        try std.testing.expectEqualStrings(entry, source.asset_options.?.entry);
+        try std.testing.expectEqualDeep(source, h.runtime.windows[index].source.?);
+    }
+
+    fn expectUrl(h: *TestHarness(), index: usize, url: []const u8) !void {
+        const source = h.null_platform.window_sources[index].?;
+        try std.testing.expectEqual(platform.WebViewSourceKind.url, source.kind);
+        try std.testing.expectEqualStrings(url, source.bytes);
+        try std.testing.expectEqualStrings(url, h.runtime.windows[index].source.?.bytes);
+    }
+};
+
+test "scene windows load the page their main WebView declares" {
+    const h = try PageScene.harness();
+    defer h.destroy(std.testing.allocator);
+    var scene: PageScene = .{};
+    const app = scene.app();
+    try h.start(app);
+
+    // Window order: the host's startup window first, then the scene's
+    // secondary windows in declaration order.
+    try std.testing.expectEqual(@as(usize, 5), h.runtime.window_count);
+    try PageScene.expectAssetPage(h, 0, "assets", "main.html");
+    try PageScene.expectAssetPage(h, 1, "assets", "palette.html");
+    try PageScene.expectUrl(h, 2, "https://docs.example/guide");
+    try PageScene.expectAssetPage(h, 3, "assets", "main.html");
+    try PageScene.expectAssetPage(h, 4, "assets", "tools/index.html");
+    // The declared pages of the app are kept for hot reload; the entry
+    // page resolved to the app source itself.
+    try std.testing.expectEqualStrings("main.html", h.runtime.windows[0].app_page.?);
+    try std.testing.expectEqualStrings("palette.html", h.runtime.windows[1].app_page.?);
+    try std.testing.expect(h.runtime.windows[2].app_page == null);
+    try std.testing.expect(!h.runtime.windows[2].source_reloads_from_app);
+    try std.testing.expect(h.runtime.windows[3].app_page == null);
+    try std.testing.expectEqualStrings("tools/index.html", h.runtime.windows[4].app_page.?);
+
+    // Hot reload resolves each app page against the reloaded source and
+    // leaves the outside page alone.
+    scene.source = platform.WebViewSource.assets(.{ .root_path = "assets-next", .entry = "main.html" });
+    try reloadWindows(&h.runtime, app);
+    try PageScene.expectAssetPage(h, 0, "assets-next", "main.html");
+    try PageScene.expectAssetPage(h, 1, "assets-next", "palette.html");
+    try PageScene.expectUrl(h, 2, "https://docs.example/guide");
+    try PageScene.expectAssetPage(h, 3, "assets-next", "main.html");
+    try PageScene.expectAssetPage(h, 4, "assets-next", "tools/index.html");
+
+    // A dev server serves the same pages from its own URL.
+    scene.source = platform.WebViewSource.url("http://127.0.0.1:5173/");
+    try reloadWindows(&h.runtime, app);
+    try PageScene.expectUrl(h, 0, "http://127.0.0.1:5173/main.html");
+    try PageScene.expectUrl(h, 1, "http://127.0.0.1:5173/palette.html");
+    try PageScene.expectUrl(h, 2, "https://docs.example/guide");
+    try PageScene.expectUrl(h, 3, "http://127.0.0.1:5173/");
+    try PageScene.expectUrl(h, 4, "http://127.0.0.1:5173/tools/index.html");
+
+    // A crashed page recovers in its own window. The host reloads the
+    // source it was given, which stays the window's page.
+    try h.runtime.dispatchPlatformEvent(app, h.null_platform.webViewProcessGone(h.runtime.windows[1].info.id, "main", 1));
+    try std.testing.expectEqual(@as(usize, 1), h.null_platform.webview_reload_count);
+    try PageScene.expectUrl(h, 1, "http://127.0.0.1:5173/palette.html");
+}
+
+test "scene windows start on their pages under a dev server and through createShellWindow" {
+    const h = try PageScene.harness();
+    defer h.destroy(std.testing.allocator);
+    var scene: PageScene = .{ .source = platform.WebViewSource.url("http://127.0.0.1:5173/app/") };
+    const app = scene.app();
+    try h.start(app);
+    try PageScene.expectUrl(h, 0, "http://127.0.0.1:5173/app/main.html");
+    try PageScene.expectUrl(h, 1, "http://127.0.0.1:5173/app/palette.html");
+    try PageScene.expectUrl(h, 4, "http://127.0.0.1:5173/app/tools/index.html");
+
+    // The public creation seam honors the declaration too, and an explicit
+    // source still wins.
+    const late_views = [_]app_manifest.ShellView{.{ .label = "main", .kind = .webview, .url = "zero://app/late.html", .fill = true }};
+    _ = try h.runtime.createShellWindow(.{ .label = "late", .width = 200, .height = 120, .views = &late_views }, null);
+    try PageScene.expectUrl(h, 5, "http://127.0.0.1:5173/app/late.html");
+    try std.testing.expectEqualStrings("late.html", h.runtime.windows[5].app_page.?);
+    _ = try h.runtime.createShellWindow(.{ .label = "explicit", .width = 200, .height = 120, .views = &late_views }, platform.WebViewSource.url("https://docs.example/explicit"));
+    try PageScene.expectUrl(h, 6, "https://docs.example/explicit");
+    try std.testing.expect(h.runtime.windows[6].app_page == null);
+}
+
+test "index.html placeholders keep loading the app source" {
+    const h = try PageScene.harness();
+    defer h.destroy(std.testing.allocator);
+    const windows = [_]app_manifest.ShellWindow{
+        .{ .label = "main", .width = 800, .height = 600, .views = PageScene.view("zero://app/index.html") },
+        .{ .label = "second", .width = 320, .height = 240, .views = PageScene.view("zero://app/index.html") },
+    };
+    const inline_source = platform.WebViewSource.html("<p>inline</p>");
+    var scene: PageScene = .{ .source = inline_source, .windows = &windows };
+    try h.start(scene.app());
+    for (0..2) |index| {
+        try std.testing.expectEqual(platform.WebViewSourceKind.html, h.null_platform.window_sources[index].?.kind);
+        try std.testing.expectEqualStrings("<p>inline</p>", h.null_platform.window_sources[index].?.bytes);
+    }
+
+    // `index.html` names an asset-tree app's entry, whatever its file name.
+    const assets_harness = try PageScene.harness();
+    defer assets_harness.destroy(std.testing.allocator);
+    var assets_scene: PageScene = .{ .windows = &windows };
+    try assets_harness.start(assets_scene.app());
+    try PageScene.expectAssetPage(assets_harness, 0, "assets", "main.html");
+    try PageScene.expectAssetPage(assets_harness, 1, "assets", "main.html");
+}
+
+test "scene windows refuse main WebView pages they cannot load" {
+    const Case = struct {
+        url: []const u8,
+        source: platform.WebViewSource = platform.WebViewSource.assets(.{ .root_path = "assets", .entry = "main.html" }),
+        expected: anyerror,
+    };
+    const cases = [_]Case{
+        // An inline app source has no pages to resolve against.
+        .{ .url = "zero://app/palette.html", .source = platform.WebViewSource.html("<p>app</p>"), .expected = error.MissingAppPages },
+        .{ .url = "zero://app/../palette.html", .expected = error.InvalidWebViewUrl },
+        .{ .url = "zero://app/palette.html?mode=compact", .expected = error.InvalidWebViewUrl },
+        .{ .url = "zero://inline/palette", .expected = error.InvalidWebViewUrl },
+        // An outside page passes the navigation policy like a child WebView.
+        .{ .url = "https://elsewhere.example/", .expected = error.NavigationDenied },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |startup| {
+            const h = try PageScene.harness();
+            defer h.destroy(std.testing.allocator);
+            const views = [_]app_manifest.ShellView{.{ .label = "main", .kind = .webview, .url = case.url, .fill = true }};
+            const windows = [_]app_manifest.ShellWindow{
+                .{ .label = "main", .width = 800, .height = 600, .views = if (startup) &views else PageScene.view("zero://inline") },
+                .{ .label = "second", .width = 320, .height = 240, .views = &views },
+            };
+            var scene: PageScene = .{ .source = case.source, .windows = &windows };
+            try std.testing.expectError(case.expected, h.start(scene.app()));
+        }
+    }
 }
 
 test "runtime relayouts shell views attached to startup window" {

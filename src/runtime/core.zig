@@ -590,6 +590,7 @@ pub const Runtime = struct {
             if (window.source_storage) |storage| self.owned_allocator.destroy(storage);
             window.source_storage = null;
             window.source = null;
+            window.app_page = null;
         }
         for (self.shell_layouts[0..self.shell_layout_count]) |layout| self.owned_allocator.destroy(layout);
         self.shell_layout_count = 0;

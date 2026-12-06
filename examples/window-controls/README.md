@@ -6,6 +6,8 @@ Three chromeless windows draw their own title bars on Windows and macOS. Their W
 - **palette** uses `close_policy = "hide"`: its Close hides it and keeps its page, and main's Show palette brings it back.
 - **quitter** is not resizable, so its Maximize reports `WindowNotResizable`, and its Close really closes it.
 
+Each window loads its own page: the scene's `main` view of each window names it (`zero://app/main.html`, `palette.html`, `quitter.html`), so each page shows and controls its own window.
+
 Each page shows `Maximized: true|false` from the window list and the `window:state` event, so the button follows caption double-clicks and keyboard shortcuts as well as its own clicks.
 
 On Windows a chromeless window hands its top frame to the page, so the harness also checks that the window still resizes from the top edge and both top corners, above the page's buttons too, and that a top-edge double-click maximizes it vertically.
