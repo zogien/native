@@ -3,7 +3,7 @@ const std = @import("std");
 const security = @import("../security/root.zig");
 const bridge = @import("../bridge/root.zig");
 pub const Policy = *const fn ([]const u8, []u8) usize;
-pub const Family = enum(u8) { none, command, window, view, webview, platform, dialog, os, clipboard, credentials };
+pub const Family = enum(u8) { none, command, window, view, webview, platform, dialog, os, clipboard, credentials, updates };
 pub const Verb = enum(u8) {
     unknown,
     command_invoke,
@@ -44,6 +44,18 @@ pub const Verb = enum(u8) {
     clipboard_writeText,
     clipboard_read,
     clipboard_write,
+    window_minimize,
+    window_maximize,
+    window_unmaximize,
+    window_requestClose,
+    updates_status,
+    updates_check,
+    updates_download,
+    updates_cancel,
+    updates_discard,
+    updates_notes,
+    updates_restart,
+    updates_channel,
 };
 pub const Program = struct {
     bytes: [512]u8 = @splat(0xa5),
@@ -91,7 +103,7 @@ fn run(policy: Policy, input: []const u8) Program {
     result.len = policy(input, &result.bytes);
     if (result.len < 16 or result.len > result.bytes.len or result.word(0) != 1 or result.word(4) != input[2]) @panic("invalid compiled builtin coordination program");
     if (input[2] == 0) {
-        if (result.bytes[8] > 9 or result.bytes[9] > 38 or result.bytes[10] > 3 or result.bytes[11] != 0 or result.len != 16 + result.short(12) + result.short(14)) @panic("invalid compiled builtin route");
+        if (result.bytes[8] >= std.meta.fields(Family).len or result.bytes[9] >= std.meta.fields(Verb).len or result.bytes[10] > 3 or result.bytes[11] != 0 or result.len != 16 + result.short(12) + result.short(14)) @panic("invalid compiled builtin route");
     } else {
         if (result.bytes[9] != 0 or result.bytes[10] != 0 or result.bytes[11] != 0 or result.len != 16 + result.word(12)) @panic("invalid compiled builtin result");
         if (input[2] == 1 and result.bytes[8] != @intFromEnum(bridge.ErrorCode.invalid_request) and result.bytes[8] != @intFromEnum(bridge.ErrorCode.internal_error)) @panic("invalid compiled builtin error code");

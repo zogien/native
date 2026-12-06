@@ -126,6 +126,7 @@ pub const PermissionKind = enum {
     view,
     dialog,
     credentials,
+    updates,
     custom,
 };
 
@@ -143,6 +144,7 @@ pub const Permission = union(PermissionKind) {
     view: void,
     dialog: void,
     credentials: void,
+    updates: void,
     custom: []const u8,
 
     pub fn kind(self: Permission) PermissionKind {

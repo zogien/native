@@ -1701,6 +1701,7 @@ fn parsePermission(value: []const u8) app_manifest.Permission {
     if (std.mem.eql(u8, value, "view")) return .view;
     if (std.mem.eql(u8, value, "dialog")) return .dialog;
     if (std.mem.eql(u8, value, "credentials")) return .credentials;
+    if (std.mem.eql(u8, value, "updates")) return .updates;
     return .{ .custom = value };
 }
 

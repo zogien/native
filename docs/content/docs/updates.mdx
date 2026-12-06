@@ -225,6 +225,45 @@ app.check-for-updates
 
 The runtime consumes this command as a host action. Do not map it through a TypeScript core's `commandMsg` or a Zig app's `on_command`.
 
+## Using the updater from a WebView
+
+Use app-driven updates (`"mode": "app"` on macOS), grant `updates`, and allow the commands your page uses from its origin. For example, these manifest entries let a bundled page read status, check for a release, download it, and request installation and relaunch.
+
+```json
+{
+  "permissions": ["updates"],
+  "bridge": {
+    "commands": [
+      { "name": "native-sdk.updates.status", "permissions": ["updates"], "origins": ["zero://app"] },
+      { "name": "native-sdk.updates.check", "permissions": ["updates"], "origins": ["zero://app"] },
+      { "name": "native-sdk.updates.download", "permissions": ["updates"], "origins": ["zero://app"] },
+      { "name": "native-sdk.updates.restart", "permissions": ["updates"], "origins": ["zero://app"] }
+    ]
+  }
+}
+```
+
+Generated TypeScript apps read these rules from the manifest. Zig apps using the shared runner can pass `.builtin_bridge = runner.manifestBridgePolicy()` to `runWithOptions`.
+
+```js
+const updates = window.zero.updates;
+function render(status) {
+  progress.textContent = status.state === "downloading"
+    ? `${status.percent}%`
+    : status.state;
+  downloadButton.disabled = status.state !== "available";
+  restartButton.disabled = status.state !== "ready";
+}
+
+const unsubscribe = updates.onStatus(render);
+render(await updates.status());
+checkButton.onclick = () => updates.check();
+downloadButton.onclick = () => updates.download();
+restartButton.onclick = () => updates.restart();
+```
+
+`status()` and `onStatus` expose the same complete snapshot. It includes `state`, `installed`, a boolean `downgrade`, and any available `channel`, `version`, `size`, `received`, `percent`, `reason`, `error`, `authorization`, and `lastUpdated` fields. Byte counts and percentages are numbers. A busy page may receive only the latest snapshot. Call `unsubscribe()` when removing the UI. To expose release notes, cancellation, staged-release removal, or channel selection, allow the matching `notes`, `cancel`, `discard`, or `channel` command and use `notes()`, `cancel()`, `discard()`, or `setChannel(name)`.
+
 ## Drive updates from the app
 
 On Windows and Linux, and on macOS with `"mode": "app"`, the app controls the update UI. On protected macOS installs, an explicit restart request can show the system administrator prompt. The app sends requests and follows a channel; what to show, when to download, and when to restart are the app's decisions.

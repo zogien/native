@@ -225,6 +225,8 @@ extern fn native_sdk_appkit_create_window(host: *AppKitHost, window_id: u64, win
 extern fn native_sdk_appkit_set_window_content_min_size(host: *AppKitHost, window_id: u64, min_width: f64, min_height: f64) c_int;
 extern fn native_sdk_appkit_focus_window(host: *AppKitHost, window_id: u64) c_int;
 extern fn native_sdk_appkit_close_window(host: *AppKitHost, window_id: u64) c_int;
+extern fn native_sdk_appkit_set_window_zoomed(host: *AppKitHost, window_id: u64, zoomed: c_int) c_int;
+extern fn native_sdk_appkit_request_close_window(host: *AppKitHost, window_id: u64) c_int;
 extern fn native_sdk_appkit_minimize_window(host: *AppKitHost, window_id: u64) c_int;
 extern fn native_sdk_appkit_hide_window(host: *AppKitHost, window_id: u64) c_int;
 extern fn native_sdk_appkit_show_window(host: *AppKitHost, window_id: u64) c_int;
@@ -834,6 +836,9 @@ pub const MacPlatform = struct {
                 .create_window_fn = createWindow,
                 .focus_window_fn = focusWindow,
                 .close_window_fn = closeWindow,
+                .maximize_window_fn = maximizeWindow,
+                .unmaximize_window_fn = unmaximizeWindow,
+                .request_close_window_fn = requestCloseWindow,
                 .minimize_window_fn = minimizeWindow,
                 .hide_window_fn = hideWindow,
                 .show_window_fn = showWindow,
@@ -1685,6 +1690,30 @@ fn focusWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!
 fn closeWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!void {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
     if (native_sdk_appkit_close_window(self.host, window_id) == 0) return error.CloseFailed;
+}
+
+fn setWindowZoomed(context: ?*anyopaque, window_id: platform_mod.WindowId, zoomed: bool) anyerror!void {
+    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    return switch (native_sdk_appkit_set_window_zoomed(self.host, window_id, @intFromBool(zoomed))) {
+        1 => {},
+        0 => error.WindowNotFound,
+        -1 => error.WindowNotResizable,
+        -2 => error.WindowHidden,
+        else => error.Unexpected,
+    };
+}
+
+fn maximizeWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!void {
+    try setWindowZoomed(context, window_id, true);
+}
+
+fn unmaximizeWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!void {
+    try setWindowZoomed(context, window_id, false);
+}
+
+fn requestCloseWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!void {
+    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    if (native_sdk_appkit_request_close_window(self.host, window_id) == 0) return error.WindowNotFound;
 }
 
 fn minimizeWindow(context: ?*anyopaque, window_id: platform_mod.WindowId) anyerror!void {

@@ -1,4 +1,5 @@
 const builtin_coordination = @import("builtin_coordination_policy.zig");
+const updates = @import("updates_bridge.zig");
 const authorization = @import("authorization_policy.zig");
 const std = @import("std");
 const geometry = @import("geometry");
@@ -93,13 +94,17 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
             return bridge.writeSuccessResponse(response_buffer, request.id, result);
         }
 
-        fn dispatchCompiledWindowBridgeCommand(self: *Runtime, request: bridge.Request, result_buffer: []u8, response_buffer: []u8) []const u8 {
+        fn dispatchCompiledWindowBridgeCommand(self: *Runtime, request: bridge.Request, source_window_id: platform.WindowId, result_buffer: []u8, response_buffer: []u8) []const u8 {
             const plan = builtin_coordination.route(self.builtin_coordination_policy.?, .window, request.command);
             const result = switch (plan.verb()) {
                 .window_list => Self.writeWindowListJson(self, result_buffer) catch return Self.writeCompiledBuiltinError(self, request.id, error.BuiltinWindowListFailed, response_buffer),
                 .window_create => Self.createWindowFromJson(self, request.payload, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
-                .window_focus => Self.focusWindowFromJson(self, request.payload, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
-                .window_close => Self.closeWindowFromJson(self, request.payload, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
+                .window_focus => Self.focusWindowFromJson(self, request.payload, source_window_id, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
+                .window_minimize => Self.controlWindowFromJson(self, request.payload, source_window_id, result_buffer, Runtime.minimizeWindow) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
+                .window_maximize => Self.controlWindowFromJson(self, request.payload, source_window_id, result_buffer, Runtime.maximizeWindow) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
+                .window_unmaximize => Self.controlWindowFromJson(self, request.payload, source_window_id, result_buffer, Runtime.unmaximizeWindow) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
+                .window_requestClose => Self.controlWindowFromJson(self, request.payload, source_window_id, result_buffer, Runtime.requestCloseWindow) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
+                .window_close => Self.closeWindowFromJson(self, request.payload, source_window_id, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
                 else => return bridge.writeErrorResponse(response_buffer, request.id, .unknown_command, plan.unknownMessage()),
             };
             return bridge.writeSuccessResponse(response_buffer, request.id, result);
@@ -283,6 +288,10 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
         }
 
         pub fn allowsBuiltinBridgeCommand(self: *Runtime, command: []const u8, origin: []const u8, js_permission: ?[]const u8) bool {
+            if (std.mem.startsWith(u8, command, updates.prefix)) {
+                const grants = if (self.options.security.permissions.len > 0) self.options.security.permissions else self.options.builtin_bridge.permissions;
+                if (!authorization.hasPermission(self.authorization_policy, grants, security.permission_updates)) return false;
+            }
             if (self.authorization_policy) |compiled| return authorization.builtinAllows(compiled, self.options.builtin_bridge, self.options.security, self.options.js_window_api, command, origin, js_permission);
             var policy = self.options.builtin_bridge;
             if (self.options.security.permissions.len > 0) policy.permissions = self.options.security.permissions;
@@ -315,16 +324,34 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
             return bridge.writeSuccessResponse(response_buffer, request.id, result);
         }
 
-        pub fn dispatchWindowBridgeCommand(self: *Runtime, request: bridge.Request, result_buffer: []u8, response_buffer: []u8) []const u8 {
-            if (self.builtin_coordination_policy != null) return Self.dispatchCompiledWindowBridgeCommand(self, request, result_buffer, response_buffer);
+        pub fn dispatchUpdatesBridgeCommand(self: *Runtime, request: bridge.Request, result: []u8, response: []u8, quit: *bool) []const u8 {
+            const verb = if (self.builtin_coordination_policy) |policy|
+                builtin_coordination.route(policy, .updates, request.command).verb()
+            else
+                updates.verbForCommand(request.command);
+            const reply = updates.dispatch(verb, request, result, response);
+            quit.* = reply.quit;
+            return reply.bytes;
+        }
+
+        pub fn dispatchWindowBridgeCommand(self: *Runtime, request: bridge.Request, source_window_id: platform.WindowId, result_buffer: []u8, response_buffer: []u8) []const u8 {
+            if (self.builtin_coordination_policy != null) return Self.dispatchCompiledWindowBridgeCommand(self, request, source_window_id, result_buffer, response_buffer);
             const result = if (std.mem.eql(u8, request.command, "native-sdk.window.list"))
                 Self.writeWindowListJson(self, result_buffer) catch return bridge.writeErrorResponse(response_buffer, request.id, .internal_error, "Failed to list windows")
             else if (std.mem.eql(u8, request.command, "native-sdk.window.create"))
                 Self.createWindowFromJson(self, request.payload, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
             else if (std.mem.eql(u8, request.command, "native-sdk.window.focus"))
-                Self.focusWindowFromJson(self, request.payload, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
+                Self.focusWindowFromJson(self, request.payload, source_window_id, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
+            else if (std.mem.eql(u8, request.command, "native-sdk.window.minimize"))
+                Self.controlWindowFromJson(self, request.payload, source_window_id, result_buffer, Runtime.minimizeWindow) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
+            else if (std.mem.eql(u8, request.command, "native-sdk.window.maximize"))
+                Self.controlWindowFromJson(self, request.payload, source_window_id, result_buffer, Runtime.maximizeWindow) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
+            else if (std.mem.eql(u8, request.command, "native-sdk.window.unmaximize"))
+                Self.controlWindowFromJson(self, request.payload, source_window_id, result_buffer, Runtime.unmaximizeWindow) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
+            else if (std.mem.eql(u8, request.command, "native-sdk.window.requestClose"))
+                Self.controlWindowFromJson(self, request.payload, source_window_id, result_buffer, Runtime.requestCloseWindow) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
             else if (std.mem.eql(u8, request.command, "native-sdk.window.close"))
-                Self.closeWindowFromJson(self, request.payload, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
+                Self.closeWindowFromJson(self, request.payload, source_window_id, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
             else
                 return bridge.writeErrorResponse(response_buffer, request.id, .unknown_command, "Unknown window command");
             return bridge.writeSuccessResponse(response_buffer, request.id, result);
@@ -779,17 +806,21 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
             return result;
         }
 
-        pub fn focusWindowFromJson(self: *Runtime, payload: []const u8, output: []u8) ![]const u8 {
+        pub fn focusWindowFromJson(self: *Runtime, payload: []const u8, source_window_id: platform.WindowId, output: []u8) ![]const u8 {
+            return Self.controlWindowFromJson(self, payload, source_window_id, output, Runtime.focusWindow);
+        }
+
+        fn controlWindowFromJson(self: *Runtime, payload: []const u8, source_window_id: platform.WindowId, output: []u8, comptime action: anytype) ![]const u8 {
             var storage = json.StringStorage.init(output);
-            const window_id = try Self.resolveWindowSelector(self, payload, &storage);
-            try self.focusWindow(window_id);
+            const window_id = try Self.resolveWindowSelector(self, payload, source_window_id, &storage);
+            try action(self, window_id);
             const index = WindowViewMethods.findWindowIndexById(self, window_id) orelse return error.WindowNotFound;
             return writeWindowJson(self.windows[index].info, output);
         }
 
-        pub fn closeWindowFromJson(self: *Runtime, payload: []const u8, output: []u8) ![]const u8 {
+        pub fn closeWindowFromJson(self: *Runtime, payload: []const u8, source_window_id: platform.WindowId, output: []u8) ![]const u8 {
             var storage = json.StringStorage.init(output);
-            const window_id = try Self.resolveWindowSelector(self, payload, &storage);
+            const window_id = try Self.resolveWindowSelector(self, payload, source_window_id, &storage);
             const index = WindowViewMethods.findWindowIndexById(self, window_id) orelse return error.WindowNotFound;
             try self.closeWindow(window_id);
             // The response serializes the TABLE state after the close,
@@ -803,13 +834,14 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
             return writeWindowJson(self.windows[index].info, output);
         }
 
-        pub fn resolveWindowSelector(self: *Runtime, payload: []const u8, storage: *json.StringStorage) !platform.WindowId {
+        pub fn resolveWindowSelector(self: *Runtime, payload: []const u8, source_window_id: platform.WindowId, storage: *json.StringStorage) !platform.WindowId {
             if (jsonIntegerField(payload, "id")) |id| return id;
             if (jsonStringField(payload, "label", storage)) |label| {
                 const index = WindowViewMethods.findWindowIndexByLabel(self, label) orelse return error.WindowNotFound;
                 return self.windows[index].info.id;
             }
-            return error.WindowNotFound;
+            if (json.fieldValue(payload, "id") != null or json.fieldValue(payload, "label") != null) return error.WindowNotFound;
+            return source_window_id;
         }
 
         pub fn writeWindowListJson(self: *Runtime, output: []u8) ![]const u8 {

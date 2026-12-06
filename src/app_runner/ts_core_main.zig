@@ -149,7 +149,7 @@ const CompiledAppView = if (dev or ts_view.enabled)
 else
     native_sdk.canvas.CompiledMarkupImports(core.Model, core.Msg, "app.native", &app_markup_sources);
 
-const app_permissions = manifestStringList(manifest, "permissions");
+const app_permissions = runner.manifestStringList(manifest, "permissions");
 const allowed_origins = manifestAllowedOrigins();
 /// A migration may explicitly request its former short-name data directory.
 /// The launcher supplies and grants that directory through the same owned
@@ -443,6 +443,7 @@ pub fn main(init: std.process.Init) !void {
         .icon_path = "assets/icon.png",
         .default_frame = comptime defaultFrame(),
         .restore_state = comptime startupRestoreState(),
+        .builtin_bridge = runner.manifestBridgePolicy(),
         .js_window_api = false,
         .security = .{
             .permissions = app_permissions,
@@ -605,21 +606,9 @@ fn envMsgsLen() usize {
     }
 }
 
-fn manifestStringList(comptime m: anytype, comptime field: []const u8) []const []const u8 {
-    comptime {
-        if (!@hasField(@TypeOf(m), field)) return &.{};
-        var out: []const []const u8 = &.{};
-        for (@field(m, field)) |entry| {
-            const name: []const u8 = entry;
-            out = out ++ &[_][]const u8{name};
-        }
-        return out;
-    }
-}
-
 fn manifestDeclaresPersist() bool {
     comptime {
-        for (manifestStringList(manifest, "capabilities")) |capability| {
+        for (runner.manifestStringList(manifest, "capabilities")) |capability| {
             if (std.mem.eql(u8, capability, "persist")) {
                 if (!@hasField(@TypeOf(manifest), "persist")) {
                     @compileError("app.zon declares the persist capability but has no .persist = .{ .version, .restore = .{ .ok, .none, .err } } configuration");
@@ -685,6 +674,6 @@ fn manifestAllowedOrigins() []const []const u8 {
     comptime {
         if (!@hasField(@TypeOf(manifest), "security")) return &.{};
         if (!@hasField(@TypeOf(manifest.security), "navigation")) return &.{};
-        return manifestStringList(manifest.security.navigation, "allowed_origins");
+        return runner.manifestStringList(manifest.security.navigation, "allowed_origins");
     }
 }
