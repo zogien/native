@@ -248,7 +248,7 @@ try {
  # A window the system cannot maximize refuses explicitly.
  Focus-Window $quitter
  Click-Control $quitter 'Maximize'
- Wait-Control $quitter 'Error: WindowNotResizable'
+ Wait-Control $quitter 'Error: Window is not resizable'
  if([WindowDragNative]::IsZoomed($quitter)){throw 'non-resizable window was maximized'}
  Pass @{test='maximize-refuses-fixed-window'}
 
