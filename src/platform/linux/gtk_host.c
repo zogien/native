@@ -4679,6 +4679,38 @@ int native_sdk_gtk_minimize_window(native_sdk_gtk_host_t *host, uint64_t window_
     return 1;
 }
 
+/* The caption verbs a page- or app-drawn title bar needs, with the
+ * Windows host's answers: 1 done (or already in that state), 0 no such
+ * window, -1 not resizable (the system does not maximize it either),
+ * -2 not on screen. The resulting state arrives the way a caption
+ * double-click's does, through notify::maximized and its frame event. */
+int native_sdk_gtk_maximize_window(native_sdk_gtk_host_t *host, uint64_t window_id) {
+    native_sdk_gtk_window_t *win = native_sdk_find_window(host, window_id);
+    if (!win || !win->gtk_window) return 0;
+    if (!gtk_window_get_resizable(win->gtk_window)) return -1;
+    if (!gtk_widget_get_visible(GTK_WIDGET(win->gtk_window))) return -2;
+    gtk_window_maximize(win->gtk_window);
+    return 1;
+}
+
+int native_sdk_gtk_unmaximize_window(native_sdk_gtk_host_t *host, uint64_t window_id) {
+    native_sdk_gtk_window_t *win = native_sdk_find_window(host, window_id);
+    if (!win || !win->gtk_window) return 0;
+    if (!gtk_window_is_maximized(win->gtk_window)) return 1;
+    if (!gtk_widget_get_visible(GTK_WIDGET(win->gtk_window))) return -2;
+    gtk_window_unmaximize(win->gtk_window);
+    return 1;
+}
+
+/* Close as the window manager's close button does: gtk_window_close
+ * emits close-request, so the same on_close_request path runs. */
+int native_sdk_gtk_request_close_window(native_sdk_gtk_host_t *host, uint64_t window_id) {
+    native_sdk_gtk_window_t *win = native_sdk_find_window(host, window_id);
+    if (!win || !win->gtk_window) return 0;
+    gtk_window_close(win->gtk_window);
+    return 1;
+}
+
 int native_sdk_gtk_create_view(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, int kind, const char *parent, size_t parent_len, double x, double y, double width, double height, int layer, int visible, int enabled, const char *role, size_t role_len, const char *accessibility_label, size_t accessibility_label_len, const char *text, size_t text_len, const char *command, size_t command_len) {
     native_sdk_gtk_window_t *win = native_sdk_find_window(host, window_id);
     if (!win || !win->stack_root || label_len == 0 || !native_sdk_valid_native_view_frame(x, y, width, height)) return 0;
