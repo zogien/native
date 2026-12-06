@@ -596,26 +596,99 @@ export interface NativeSdkSetCredentialOptions extends NativeSdkCredentialKey {
   secret: string;
 }
 
+/** Detail of the `window:state` event, sent whenever a window's maximized state changes. */
+export interface NativeSdkWindowStateDetail {
+  windowId: number;
+  maximized: boolean;
+}
+
+export type NativeSdkUpdateState =
+  | "unsupported"
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "ready"
+  | "error";
+
+/** One complete updater snapshot, as `updates.status()` and `updates.onStatus` deliver it. */
+export interface NativeSdkUpdateStatus {
+  state: NativeSdkUpdateState;
+  installed?: string;
+  channel?: string;
+  /** The available release is older than the installed one (a signed downgrade). */
+  downgrade: boolean;
+  version?: string;
+  size?: number;
+  received?: number;
+  percent?: number;
+  /** Why updates are unsupported, for example `not_installed` or `platform`. */
+  reason?: string;
+  /** The failure behind `state: "error"`, for example `network`. */
+  error?: string;
+  authorization?: string;
+  /** `"<from> <to>"` on the first launch after an update. */
+  lastUpdated?: string;
+}
+
 export interface NativeSdkApi {
   invoke<T = NativeSdkJson>(command: string, payload?: NativeSdkJson): Promise<T>;
   on(name: "shortcut", callback: (detail: NativeSdkShortcutDetail) => void): () => void;
   on(name: "app:activate" | "app:deactivate", callback: (detail: NativeSdkAppLifecycleDetail) => void): () => void;
   on(name: "drop:files", callback: (detail: NativeSdkFileDropDetail) => void): () => void;
+  on(name: "window:state", callback: (detail: NativeSdkWindowStateDetail) => void): () => void;
+  /** The raw status text; `updates.onStatus` delivers it parsed. */
+  on(name: "updates:status", callback: (detail: string) => void): () => void;
   on<T = NativeSdkJson>(name: string, callback: (detail: T) => void): () => void;
   off(name: "shortcut", callback: (detail: NativeSdkShortcutDetail) => void): void;
   off(name: "app:activate" | "app:deactivate", callback: (detail: NativeSdkAppLifecycleDetail) => void): void;
   off(name: "drop:files", callback: (detail: NativeSdkFileDropDetail) => void): void;
+  off(name: "window:state", callback: (detail: NativeSdkWindowStateDetail) => void): void;
+  off(name: "updates:status", callback: (detail: string) => void): void;
   off<T = NativeSdkJson>(name: string, callback: (detail: T) => void): void;
   /** Dispatch an app command through the runtime command path. */
   commands: {
     invoke(command: string | NativeSdkCommandSelector): Promise<NativeSdkCommandEvent>;
     list(): Promise<NativeSdkCommandInfo[]>;
   };
+  /**
+   * Window commands. Methods that take a selector act on the window whose
+   * page called them when it is omitted; pass a window ID or label to select
+   * another window. Each resolves to the selected window's record.
+   */
   windows: {
     create(options?: NativeSdkCreateWindowOptions): Promise<NativeSdkWindowInfo>;
     list(): Promise<NativeSdkWindowInfo[]>;
-    focus(value: number | string): Promise<NativeSdkWindowInfo>;
-    close(value: number | string): Promise<NativeSdkWindowInfo>;
+    focus(value?: number | string): Promise<NativeSdkWindowInfo>;
+    minimize(value?: number | string): Promise<NativeSdkWindowInfo>;
+    /** Rejects with `WindowNotResizable` or `WindowHidden` when the window cannot maximize. */
+    maximize(value?: number | string): Promise<NativeSdkWindowInfo>;
+    unmaximize(value?: number | string): Promise<NativeSdkWindowInfo>;
+    /** Closes the window the way its system close button does, so its `close_policy` applies. */
+    requestClose(value?: number | string): Promise<NativeSdkWindowInfo>;
+    /** Closes the window unconditionally, ignoring its `close_policy`. */
+    close(value?: number | string): Promise<NativeSdkWindowInfo>;
+  };
+  /**
+   * The app-driven updater. Each command must be allowed for the page's origin
+   * in `bridge.commands` and needs the `updates` permission. A refused request
+   * rejects with code `handler_failed` and the updater's reason as its message,
+   * for example `busy`, `unsupported` or `not_ready`.
+   */
+  updates: {
+    status(): Promise<NativeSdkUpdateStatus>;
+    check(): Promise<null>;
+    download(): Promise<null>;
+    cancel(): Promise<null>;
+    discard(): Promise<null>;
+    /** Plain-text release notes of the available or staged release. */
+    notes(): Promise<string>;
+    /** Installs the staged release and relaunches; the app quits after replying. */
+    restart(): Promise<null>;
+    setChannel(name: string): Promise<null>;
+    /** Receives each new status snapshot; a busy page may see only the latest. Returns an unsubscribe function. */
+    onStatus(callback: (status: NativeSdkUpdateStatus) => void): () => void;
   };
   /** Manage the named native WebViews layered inside the calling native window. */
   webviews: {
