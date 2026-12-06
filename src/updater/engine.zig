@@ -553,7 +553,7 @@ pub fn attach(sink: Sink) error{TooManyChannels}!void {
     slot.* = sink;
     const status = renderLocked(&status_buffer);
     engine.mutex.unlock();
-    if (sink.post(sink.context, status) == .closed) detach(sink);
+    if (sink.post(sink.context, status) == .closed) removeSink(sink);
 }
 
 /// Called as the app quits normally. A ready release that no `restart`
@@ -737,7 +737,7 @@ fn postStatusTo(targets: [max_sinks]bool) [max_sinks]bool {
         switch (sink.post(sink.context, status)) {
             .delivered => {},
             .dropped => drop.* = true,
-            .closed => detach(sink),
+            .closed => removeSink(sink),
         }
     }
     return dropped;
@@ -758,7 +758,14 @@ fn postFinalStatus() void {
     }
 }
 
-fn detach(sink: Sink) void {
+/// Wait for any in-flight callback before releasing its context.
+pub fn detach(sink: Sink) void {
+    post_order.lock();
+    defer post_order.unlock();
+    removeSink(sink);
+}
+
+fn removeSink(sink: Sink) void {
     engine.mutex.lock();
     defer engine.mutex.unlock();
     for (&engine.sinks) |*slot| {
@@ -827,6 +834,11 @@ const SpinMutex = struct {
 // Tests
 
 const Ed25519 = std.crypto.sign.Ed25519;
+
+pub const testing = struct {
+    pub const Backend = FakeBackend;
+    pub const config = testConfig;
+};
 
 const FakeBackend = struct {
     eligibility_reason: ?Unsupported = null,

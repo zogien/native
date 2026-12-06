@@ -1,24 +1,13 @@
-//! Real-window fixture for app-drawn window controls on Windows: three
-//! chromeless windows whose pages draw Minimize, Maximize/Restore, and
-//! Close buttons and route them through the command bridge to
-//! `Runtime.minimizeWindow`, `maximizeWindow`, `unmaximizeWindow`, and
-//! `requestCloseWindow`. `scripts/test-window-controls-windows.ps1`
-//! drives it with real input.
+//! Real-window fixture for page-drawn window controls on Windows and macOS.
 const std = @import("std");
 const sdk = @import("native_sdk");
 const runner = @import("runner");
 pub const panic = std.debug.FullPanic(sdk.debug.capturePanic);
 
 const bridge_origins = [_][]const u8{"zero://app"};
-const command_permission = [_][]const u8{sdk.security.permission_command};
 const window_permission = [_][]const u8{sdk.security.permission_window};
-const app_permissions = [_][]const u8{ sdk.security.permission_command, sdk.security.permission_window };
-const builtin_policies = [_]sdk.BridgeCommandPolicy{
-    .{ .name = "native-sdk.command.invoke", .permissions = &command_permission, .origins = &bridge_origins },
-    .{ .name = "native-sdk.window.list", .permissions = &window_permission, .origins = &bridge_origins },
-};
 // close_policy "hide" on Windows needs a live tray icon to re-show from.
-const tray_items = [_]sdk.TrayMenuItem{.{ .id = 1, .label = "Show palette", .command = "controls.show-palette" }};
+const tray_items = [_]sdk.TrayMenuItem{.{ .id = 1, .label = "Show palette", .command = "show-palette" }};
 
 fn scene(_: *anyopaque) !sdk.ShellConfig {
     return .{ .windows = &.{
@@ -40,32 +29,13 @@ fn start(_: *anyopaque, runtime: *sdk.Runtime) anyerror!void {
 
 fn event(_: *anyopaque, runtime: *sdk.Runtime, incoming: sdk.Event) anyerror!void {
     switch (incoming) {
-        .command => |command| try handleCommand(runtime, command),
+        .command => |command| if (std.mem.eql(u8, command.name, "show-palette"))
+            try runtime.showWindow(windowIdByLabel(runtime, "palette") orelse return),
         // Only user closes arrive here: the app's own closeWindow never
         // reports back. The main page shows which window it was.
         .window_closed => |closed| try notify(runtime, windowIdByLabel(runtime, "main") orelse return, "fixture:closed", "label", closed.label),
         else => {},
     }
-}
-
-fn handleCommand(runtime: *sdk.Runtime, command: sdk.CommandEvent) !void {
-    const window_id = command.window_id;
-    const name = command.name;
-    const result = if (std.mem.eql(u8, name, "controls.minimize"))
-        runtime.minimizeWindow(window_id)
-    else if (std.mem.eql(u8, name, "controls.maximize"))
-        runtime.maximizeWindow(window_id)
-    else if (std.mem.eql(u8, name, "controls.restore"))
-        runtime.unmaximizeWindow(window_id)
-    else if (std.mem.eql(u8, name, "controls.close"))
-        runtime.requestCloseWindow(window_id)
-    else if (std.mem.eql(u8, name, "controls.show-palette"))
-        runtime.showWindow(windowIdByLabel(runtime, "palette") orelse return)
-    else
-        return;
-    // A refusal is part of the contract under test: show it on the page
-    // that asked instead of failing the bridge call.
-    result catch |err| if (window_id != 0) try notify(runtime, window_id, "fixture:error", "error", @errorName(err));
 }
 
 fn windowIdByLabel(runtime: *sdk.Runtime, label: []const u8) ?sdk.platform.WindowId {
@@ -95,10 +65,10 @@ pub fn main(init: std.process.Init) !void {
         .app_name = "window-controls",
         .window_title = "Window Controls Main",
         .bundle_id = "dev.native_sdk.window_controls",
-        .builtin_bridge = .{ .enabled = true, .commands = &builtin_policies },
+        .builtin_bridge = runner.manifestBridgePolicy(),
         .js_window_api = true,
         .security = .{
-            .permissions = &app_permissions,
+            .permissions = &window_permission,
             .navigation = .{ .allowed_origins = &bridge_origins },
         },
     }, init);

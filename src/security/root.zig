@@ -1,5 +1,6 @@
 const std = @import("std");
 
+pub const permission_updates = "updates";
 pub const permission_window = "window";
 pub const permission_command = "command";
 pub const permission_view = "view";

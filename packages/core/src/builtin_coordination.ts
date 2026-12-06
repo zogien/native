@@ -14,6 +14,7 @@ const NSC_BUILTIN_FAMILIES: nscContracts.Immutable<NscBuiltinFamily[]> = [
   {"prefix": "native-sdk.os.", "permission": 0, "denial": "OS API is not permitted", "unknown": "Unknown OS command"},
   {"prefix": "native-sdk.clipboard.", "permission": 0, "denial": "Clipboard API is not permitted", "unknown": "Unknown clipboard command"},
   {"prefix": "native-sdk.credentials.", "permission": 0, "denial": "Credentials API is not permitted", "unknown": "Unknown credentials command"},
+  {"prefix": "native-sdk.updates.", "permission": 0, "denial": "Updates API is not permitted", "unknown": "Unknown updates command"},
 ];
 const NSC_BUILTIN_VERBS: nscContracts.Immutable<NscBuiltinVerb[]> = [
   {"name": "native-sdk.command.invoke", "family": 1, "operation": 1},
@@ -54,10 +55,24 @@ const NSC_BUILTIN_VERBS: nscContracts.Immutable<NscBuiltinVerb[]> = [
   {"name": "native-sdk.clipboard.writeText", "family": 8, "operation": 36},
   {"name": "native-sdk.clipboard.read", "family": 8, "operation": 37},
   {"name": "native-sdk.clipboard.write", "family": 8, "operation": 38},
+  {"name": "native-sdk.window.minimize", "family": 2, "operation": 39},
+  {"name": "native-sdk.window.maximize", "family": 2, "operation": 40},
+  {"name": "native-sdk.window.unmaximize", "family": 2, "operation": 41},
+  {"name": "native-sdk.window.requestClose", "family": 2, "operation": 42},
+  {"name": "native-sdk.updates.status", "family": 10, "operation": 43},
+  {"name": "native-sdk.updates.check", "family": 10, "operation": 44},
+  {"name": "native-sdk.updates.download", "family": 10, "operation": 45},
+  {"name": "native-sdk.updates.cancel", "family": 10, "operation": 46},
+  {"name": "native-sdk.updates.discard", "family": 10, "operation": 47},
+  {"name": "native-sdk.updates.notes", "family": 10, "operation": 48},
+  {"name": "native-sdk.updates.restart", "family": 10, "operation": 49},
+  {"name": "native-sdk.updates.channel", "family": 10, "operation": 50},
 ];
 const NSC_BUILTIN_ERRORS: nscContracts.Immutable<NscBuiltinError[]> = [
   {"name": "UnsupportedService", "code": 0, "message": "Native service is not available on this platform"},
   {"name": "UnsupportedWindowTransparency", "code": 0, "message": "This backend cannot make window content transparent"},
+  {"name": "WindowNotResizable", "code": 0, "message": "WindowNotResizable"},
+  {"name": "WindowHidden", "code": 0, "message": "WindowHidden"},
   {"name": "WindowNotFound", "code": 0, "message": "Window was not found"},
   {"name": "WindowLimitReached", "code": 0, "message": "Window limit reached"},
   {"name": "DuplicateWindowLabel", "code": 0, "message": "Window id or label already exists"},
@@ -144,7 +159,7 @@ function nscvBuiltinCoordination(request: Uint8Array): Uint8Array {
     data.setUint32(0, 1, true); data.setUint32(4, mode, true); result[8] = denied ? 1 : 0;
     data.setUint32(12, text.length, true); nscBuiltinAppend(result, 16, text); return result;
   }
-  if (request.length < 16 || request[4] !== 0 || request[3]! > (mode === 0 ? 9 : 0))
+  if (request.length < 16 || request[4] !== 0 || request[3]! > (mode === 0 ? NSC_BUILTIN_FAMILIES.length : 0))
     throw new Error("invalid builtin coordination context");
   const input = new DataView(request.buffer, request.byteOffset, request.byteLength);
   const count = input.getUint32(8, true), upper = input.getUint32(12, true);

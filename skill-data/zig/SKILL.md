@@ -7,6 +7,8 @@ description: Zig 0.16 idioms for Native SDK code, indexed by compile error. Load
 
 The Native SDK requires Zig 0.16.0 (`minimum_zig_version` in `build.zig.zon`; the CLI pins the same version and offers a checksum-verified download into `~/.native/toolchains/` when the `zig` on PATH does not match). Training data and older guides teach Zig 0.15 idioms, and 0.16 moved everything that touches the outside world — files, stdout, clocks, sleeping, process spawning, sockets — behind an explicit `std.Io` value, while containers became allocator-per-call. Each section below is headed by the exact compile error the old idiom produces, so search this file by error text.
 
+For a classic Zig App that hosts a system WebView, see [WebView apps](https://native-sdk.dev/docs/zig#webview-apps). The example binds `sdk.Effects(Msg)` in `start`, drains completions on `.effects_wake`, forwards results and native commands to the page, and releases effects in `stop`. It covers single-instance launches, app-driven updates configured by the manifest, and launch at login.
+
 Two rules resolve most failures:
 
 - Operations on the outside world take a `std.Io` first (or right after the receiver). Get one from `init.io` in `main(init: std.process.Init)`, from `std.testing.io` in tests, or from `std.Io.Threaded` in code with no `Init` to thread through.

@@ -715,6 +715,31 @@ fn manifestDeclaresCredentials() bool {
     return false;
 }
 
+/// Built-in bridge rules declared in app.json or app.zon.
+pub fn manifestBridgePolicy() native_sdk.BridgePolicy {
+    return comptime policy: {
+        if (!@hasField(@TypeOf(app_manifest), "bridge") or !@hasField(@TypeOf(app_manifest.bridge), "commands")) break :policy .{};
+        var rules: []const native_sdk.BridgeCommandPolicy = &.{};
+        for (app_manifest.bridge.commands) |command| {
+            rules = rules ++ &[_]native_sdk.BridgeCommandPolicy{.{
+                .name = command.name,
+                .permissions = manifestStringList(command, "permissions"),
+                .origins = manifestStringList(command, "origins"),
+            }};
+        }
+        break :policy .{ .enabled = rules.len > 0, .commands = rules, .permissions = manifestStringList(app_manifest, "permissions") };
+    };
+}
+
+pub fn manifestStringList(comptime value: anytype, comptime field: []const u8) []const []const u8 {
+    comptime {
+        if (!@hasField(@TypeOf(value), field)) return &.{};
+        var strings: []const []const u8 = &.{};
+        for (@field(value, field)) |entry| strings = strings ++ &[_][]const u8{entry};
+        return strings;
+    }
+}
+
 fn manifestSingleInstance() bool {
     return if (comptime @hasField(@TypeOf(app_manifest), "single_instance")) app_manifest.single_instance else false;
 }
