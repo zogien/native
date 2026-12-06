@@ -18,21 +18,22 @@ function strings(result: Uint8Array) {
 }
 test("builtin routing recognizes every family and exact supported verb", () => {
   const groups = [
-    ["command", ["invoke", "list"]], ["window", ["list", "create", "focus", "close"]],
+    ["command", ["invoke", "list"]], ["window", ["list", "create", "focus", "close", "minimize", "maximize", "unmaximize", "requestClose"]],
     ["view", ["create", "list", "update", "setFrame", "setVisible", "focus", "focusNext", "focusPrevious", "close"]],
     ["webview", ["create", "list", "setFrame", "navigate", "setZoom", "setLayer", "close"]],
     ["platform", ["supports"]], ["dialog", ["openFile", "saveFile", "showMessage"]],
     ["os", ["openUrl", "showNotification", "revealPath", "addRecentDocument", "clearRecentDocuments"]],
     ["clipboard", ["readText", "writeText", "read", "write"]], ["credentials", ["set", "get", "delete"]],
+    ["updates", ["status", "check", "download", "cancel", "discard", "notes", "restart", "channel"]],
   ] as const;
   const verbs = new Set<number>();
   for (let i = 0; i < groups.length; i++) for (const verb of groups[i][1]) {
     const value = route(`native-sdk.${groups[i][0]}.${verb}`); assert.equal(value[8], i + 1); assert.ok(value[9] > 0); verbs.add(value[9]);
   }
-  assert.equal(verbs.size, 38);
+  assert.equal(verbs.size, 50);
 });
 test("builtin family admission retains exact byte prefixes and legacy permissions", () => {
-  for (const [value, family, permission] of [["native-sdk.command.",1,1], ["native-sdk.window.",2,2], ["native-sdk.view.",3,3], ["native-sdk.webview.",4,2], ["native-sdk.platform.",5,2], ["native-sdk.dialog.",6,0], ["native-sdk.os.",7,0], ["native-sdk.clipboard.",8,0], ["native-sdk.credentials.",9,0]] as const) {
+  for (const [value, family, permission] of [["native-sdk.command.",1,1], ["native-sdk.window.",2,2], ["native-sdk.view.",3,3], ["native-sdk.webview.",4,2], ["native-sdk.platform.",5,2], ["native-sdk.dialog.",6,0], ["native-sdk.os.",7,0], ["native-sdk.clipboard.",8,0], ["native-sdk.credentials.",9,0], ["native-sdk.updates.",10,0]] as const) {
     const plan = route(value); assert.equal(plan[8], family); assert.equal(plan[9], 0); assert.equal(plan[10], permission);
     assert.equal(route(value + "unknown")[8], family);
     assert.equal(route(value.slice(0,-1))[8], 0);

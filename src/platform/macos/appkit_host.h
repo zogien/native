@@ -507,6 +507,8 @@ int native_sdk_appkit_close_window(native_sdk_appkit_host_t *host, uint64_t wind
 // The real OS minimize verb (NSWindow miniaturize:), for app-drawn
 // window controls on chromeless windows. Returns 0 when the window id
 // is unknown.
+int native_sdk_appkit_set_window_zoomed(native_sdk_appkit_host_t *host, uint64_t window_id, int zoomed);
+int native_sdk_appkit_request_close_window(native_sdk_appkit_host_t *host, uint64_t window_id);
 int native_sdk_appkit_minimize_window(native_sdk_appkit_host_t *host, uint64_t window_id);
 // Order a live window out without closing it. `show_window` is the inverse.
 int native_sdk_appkit_hide_window(native_sdk_appkit_host_t *host, uint64_t window_id);

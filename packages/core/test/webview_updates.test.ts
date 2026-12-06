@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { runInNewContext } from "node:vm";
+
+function bridgeScript(host: string): string {
+  const source = readFileSync(new URL(`../../../src/platform/${host}`, import.meta.url), "utf8");
+  if (host.endsWith(".cpp")) {
+    const marker = 'return LR"ZN(';
+    const start = source.indexOf(marker, source.indexOf("static const wchar_t *nativeSdkBridgeScript() {")) + marker.length;
+    return source.slice(start, source.indexOf(')ZN"', start));
+  }
+  const start = source.lastIndexOf('"(function(){"', source.indexOf("function selector(value)"));
+  const end = source.indexOf('"})();";', start) + '"})();"'.length;
+  return Array.from(source.slice(start, end).matchAll(/"(?:[^"\\]|\\.)*"/g), match => JSON.parse(match[0])).join("");
+}
+
+for (const host of ["macos/appkit_host.m", "macos/cef_host.mm", "linux/gtk_host.c", "windows/webview2_host.cpp"]) {
+  test(`${host} exposes window actions and parses update responses and events`, async () => {
+    const requests = [];
+    const status = "state downloading\ninstalled 1.0.1\nchannel beta\ndowngrade\nversion 1.0.0\nsize 1000\nreceived 350\npercent 35\nlast updated 0.9.0 1.0.1\n";
+    const transport = { postMessage(message) {
+      const request = JSON.parse(message);
+      requests.push(request);
+      window.zero._complete({ id: request.id, ok: true, result: request.command.endsWith(".status") ? status : null });
+    }};
+    const window = { webkit: { messageHandlers: { nativeSdkBridge: transport } }, chrome: { webview: transport }, dispatchEvent() {} };
+    runInNewContext(bridgeScript(host), { window, crypto, CustomEvent });
+    const { updates, windows } = window.zero;
+    const snapshot = await updates.status();
+    assert.deepEqual({ ...snapshot }, { state: "downloading", installed: "1.0.1", channel: "beta", downgrade: true, version: "1.0.0", size: 1000, received: 350, percent: 35, lastUpdated: "0.9.0 1.0.1" });
+    let calls = 0;
+    const unsubscribe = updates.onStatus(value => {
+      calls++;
+      assert.deepEqual(value, snapshot);
+    });
+    window.zero._emit("updates:status", status);
+    unsubscribe();
+    window.zero._emit("updates:status", status);
+    assert.equal(calls, 1);
+    for (const verb of ["check", "download", "cancel", "discard", "notes", "restart"]) {
+      await updates[verb]();
+      assert.equal(requests.at(-1).command, `native-sdk.updates.${verb}`);
+    }
+    await updates.setChannel("beta");
+    assert.deepEqual(requests.at(-1).payload, { channel: "beta" });
+    for (const verb of ["minimize", "maximize", "unmaximize", "requestClose"]) {
+      for (const selector of [1, "palette"]) {
+        await windows[verb](selector);
+        assert.equal(requests.at(-1).command, `native-sdk.window.${verb}`);
+        assert.deepEqual(requests.at(-1).payload, selector === 1 ? { id: 1 } : { label: "palette" });
+      }
+    }
+  });
+}

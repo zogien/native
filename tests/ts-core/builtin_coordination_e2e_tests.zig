@@ -48,6 +48,19 @@ const commands = [_][]const u8{
     "native-sdk.clipboard.writeText",
     "native-sdk.clipboard.read",
     "native-sdk.clipboard.write",
+    "native-sdk.window.minimize",
+    "native-sdk.window.maximize",
+    "native-sdk.window.unmaximize",
+    "native-sdk.window.requestClose",
+    "native-sdk.updates.status",
+    "native-sdk.updates.check",
+    "native-sdk.updates.download",
+    "native-sdk.updates.cancel",
+    "native-sdk.updates.discard",
+    "native-sdk.updates.notes",
+    "native-sdk.updates.restart",
+    "native-sdk.updates.channel",
+    "native-sdk.updates.unknown",
     "custom",
     "native-sdk.view.",
     "native-sdk.webview.unknown",
@@ -60,6 +73,8 @@ test "compiled builtin coordination preserves every native error code and comple
     const errors = [_]anyerror{
         error.UnsupportedService,
         error.UnsupportedWindowTransparency,
+        error.WindowHidden,
+        error.WindowNotResizable,
         error.WindowNotFound,
         error.WindowLimitReached,
         error.DuplicateWindowLabel,
@@ -132,8 +147,8 @@ test "compiled builtin coordination preserves every native error code and comple
 }
 test "compiled builtin coordination preserves family admission and complete legacy permission selection" {
     _ = core.initialModel();
-    const prefixes = [_][]const u8{ "native-sdk.command.", "native-sdk.window.", "native-sdk.view.", "native-sdk.webview.", "native-sdk.platform.", "native-sdk.dialog.", "native-sdk.os.", "native-sdk.clipboard.", "native-sdk.credentials." };
-    const permissions = [_]?[]const u8{ "command", "window", "view", "window", "window", null, null, null, null };
+    const prefixes = [_][]const u8{ "native-sdk.command.", "native-sdk.window.", "native-sdk.view.", "native-sdk.webview.", "native-sdk.platform.", "native-sdk.dialog.", "native-sdk.os.", "native-sdk.clipboard.", "native-sdk.credentials.", "native-sdk.updates." };
+    const permissions = [_]?[]const u8{ "command", "window", "view", "window", "window", null, null, null, null, null };
     for (prefixes, 0..) |prefix, i| {
         const p = policy.route(compiled, .none, prefix);
         try std.testing.expectEqual(@as(u8, @intCast(i + 1)), @intFromEnum(p.family()));
@@ -163,6 +178,7 @@ test "compiled builtin coordination preserves exact long names without transport
 fn invoke(h: anytype, family: policy.Family, request: sdk.bridge.Request, output: []u8, result: []u8) ?[]const u8 {
     const app = sdk.App{ .context = h, .name = "builtin-coordination", .source = sdk.platform.WebViewSource.html("") };
     const message = sdk.platform.BridgeMessage{ .bytes = "", .origin = "zero://inline", .window_id = 1 };
+    var quit = false;
     return switch (family) {
         .none => unreachable,
         .command => methods.dispatchCommandBridgeCommand(&h.runtime, app, request, 1, "main", result, output),
@@ -173,6 +189,7 @@ fn invoke(h: anytype, family: policy.Family, request: sdk.bridge.Request, output
         .dialog => methods.dispatchDialogBridgeCommand(&h.runtime, request, message, result, output),
         .os => methods.dispatchOsBridgeCommand(&h.runtime, request, "zero://inline", result, output),
         .clipboard => methods.dispatchClipboardBridgeCommand(&h.runtime, request, result, output),
+        .updates => methods.dispatchUpdatesBridgeCommand(&h.runtime, request, result, output, &quit),
         .credentials => methods.dispatchCredentialBridgeCommand(&h.runtime, request, result, output),
     };
 }
@@ -285,6 +302,10 @@ test "compiled builtin coordination preserves successful window view and webview
         .{ .family = .platform, .command = "native-sdk.platform.supports", .payload = "{\"feature\":\"native_views\"}" },
         .{ .family = .window, .command = "native-sdk.window.create", .payload = "{\"label\":\"palette\",\"title\":\"Palette\",\"width\":320,\"height\":240}" },
         .{ .family = .window, .command = "native-sdk.window.focus", .payload = "{\"label\":\"palette\"}" },
+        .{ .family = .window, .command = "native-sdk.window.maximize", .payload = "{\"label\":\"palette\"}" },
+        .{ .family = .window, .command = "native-sdk.window.unmaximize", .payload = "{\"label\":\"palette\"}" },
+        .{ .family = .window, .command = "native-sdk.window.minimize", .payload = "{\"label\":\"palette\"}" },
+        .{ .family = .window, .command = "native-sdk.window.requestClose", .payload = "{\"label\":\"palette\"}" },
         .{ .family = .window, .command = "native-sdk.window.list" },
         .{ .family = .view, .command = "native-sdk.view.create", .payload = "{\"label\":\"toolbar\",\"kind\":\"toolbar\",\"frame\":{\"width\":640,\"height\":44},\"text\":\"Tools\"}" },
         .{ .family = .view, .command = "native-sdk.view.update", .payload = "{\"label\":\"toolbar\",\"text\":\"Actions\",\"enabled\":false}" },
@@ -315,5 +336,71 @@ test "compiled builtin coordination preserves successful window view and webview
         try exact(left, right);
         try exact(lr, rr);
         try exact(a.runtime.automationSnapshot("builtin-coordination"), b.runtime.automationSnapshot("builtin-coordination"));
+    }
+}
+
+fn expectUpdate(h: anytype, app: sdk.App, verb: []const u8, payload: []const u8, origin: []const u8, fragment: []const u8) !void {
+    var raw: [512]u8 = undefined;
+    const request = try std.fmt.bufPrint(&raw, "{{\"id\":\"update\",\"command\":\"native-sdk.updates.{s}\",\"payload\":{s}}}", .{ verb, payload });
+    try h.runtime.dispatchPlatformEvent(app, .{ .bridge_message = .{ .bytes = request, .origin = origin, .window_id = 1 } });
+    const bytes = h.null_platform.lastBridgeResponse();
+    if (std.mem.indexOf(u8, bytes, fragment) == null) {
+        std.debug.print("Expected {s} in {s}\n", .{ fragment, bytes });
+        return error.UnexpectedResponse;
+    }
+}
+
+fn verifyReplyBeforeQuit(context: ?*anyopaque) anyerror!void {
+    const host: *sdk.platform.NullPlatform = @ptrCast(@alignCast(context.?));
+    try std.testing.expectEqualStrings("{\"id\":\"update\",\"ok\":true,\"result\":null}", host.lastBridgeResponse());
+    host.quit_request_count += 1;
+}
+
+test "compiled builtin coordination enforces update grants, delivers the latest status and replies before quitting" {
+    _ = core.initialModel();
+    const engine = sdk.updater.engine;
+    defer engine.configure(.{});
+    const Harness = sdk.TestHarness();
+    const origin = "zero://inline";
+    const rules = [_]sdk.BridgeCommandPolicy{
+        .{ .name = "native-sdk.updates.status", .origins = &.{origin} },
+        .{ .name = "native-sdk.updates.channel", .origins = &.{origin} },
+        .{ .name = "native-sdk.updates.restart", .origins = &.{origin} },
+        .{ .name = "native-sdk.updates.future", .origins = &.{origin} },
+    };
+    for ([_]?policy.Policy{ null, compiled }) |route| {
+        for ([_]bool{ false, true }) |restarting| {
+            var backend: engine.testing.Backend = .{ .staged = "1.1.0" };
+            engine.configure(engine.testing.config(&backend, "test"));
+            const h = try Harness.create(std.testing.allocator, .{});
+            defer h.destroy(std.testing.allocator);
+            h.runtime.options.js_window_api = true;
+            h.runtime.options.builtin_bridge = .{ .enabled = true, .commands = &rules };
+            h.runtime.options.security.permissions = &.{"updates"};
+            const app = sdk.App{ .context = h, .name = "updates", .source = sdk.WebViewSource.html(""), .builtin_coordination_policy = route };
+            try h.start(app);
+            try expectUpdate(h, app, "check", "{}", origin, "permission_denied");
+            try expectUpdate(h, app, "status", "{}", "denied", "permission_denied");
+            h.runtime.options.security.permissions = &.{"window"};
+            try expectUpdate(h, app, "status", "{}", origin, "permission_denied");
+            h.runtime.options.security.permissions = &.{"updates"};
+            try expectUpdate(h, app, "future", "{}", origin, "unknown_command");
+            try expectUpdate(h, app, "status", "{}", origin, "\"result\":\"state ready\\ninstalled 1.0.0\\nversion 1.1.0\\n\"");
+            if (restarting) {
+                h.runtime.options.platform.services.quit_app_fn = verifyReplyBeforeQuit;
+                try expectUpdate(h, app, "restart", "{}", origin, "\"result\":null");
+                try std.testing.expectEqual(@as(u32, 1), h.null_platform.quit_request_count);
+                try expectUpdate(h, app, "channel", "{\"channel\":\"stable\"}", origin, "\"code\":\"handler_failed\",\"message\":\"busy\"");
+            } else {
+                try expectUpdate(h, app, "channel", "{\"channel\":\"stable\"}", origin, "\"result\":null");
+                const before = h.null_platform.windowEventCount();
+                try h.runtime.dispatchPlatformEvent(app, .wake);
+                try exact(before + 1, h.null_platform.windowEventCount());
+                try exact(@as([]const u8, "updates:status"), h.null_platform.lastWindowEventName());
+                try exact(@as([]const u8, "\"state idle\\ninstalled 1.0.0\\n\""), h.null_platform.lastWindowEventDetail());
+                try h.runtime.dispatchPlatformEvent(app, .wake);
+                try exact(before + 1, h.null_platform.windowEventCount());
+            }
+        }
     }
 }
