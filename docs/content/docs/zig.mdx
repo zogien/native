@@ -13,13 +13,13 @@ In a classic `sdk.App`, the system WebView owns the HTML and Zig owns the deskto
 <table>
   <thead><tr><th>Capability</th><th>Entry point in a WebView app</th></tr></thead>
   <tbody>
-    <tr><td>Windows and child WebViews</td><td>Built-in <code>native-sdk.window.*</code> and <code>native-sdk.webview.*</code> commands, or Zig window methods such as <code>runtime.focusWindow</code>.</td></tr>
-    <tr><td>File dialogs, clipboard and credentials</td><td>Built-in <code>native-sdk.dialog.*</code>, <code>native-sdk.clipboard.*</code> and <code>native-sdk.credentials.*</code> commands.</td></tr>
-    <tr><td>Open a URL, reveal a file, manage recent documents or show a notification</td><td>Built-in <code>native-sdk.os.*</code> commands or the corresponding runtime methods, such as <code>runtime.showNotification</code>.</td></tr>
+    <tr><td>Windows and child WebViews</td><td>Built-in <code>native-sdk.window.&#42;</code> and <code>native-sdk.webview.&#42;</code> commands, or Zig window methods such as <code>runtime.focusWindow</code>.</td></tr>
+    <tr><td>File dialogs, clipboard and credentials</td><td>Built-in <code>native-sdk.dialog.&#42;</code>, <code>native-sdk.clipboard.&#42;</code> and <code>native-sdk.credentials.&#42;</code> commands.</td></tr>
+    <tr><td>Open a URL, reveal a file, manage recent documents or show a notification</td><td>Built-in <code>native-sdk.os.&#42;</code> commands or the corresponding runtime methods, such as <code>runtime.showNotification</code>.</td></tr>
     <tr><td>Menu, tray and notification actions</td><td>Handle the app-defined action in Zig's <code>.command</code> event. Call <code>runtime.emitWindowEvent</code> for the window that should display it.</td></tr>
     <tr><td>File drops and application activation</td><td>Subscribe on the page to host events such as <code>drop:files</code> and <code>app:activate</code>.</td></tr>
     <tr><td>Second launches</td><td>Effects channel source <code>native-sdk.app.launches</code>, with optional confirmation via the <code>native-sdk.app.launchReply</code> request.</td></tr>
-    <tr><td>Application updates</td><td>Effects requests under <code>native-sdk.updates.*</code> and the <code>native-sdk.updates</code> status channel source.</td></tr>
+    <tr><td>Application updates</td><td>Effects requests under <code>native-sdk.updates.&#42;</code> and the <code>native-sdk.updates</code> status channel source.</td></tr>
     <tr><td>Launch at login</td><td>Effects requests <code>native-sdk.launch-at-login.status</code> (empty payload) and <code>native-sdk.launch-at-login.set</code> (one byte, 1 to enable or 0 to disable). Forward the returned status or error to the page.</td></tr>
   </tbody>
 </table>
