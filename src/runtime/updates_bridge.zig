@@ -89,9 +89,14 @@ pub fn Subscription(comptime Runtime: type) type {
             var detail: [engine.max_status_bytes * 6 + 2]u8 = undefined;
             var writer = std.Io.Writer.fixed(&detail);
             try json.writeString(&writer, bytes);
+            var failure: ?anyerror = null;
             for (runtime.windows[0..runtime.window_count]) |window| {
-                if (window.info.open) try runtime.emitWindowEvent(window.info.id, "updates:status", writer.buffered());
+                if (!window.info.open) continue;
+                runtime.emitWindowEvent(window.info.id, "updates:status", writer.buffered()) catch |err| {
+                    failure = err;
+                };
             }
+            if (failure) |err| return err;
         }
     };
 }

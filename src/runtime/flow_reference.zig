@@ -517,7 +517,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     // channel uses; their completions run before the app
                     // drains its own work.
                     self.adoptDialogResults();
-                    try self.update_status.deliver(self);
+                    self.update_status.deliver(self) catch |err| log(self, "updates.status.emit_failed", @errorName(err), &.{});
                     try dispatchEvent(self, app, .effects_wake);
                 },
                 .files_dropped => |drop| {
