@@ -65,6 +65,8 @@ pub const Metadata = struct {
     file_associations: []const FileAssociationMetadata = &.{},
     url_schemes: []const UrlSchemeMetadata = &.{},
     updates: UpdateMetadata = .{},
+    external_bin: []const raw_manifest.ExternalBin = &.{},
+    resources: []const raw_manifest.Resource = &.{},
     dmg: DmgMetadata = .{},
     installer: InstallerMetadata = .{},
 
@@ -221,6 +223,8 @@ pub const Metadata = struct {
         for (self.updates.public_keys) |value| allocator.free(value);
         if (self.updates.public_keys.len > 0) allocator.free(self.updates.public_keys);
         if (self.updates.mode) |value| allocator.free(value);
+        std.zon.parse.free(allocator, self.external_bin);
+        std.zon.parse.free(allocator, self.resources);
         if (self.dmg.volume_name) |value| allocator.free(value);
         if (self.dmg.background) |value| allocator.free(value);
         for (self.dmg.items) |item| {
@@ -673,6 +677,17 @@ pub fn validateFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) 
             .message = "app manifest theme_accent is invalid - expected a #rrggbb hex color (e.g. \"#df2670\")",
         };
     }
+    if (metadata.external_bin.len != 0 or metadata.resources.len != 0) {
+        const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+        defer dir.close(io);
+        for (std.enums.values(DesktopTarget)) |target| {
+            if (metadata.platforms.len != 0 and !hasPlatform(metadata.platforms, target)) continue;
+            checkPackageFiles(io, dir, metadata, target) catch |err| return .{
+                .ok = false,
+                .message = try std.fmt.allocPrint(allocator, "invalid external_bin or resources for {t} ({t})", .{ target, err }),
+            };
+        }
+    }
     validateIconPaths(metadata.icons) catch return .{ .ok = false, .message = "app manifest icons are invalid" };
     if (try checkIconSources(allocator, io, std.fs.path.dirname(path) orelse ".", metadata.icons)) |icon_message| {
         return .{ .ok = false, .message = icon_message };
@@ -889,6 +904,8 @@ fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
         .file_associations = try convertRawFileAssociations(allocator, raw.file_associations),
         .url_schemes = try convertRawUrlSchemes(allocator, raw.url_schemes),
         .updates = try duplicateRawUpdates(allocator, raw.updates),
+        .external_bin = try duplicateExternalBins(allocator, raw.external_bin),
+        .resources = try duplicateResources(allocator, raw.resources),
         .dmg = try convertRawDmg(allocator, raw.dmg),
         .installer = try convertRawInstaller(allocator, raw.installer),
     };
@@ -914,6 +931,25 @@ fn convertRawInstaller(allocator: std.mem.Allocator, raw: raw_manifest.RawInstal
 fn duplicateStringListAlways(allocator: std.mem.Allocator, values: []const []const u8) ![]const []const u8 {
     const out = try allocator.alloc([]const u8, values.len);
     for (values, 0..) |value, index| out[index] = try allocator.dupe(u8, value);
+    return out;
+}
+
+fn duplicateExternalBins(allocator: std.mem.Allocator, bins: []const raw_manifest.ExternalBin) ![]const raw_manifest.ExternalBin {
+    const out = try allocator.alloc(raw_manifest.ExternalBin, bins.len);
+    for (bins, out) |bin, *entry| entry.* = .{
+        .path = try allocator.dupe(u8, bin.path),
+        .name = try duplicateOptionalString(allocator, bin.name),
+        .entitlements = try duplicateOptionalString(allocator, bin.entitlements),
+    };
+    return out;
+}
+
+fn duplicateResources(allocator: std.mem.Allocator, resources: []const raw_manifest.Resource) ![]const raw_manifest.Resource {
+    const out = try allocator.alloc(raw_manifest.Resource, resources.len);
+    for (resources, out) |resource, *entry| entry.* = .{
+        .path = try allocator.dupe(u8, resource.path),
+        .target = try allocator.dupe(u8, resource.target),
+    };
     return out;
 }
 
@@ -2081,6 +2117,72 @@ fn validateRelativePath(path: []const u8) !void {
         }
     }
     try validatePathSegment(path[segment_start..]);
+}
+
+fn checkPackageSource(io: std.Io, project: std.Io.Dir, path: []const u8, allow_directory: bool) !void {
+    if (path.len == 0 or path[0] == '/' or std.mem.indexOfAny(u8, path, "\\:\x00") != null)
+        return error.ExpectedManifestRelativePath;
+    const stat = project.statFile(io, path, .{}) catch |err| {
+        std.debug.print("error: cannot read manifest source '{s}': {t}\n", .{ path, err });
+        return err;
+    };
+    if (stat.kind != .file and !(allow_directory and stat.kind == .directory)) return error.UnexpectedPackageSourceType;
+}
+
+pub fn validatePackageComponent(name: []const u8, windows: bool) !void {
+    try validatePathSegment(name);
+    if (std.mem.indexOfAny(u8, name, "/\\:\x00") != null) return error.InvalidPackageName;
+    if (windows) {
+        if (std.mem.indexOfAny(u8, name, "<>\"|?*") != null or name[name.len - 1] == '.' or name[name.len - 1] == ' ') return error.InvalidPackageName;
+        const stem = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+        for ([_][]const u8{ "CON", "PRN", "AUX", "NUL" }) |reserved| {
+            if (std.ascii.eqlIgnoreCase(stem, reserved)) return error.InvalidPackageName;
+        }
+        if (stem.len == 4 and (std.ascii.eqlIgnoreCase(stem[0..3], "COM") or std.ascii.eqlIgnoreCase(stem[0..3], "LPT")) and std.ascii.isDigit(stem[3])) return error.InvalidPackageName;
+    }
+    for (name) |c| if (c < 32) return error.InvalidPackageName;
+}
+
+pub const DesktopTarget = enum { macos, linux, windows };
+
+fn hasPlatform(platforms: []const []const u8, target: DesktopTarget) bool {
+    for (platforms) |platform| if (std.mem.eql(u8, platform, @tagName(target))) return true;
+    return false;
+}
+
+fn samePackageName(a: []const u8, b: []const u8, target: DesktopTarget) bool {
+    return if (target == .linux) std.mem.eql(u8, a, b) else std.ascii.eqlIgnoreCase(a, b);
+}
+
+fn matchesExecutable(name: []const u8, app: []const u8, suffix: []const u8, target: DesktopTarget) bool {
+    return name.len == app.len + suffix.len and samePackageName(name[0..app.len], app, target) and
+        samePackageName(name[app.len..], suffix, target);
+}
+
+pub fn checkPackageFiles(io: std.Io, project: std.Io.Dir, metadata: Metadata, target: DesktopTarget) !void {
+    for (metadata.external_bin, 0..) |bin, index| {
+        const name = bin.destination();
+        try validatePackageComponent(name, target == .windows);
+        if (matchesExecutable(name, metadata.name, if (target == .windows) ".exe" else "", target) or
+            matchesExecutable(name, metadata.name, if (target == .windows) "_services.exe" else "_services", target))
+        {
+            std.debug.print("error: external_bin '{s}' conflicts with the app or service executable\n", .{name});
+            return error.PackageNameConflict;
+        }
+        for (metadata.external_bin[0..index]) |other| {
+            if (samePackageName(name, other.destination(), target)) {
+                std.debug.print("error: duplicate external_bin destination '{s}'\n", .{name});
+                return error.PackageNameConflict;
+            }
+        }
+        try checkPackageSource(io, project, bin.path, false);
+        if (target == .macos) if (bin.entitlements) |path| try checkPackageSource(io, project, path, false);
+    }
+    for (metadata.resources) |resource| {
+        var components = std.mem.splitScalar(u8, resource.target, '/');
+        while (components.next()) |component| try validatePackageComponent(component, target == .windows);
+        try checkPackageSource(io, project, resource.path, true);
+    }
 }
 
 pub fn validateDmgSettings(dmg: DmgMetadata) !void {
@@ -4324,4 +4426,45 @@ test "the installer's license and hooks are read relative to the manifest" {
     const folder = (try checkInstallerSources(allocator, io, root, .{ .license = "installer" })).?;
     defer allocator.free(folder);
     try std.testing.expectEqualStrings("app manifest installer license installer is not a file", folder);
+}
+
+test "JSON and ZON retain desktop packaging declarations" {
+    const json =
+        \\{"id":"dev.test","name":"demo","version":"1.0.0","external_bin":[{"path":"tools/rg","entitlements":"rg.plist"}],"resources":[{"path":"data","target":"shared/data"}]}
+    ;
+    const zon = try json_to_zon.convertAlloc(std.testing.allocator, json);
+    defer std.testing.allocator.free(zon);
+    for ([_][]const u8{ json, zon }, [_][]const u8{ "app.json", "app.zon" }) |source, path| {
+        const meta = try parseTextForPath(std.testing.allocator, path, source);
+        defer meta.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("rg", meta.external_bin[0].destination());
+        try std.testing.expectEqualStrings("rg.plist", meta.external_bin[0].entitlements.?);
+        try std.testing.expectEqualStrings("shared/data", meta.resources[0].target);
+    }
+}
+
+test "desktop manifest rejects missing sources, name collisions and unsafe targets" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tool", .data = "binary" });
+    var meta: Metadata = .{ .id = "dev.test", .name = "app", .version = "1.0.0" };
+    for ([_][]const u8{ "app", "app_services", "app.exe", "APP_services.EXE" }, [_]bool{ false, false, true, true }) |name, windows| {
+        meta.external_bin = &.{.{ .path = "tool", .name = name }};
+        try std.testing.expectError(error.PackageNameConflict, checkPackageFiles(io, tmp.dir, meta, if (windows) .windows else .linux));
+    }
+    meta.external_bin = &.{ .{ .path = "tool" }, .{ .path = "tool", .name = "tool" } };
+    try std.testing.expectError(error.PackageNameConflict, checkPackageFiles(io, tmp.dir, meta, .linux));
+    meta.external_bin = &.{.{ .path = "missing" }};
+    try std.testing.expectError(error.FileNotFound, checkPackageFiles(io, tmp.dir, meta, .linux));
+    meta.external_bin = &.{.{ .path = "tool", .entitlements = "missing.plist" }};
+    try std.testing.expectError(error.FileNotFound, checkPackageFiles(io, tmp.dir, meta, .macos));
+    try checkPackageFiles(io, tmp.dir, meta, .windows);
+    meta.external_bin = &.{};
+    for ([_][]const u8{ "../escape", "/absolute", "ok/../escape", "C:/escape", "a\\..\\escape" }) |target| {
+        meta.resources = &.{.{ .path = "tool", .target = target }};
+        if (checkPackageFiles(io, tmp.dir, meta, .windows)) return error.ExpectedInvalidTarget else |_| {}
+    }
+    meta.resources = &.{.{ .path = "absent", .target = "data" }};
+    try std.testing.expectError(error.FileNotFound, checkPackageFiles(io, tmp.dir, meta, .linux));
 }
