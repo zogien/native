@@ -370,4 +370,4 @@ window.zero.on("window:state", ({ maximized }) => {
 });
 ```
 
-Every method fails with `error.WindowNotFound` for an unknown or closed window. The verbs are implemented on Windows; other platforms return `error.UnsupportedService`. Windows and Linux report `maximized`, and so does macOS, where it means zoomed (see [Windows](/docs/windows)), except on the Chromium engine, where it stays `false`.
+Every method fails with `error.WindowNotFound` for an unknown or closed window. The verbs are implemented on Windows and Linux; other platforms return `error.UnsupportedService`. On Linux, maximizing needs a window manager that honors the request, as it does for the system title bar. Windows and Linux report `maximized`, and so does macOS, where it means zoomed (see [Windows](/docs/windows)), except on the Chromium engine, where it stays `false`.

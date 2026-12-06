@@ -12,8 +12,9 @@
  *  - a close and a quit fold a still-pending settle into the answer the
  *    close event / the last frame event before SHUTDOWN reads, and a
  *    window closed before it was ever mapped keeps its seeded answer;
- *  - with a window manager on the display: maximize and unmaximize settle
- *    at once and keep the normal size, a maximized open works through
+ *  - with a window manager on the display: the maximize, unmaximize and
+ *    request-close verbs, which settle at once and keep the normal size;
+ *    a non-resizable window refuses maximize; a maximized open works through
  *    every show mode without a frame event flipping maximized back, and
  *    a window closed while maximized persists maximized over its normal
  *    size.
@@ -364,6 +365,7 @@ static void case_non_resizable_opens_normal(void) {
     CHECK(wait_until(is_allocated, id, NULL, 5000), "non-resizable window gets an allocation");
     pump(100);
     CHECK(content_width(id) == 500 && content_height(id) == 360, "non-resizable content %dx%d", content_width(id), content_height(id));
+    CHECK(native_sdk_gtk_maximize_window(test_host, id) == -1, "the maximize verb refuses a non-resizable window");
     close_window(id);
 }
 
@@ -375,8 +377,8 @@ static void case_maximize(int style) {
     if (!id) return;
     CHECK(wait_until(is_allocated, id, NULL, 5000), "%s window gets an allocation", style_name(style));
     pump(200);
-    native_sdk_gtk_window_t *win = window_of(id);
-    gtk_window_maximize(win->gtk_window);
+    CHECK(native_sdk_gtk_unmaximize_window(test_host, id) == 1, "%s unmaximize of a normal window is a no-op", style_name(style));
+    CHECK(native_sdk_gtk_maximize_window(test_host, id) == 1, "%s maximize verb", style_name(style));
     CHECK(wait_until(is_maximized_and_grown, id, &normal, 5000), "%s window maximizes", style_name(style));
     native_sdk_gtk_placement_t placement;
     query(id, &placement);
@@ -384,7 +386,7 @@ static void case_maximize(int style) {
           "%s maximized placement %gx%g max=%d", style_name(style), placement.width, placement.height, placement.maximized);
     const frame_record_t *frame = last_record(id, 1);
     CHECK(frame && frame->maximized, "%s frame events report the live maximize", style_name(style));
-    gtk_window_unmaximize(win->gtk_window);
+    CHECK(native_sdk_gtk_unmaximize_window(test_host, id) == 1, "%s unmaximize verb", style_name(style));
     CHECK(wait_until(has_content_size, id, &normal, 5000), "%s unmaximize returns to %dx%d (now %dx%d)", style_name(style),
           normal.width, normal.height, content_width(id), content_height(id));
     pump(NATIVE_SDK_PLACEMENT_SETTLE_MS + 200);
@@ -393,9 +395,13 @@ static void case_maximize(int style) {
           "%s restored placement %gx%g max=%d", style_name(style), placement.width, placement.height, placement.maximized);
     frame = last_record(id, 1);
     CHECK(frame && !frame->maximized, "%s frame events report the restore", style_name(style));
-    gtk_window_maximize(win->gtk_window);
+    CHECK(native_sdk_gtk_maximize_window(test_host, id) == 1, "%s maximize verb again", style_name(style));
     CHECK(wait_until(is_maximized_and_grown, id, &normal, 5000), "%s window maximizes again", style_name(style));
-    close_window(id);
+    /* The close verb runs the window manager close button's path. */
+    CHECK(native_sdk_gtk_request_close_window(test_host, id) == 1, "%s request-close verb", style_name(style));
+    CHECK(wait_until(is_closed, id, NULL, 3000), "%s window closes on request", style_name(style));
+    CHECK(native_sdk_gtk_maximize_window(test_host, id) == 0 && native_sdk_gtk_request_close_window(test_host, id) == 0,
+          "%s verbs answer 0 for a closed window", style_name(style));
     const frame_record_t *closed = last_record(id, 0);
     CHECK(closed && closed->has_placement && placement_is(&closed->placement, 0, 0, normal.width, normal.height, 1),
           "%s closed while maximized: maximized over the normal size", style_name(style));
