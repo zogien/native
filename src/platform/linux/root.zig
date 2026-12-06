@@ -2101,6 +2101,20 @@ test "linux frame events carry the live maximized state on both hosts" {
     try std.testing.expect(std.mem.indexOf(u8, cef_source, "int native_sdk_gtk_window_placement(Host *host,") != null);
 }
 
+test "linux webview assets resolve against the packaged resources beside bin" {
+    // `native package` stages bin/<exe> and the app-relative asset tree in
+    // resources/, and an AppImage runs that tree from its mount; a relative
+    // asset root names that tree when the app runs from a package and the
+    // working directory otherwise.
+    const host_source = @embedFile("gtk_host.c");
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "char *root_path = native_sdk_asset_root_path(root);\n        char *canonical_root = g_canonicalize_filename(root_path, NULL);") != null);
+    const resources_at = std.mem.indexOf(u8, host_source, "static const char *native_sdk_packaged_resources_dir(void) {") orelse return error.TestExpectedEqual;
+    const resources = host_source[resources_at..];
+    try std.testing.expect(std.mem.indexOf(u8, resources, "g_file_read_link(\"/proc/self/exe\", NULL)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resources, "if (strcmp(bin_name, \"bin\") == 0) {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resources, "directory = g_build_filename(artifact, \"resources\", NULL);") != null);
+}
+
 fn testPlatformWithEngine(web_engine: platform_mod.WebEngine) LinuxPlatform {
     return .{
         .host = undefined,
