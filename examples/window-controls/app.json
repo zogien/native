@@ -4,10 +4,10 @@
   "display_name": "Window Controls Contract",
   "version": "0.1.0",
   "platforms": [
-    "windows"
+    "windows",
+    "macos"
   ],
   "permissions": [
-    "command",
     "window"
   ],
   "capabilities": [
@@ -60,5 +60,72 @@
       "window_drag_regions": true,
       "restore_state": false
     }
-  ]
+  ],
+  "bridge": {
+    "commands": [
+      {
+        "name": "native-sdk.webview.list",
+        "permissions": [
+          "window"
+        ],
+        "origins": [
+          "zero://app"
+        ]
+      },
+      {
+        "name": "native-sdk.window.list",
+        "permissions": [
+          "window"
+        ],
+        "origins": [
+          "zero://app"
+        ]
+      },
+      {
+        "name": "native-sdk.window.focus",
+        "permissions": [
+          "window"
+        ],
+        "origins": [
+          "zero://app"
+        ]
+      },
+      {
+        "name": "native-sdk.window.minimize",
+        "permissions": [
+          "window"
+        ],
+        "origins": [
+          "zero://app"
+        ]
+      },
+      {
+        "name": "native-sdk.window.maximize",
+        "permissions": [
+          "window"
+        ],
+        "origins": [
+          "zero://app"
+        ]
+      },
+      {
+        "name": "native-sdk.window.unmaximize",
+        "permissions": [
+          "window"
+        ],
+        "origins": [
+          "zero://app"
+        ]
+      },
+      {
+        "name": "native-sdk.window.requestClose",
+        "permissions": [
+          "window"
+        ],
+        "origins": [
+          "zero://app"
+        ]
+      }
+    ]
+  }
 }

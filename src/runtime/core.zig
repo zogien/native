@@ -329,6 +329,7 @@ pub const Runtime = struct {
     /// silences audio, disarms timers, and severs its services binding
     /// there) because their own deinit typically runs from a `defer` in
     /// main AFTER the runner has already destroyed platform and runtime.
+    update_status: @import("updates_bridge.zig").Subscription(Runtime) = .{},
     app_stop_delivered: bool = false,
     started_timestamp_ns: u64 = 0,
     timestamp_ns: i128 = 0,
@@ -572,6 +573,7 @@ pub const Runtime = struct {
     /// destroy runtimes in one process (tests, the docs wasm preview
     /// host) call it to return the storage.
     pub fn deinit(self: *Runtime) void {
+        self.update_status.stop(self);
         self.disarmMediaSurfaceWakes();
         self.releaseDialogs();
         for (self.views[0..self.view_count]) |*view| view.releaseOwnedBuffers(self.owned_allocator);

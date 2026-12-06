@@ -591,13 +591,18 @@ struct ChildWebView {
     /* Set once this view has been relaunched. Window-drag initialization
      * failures stop the app only on a view's first creation. */
     bool relaunched = false;
-    /* The current environment's browser process has exited and released
-     * the user data folder (ICoreWebView2Environment5::BrowserProcessExited).
-     * A replacement environment must not start before then. */
+    /* A replacement environment may start. Set once the current
+     * environment's browser process has exited and released the user data
+     * folder (ICoreWebView2Environment5::BrowserProcessExited), or when the
+     * engine was lost in a way that cannot wait for that: a launch that
+     * failed, or a controller WebView2 closed while its browser process goes
+     * on serving other views. */
     bool browser_released = false;
     /* A reload or navigation arrived while the old browser process still
      * held the user data folder; relaunch once it is released. */
     bool relaunch_requested = false;
+    /* The browser process that hosts the current controller, 0 if unknown. */
+    uint32_t browser_pid = 0;
 #if NATIVE_SDK_HAS_WEBVIEW2
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
@@ -965,9 +970,10 @@ struct ShortcutMatch {
  * later turn (deliverWebViewEvents). */
 struct DeferredWebViewEvent {
     /* ProcessGone reports an engine exit for one view; BrowserReleased
-     * records that the view's old browser process let go of the user data
-     * folder. Both name the view by key and engine generation, so a report
-     * about an engine the view has since replaced is dropped. */
+     * records that the view's browser process exited and let go of the user
+     * data folder, and reports the engine lost if the view still held its
+     * controller. Both name the view by key and engine generation, so a
+     * report about an engine the view has since replaced is dropped. */
     enum class Kind { Bridge, Focus, Shortcut, OpenExternal, ProcessGone, BrowserReleased };
     Kind kind = Kind::Bridge;
     uint64_t window_id = 0;
@@ -983,6 +989,11 @@ struct DeferredWebViewEvent {
     bool has_process_code = false;
     int64_t process_code = 0;
     uint64_t timestamp_ns = 0;
+    /* ProcessGone from failChildWebViewLaunch, which drops the controller
+     * before it reports. */
+    bool failed_launch = false;
+    /* BrowserReleased: the browser process that exited, 0 if unknown. */
+    uint32_t browser_pid = 0;
 };
 
 struct WindowIconPair {
@@ -2282,15 +2293,29 @@ static void queueWebViewEvent(Host *host, DeferredWebViewEvent event) {
 static void loseChildWebViewEngine(ChildWebView &webview);
 static void relaunchChildWebView(Host *host, const std::string &key);
 
+static bool holdsWebViewEngine(const ChildWebView &webview) {
+#if NATIVE_SDK_HAS_WEBVIEW2
+    return webview.controller != nullptr;
+#else
+    (void)webview;
+    return false;
+#endif
+}
+
 static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
     switch (event.kind) {
         case DeferredWebViewEvent::Kind::ProcessGone: {
             /* An exit of an engine the view has since closed or replaced
-             * has nothing left to report. A browser exit closed the view's
-             * controller: drop it here, outside its callbacks, before the
-             * app hears of it and can ask for a reload. */
+             * has nothing left to report, and neither has one already
+             * reported lost: a browser exit raises both ProcessFailed and
+             * BrowserProcessExited, and whichever arrives first reports it.
+             * A failed launch has dropped the controller already and still
+             * reports. A browser exit closed the view's controller: drop it
+             * here, outside its callbacks, before the app hears of it and
+             * can ask for a reload. */
             auto view = host->webviews.find(event.view_key);
             if (view == host->webviews.end() || view->second.engine_generation != event.generation) return;
+            if (!event.failed_launch && !holdsWebViewEngine(view->second)) return;
             if (event.process == kWebViewProcessBrowser) loseChildWebViewEngine(view->second);
             if (!host->callback) return;
             WindowsEvent gone = {};
@@ -2310,6 +2335,30 @@ static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
             auto view = host->webviews.find(event.view_key);
             if (view == host->webviews.end() || view->second.engine_generation != event.generation) return;
             view->second.browser_released = true;
+            /* An environment can start a new browser process after its old
+             * one exits; a controller already hosted by the new one stays. */
+            const uint32_t hosting_pid = view->second.browser_pid;
+            const bool hosted_here = hosting_pid == 0 || event.browser_pid == 0 || hosting_pid == event.browser_pid;
+            if (holdsWebViewEngine(view->second) && hosted_here) {
+                /* The browser process that hosted this view's controller is
+                 * gone, so the controller is too, whatever the exit kind.
+                 * WebView2 raises no ProcessFailed for a browser that shuts
+                 * down normally, which it does once every controller of its
+                 * environments is closed, including one it closed on its
+                 * own. Report the loss here; a ProcessFailed for the same
+                 * engine that follows finds no controller and is dropped. */
+                DeferredWebViewEvent gone;
+                gone.kind = DeferredWebViewEvent::Kind::ProcessGone;
+                gone.window_id = view->second.window_id;
+                gone.view_key = event.view_key;
+                gone.label = view->second.label;
+                gone.generation = event.generation;
+                gone.process = kWebViewProcessBrowser;
+                gone.reason = event.reason;
+                gone.timestamp_ns = event.timestamp_ns;
+                deliverWebViewEvent(host, gone);
+                return;
+            }
             if (view->second.relaunch_requested) relaunchChildWebView(host, event.view_key);
             return;
         }
@@ -6145,7 +6194,7 @@ static const wchar_t *nativeSdkBridgeScript() {
 	try{post(envelope);}catch(error){pending.delete(id);reject(error);}
 	});
 	}
-	function selector(value){return typeof value==='number'?{id:value}:{label:String(value)};}
+	function selector(value){if(value===undefined)return {};return typeof value==='number'?{id:value}:{label:String(value)};}
 	function ensureString(value,name){if(typeof value!=='string'||value.length===0){throw new TypeError(name+' must be a non-empty string');}return value;}
 	function ensureText(value,name){if(typeof value!=='string'){throw new TypeError(name+' must be a string');}return value;}
 	function ensureNumber(value,name){if(typeof value!=='number'||!isFinite(value)){throw new TypeError(name+' must be a finite number');}return value;}
@@ -6175,7 +6224,31 @@ static const wchar_t *nativeSdkBridgeScript() {
 	create:function(options){return invoke('native-sdk.window.create',options||{});},
 	list:function(){return invoke('native-sdk.window.list',{});},
 	focus:function(value){return invoke('native-sdk.window.focus',selector(value));},
+	minimize:function(value){return invoke('native-sdk.window.minimize',selector(value));},
+	maximize:function(value){return invoke('native-sdk.window.maximize',selector(value));},
+	unmaximize:function(value){return invoke('native-sdk.window.unmaximize',selector(value));},
+	requestClose:function(value){return invoke('native-sdk.window.requestClose',selector(value));},
 	close:function(value){return invoke('native-sdk.window.close',selector(value));}
+	});
+	function parseUpdateStatus(text){
+	var status={downgrade:false};
+	text.split('\n').forEach(function(line){
+	if(line==='downgrade'){status.downgrade=true;return;}
+	if(line.indexOf('last updated ')===0){status.lastUpdated=line.slice(13);return;}
+	var i=line.indexOf(' '),key=line.slice(0,i),value=line.slice(i+1);
+	switch(key){case 'size':case 'received':case 'percent':status[key]=Number(value);break;
+	case 'state':case 'installed':case 'channel':case 'version':case 'reason':case 'error':case 'authorization':status[key]=value;break;}
+	});return status;}
+	var updates=Object.freeze({
+	status:function(){return invoke('native-sdk.updates.status',{}).then(parseUpdateStatus);},
+	check:function(){return invoke('native-sdk.updates.check',{});},
+	download:function(){return invoke('native-sdk.updates.download',{});},
+	cancel:function(){return invoke('native-sdk.updates.cancel',{});},
+	discard:function(){return invoke('native-sdk.updates.discard',{});},
+	notes:function(){return invoke('native-sdk.updates.notes',{});},
+	restart:function(){return invoke('native-sdk.updates.restart',{});},
+	setChannel:function(name){return invoke('native-sdk.updates.channel',{channel:ensureString(name,'channel')});},
+	onStatus:function(callback){if(typeof callback!=='function')throw new TypeError('callback must be a function');return on('updates:status',function(text){callback(parseUpdateStatus(text));});}
 	});
 	var dialogs=Object.freeze({
 	openFile:function(options){return invoke('native-sdk.dialog.openFile',options||{});},
@@ -6230,7 +6303,7 @@ static const wchar_t *nativeSdkBridgeScript() {
 	focusPrevious:function(options){options=options||{};return invoke('native-sdk.view.focusPrevious',{windowId:options.windowId}).then(viewHandle);},
 	close:function(options){return invoke('native-sdk.view.close',viewSelectorPayload(options));}
 	});
-	try{Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,on:on,off:off,commands:commands,windows:windows,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});}catch(error){}
+	try{Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});}catch(error){}
 	})();
 	)ZN";
 }
@@ -6319,19 +6392,25 @@ static ComPtr<ICoreWebView2WebResourceResponse> assetWebResourceResponse(ICoreWe
     return webResourceResponse(environment, 200, L"OK", mimeTypeForPath(served_relative), bytes);
 }
 
-static void loadWebViewSource(ChildWebView &webview) {
-    if (!webview.webview || (webview.window_drag_regions && !webview.window_drag_script_ready)) return;
+/* Navigate to the view's declared content. Returns WebView2's result, or
+ * S_OK when the engine is not ready to load yet. */
+static HRESULT loadWebViewSource(ChildWebView &webview) {
+    if (!webview.webview || (webview.window_drag_regions && !webview.window_drag_script_ready)) return S_OK;
     if (webview.source_kind == 0) {
         std::wstring html = widen(webview.source);
-        webview.webview->NavigateToString(html.c_str());
-        return;
+        return webview.webview->NavigateToString(html.c_str());
     }
     std::string target = webview.source_kind == 2
         ? assetEntryUrl(webview)
         : webview.url;
     if (target.empty()) target = "about:blank";
     std::wstring wide_target = widen(target);
-    webview.webview->Navigate(wide_target.c_str());
+    return webview.webview->Navigate(wide_target.c_str());
+}
+
+/* WebView2 fails every call on a closed controller with ERROR_INVALID_STATE. */
+static bool webViewEngineClosed(HRESULT result) {
+    return result == HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 }
 
 static CreateEnvironmentFn webView2Factory() {
@@ -6453,6 +6532,7 @@ static void failChildWebViewLaunch(Host *host, const std::string &key, HRESULT r
     event.has_process_code = true;
     event.process_code = static_cast<int64_t>(static_cast<uint32_t>(result));
     event.timestamp_ns = gpuTimestampNs();
+    event.failed_launch = true;
     queueWebViewEvent(host, std::move(event));
 }
 
@@ -6519,14 +6599,26 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
             const bool observes_release =
                 SUCCEEDED(environment->QueryInterface(IID_ICoreWebView2Environment5, reinterpret_cast<void **>(exit_source.GetAddressOf()))) && exit_source &&
                 SUCCEEDED(exit_source->add_BrowserProcessExited(Callback<ICoreWebView2BrowserProcessExitedEventHandler>(
-                    [host, key, lifetime, generation](ICoreWebView2Environment *, ICoreWebView2BrowserProcessExitedEventArgs *) -> HRESULT {
+                    [host, key, lifetime, generation](ICoreWebView2Environment *, ICoreWebView2BrowserProcessExitedEventArgs *args) -> HRESULT {
                         auto token = lifetime.lock();
                         if (!token || !token->alive) return S_OK;
                         WebViewCallbackScope scope(host);
+                        COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND exit_kind = COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_FAILED;
+                        UINT32 exited_pid = 0;
+                        if (args) {
+                            args->get_BrowserProcessExitKind(&exit_kind);
+                            args->get_BrowserProcessId(&exited_pid);
+                        }
                         DeferredWebViewEvent event;
                         event.kind = DeferredWebViewEvent::Kind::BrowserReleased;
                         event.view_key = key;
                         event.generation = generation;
+                        event.browser_pid = exited_pid;
+                        /* Used only if this exit has to report the loss. A
+                         * failed exit normally reports through ProcessFailed
+                         * first, with its reason and exit code. */
+                        event.reason = exit_kind == COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_NORMAL ? kWebViewGoneExited : kWebViewGoneUnknown;
+                        event.timestamp_ns = gpuTimestampNs();
                         queueWebViewEvent(host, std::move(event));
                         return S_OK;
                     }).Get(), &browser_exit_token));
@@ -6561,6 +6653,8 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                         return FAILED(core_result) ? core_result : E_NOINTERFACE;
                     }
                     found->second.creating = false;
+                    UINT32 browser_pid = 0;
+                    if (SUCCEEDED(found->second.webview->get_BrowserProcessId(&browser_pid))) found->second.browser_pid = browser_pid;
                     /* Only the main document's engine matters here: GPU and
                      * utility processes restart on their own, a subframe
                      * renderer leaves the document alive, and a hung renderer
@@ -6792,15 +6886,30 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
 }
 #endif
 
-/* A browser exit closed this view's controller (WebView2 closes every
- * control of the environment). The HWND and the declarations stay. */
+/* This view's controller is closed: a browser exit closed it (WebView2
+ * closes every control of the environment), or WebView2 closed it on its
+ * own. The HWND and the declarations stay. Closing it first makes sure no
+ * engine outlives the view's handle on it. */
 static void loseChildWebViewEngine(ChildWebView &webview) {
 #if NATIVE_SDK_HAS_WEBVIEW2
+    if (webview.controller) webview.controller->Close();
     webview.controller.Reset();
     webview.webview.Reset();
 #endif
     webview.creating = false;
     webview.window_drag_script_ready = false;
+    webview.browser_pid = 0;
+}
+
+/* Whether WebView2 has already raised an exit for this engine that waits in
+ * the queue for delivery (deliverWebViewEvents takes one event at a time, so
+ * this holds while an earlier event's app callback runs). */
+static bool webViewExitQueued(const Host *host, const std::string &key, uint64_t generation) {
+    for (const DeferredWebViewEvent &event : host->webview_events) {
+        const bool exit = event.kind == DeferredWebViewEvent::Kind::ProcessGone || event.kind == DeferredWebViewEvent::Kind::BrowserReleased;
+        if (exit && event.view_key == key && event.generation == generation) return true;
+    }
+    return false;
 }
 
 /* Start a replacement engine for a view whose engine is gone. After a
@@ -6836,8 +6945,23 @@ static void loadOrRelaunchChildWebView(Host *host, const std::string &key) {
 #if NATIVE_SDK_HAS_WEBVIEW2
     auto found = host->webviews.find(key);
     if (found == host->webviews.end()) return;
-    if (found->second.webview) loadWebViewSource(found->second);
-    else if (!found->second.creating) relaunchChildWebView(host, key);
+    ChildWebView &webview = found->second;
+    if (webview.webview) {
+        if (!webViewEngineClosed(loadWebViewSource(webview))) return;
+        /* The controller is closed and its loss not yet reported. After a
+         * browser exit, WebView2 has queued that report (ProcessFailed or
+         * BrowserProcessExited), and it recovers the view once the old
+         * browser has released the user data folder; leave it to that.
+         * Otherwise WebView2 closed this controller while its browser goes
+         * on serving other views, and no report ever comes, so the
+         * replacement starts now and joins that browser. */
+        if (webViewExitQueued(host, key, webview.engine_generation)) return;
+        loseChildWebViewEngine(webview);
+        webview.browser_released = true;
+        relaunchChildWebView(host, key);
+    } else if (!webview.creating) {
+        relaunchChildWebView(host, key);
+    }
 #else
     (void)host;
     (void)key;
@@ -10408,16 +10532,10 @@ int native_sdk_windows_navigate_webview(Host *host, uint64_t window_id, const ch
     if (!inheritAssetSourceForUrl(host, window_id, found->second, found->second.url)) {
         found->second.source_kind = 1;
     }
-    if (found->second.webview) {
-        std::string target = found->second.source_kind == 2 ? assetEntryUrl(found->second) : found->second.url;
-        if (target.empty()) target = "about:blank";
-        std::wstring wide_target = widen(target);
-        found->second.webview->Navigate(wide_target.c_str());
-        return 1;
-    }
-    // WebView2 initializes asynchronously; keep the newest URL and apply it in the creation callback.
-    // A view whose engine is gone starts a replacement that loads it.
-    if (!found->second.creating) relaunchChildWebView(host, found->first);
+    // WebView2 initializes asynchronously; a view whose engine is starting
+    // loads the newest URL in the creation callback, and one whose engine is
+    // gone starts a replacement that loads it.
+    loadOrRelaunchChildWebView(host, found->first);
     return 1;
 #endif
 }

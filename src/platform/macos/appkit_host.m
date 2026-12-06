@@ -1,4 +1,5 @@
 #import "appkit_host.h"
+#import "window_controls.h"
 #import "alert_buttons.h"
 #import "open_path.h"
 #import "update/controller.h"
@@ -380,6 +381,20 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 @end
 
 @implementation NativeSdkChromelessWindow
+// A borderless window has no standard close button for NSWindow to click.
+- (void)performClose:(id)sender {
+    if (self.attachedSheet) return;
+    if (![self.delegate respondsToSelector:@selector(windowShouldClose:)] ||
+        [self.delegate windowShouldClose:self]) [self close];
+}
+// NSWindow's performZoom: clicks the standard zoom button, which this
+// borderless window does not have. Let AppKit manage both zoom frames.
+- (void)performZoom:(id)sender {
+    if (!(self.styleMask & NSWindowStyleMaskResizable) ||
+        (self.styleMask & NSWindowStyleMaskFullScreen) || self.attachedSheet ||
+        self.miniaturized || !self.visible) return;
+    [self zoom:sender];
+}
 - (BOOL)canBecomeKeyWindow {
     return YES;
 }
@@ -9965,7 +9980,7 @@ static NSString *NativeSdkAppKitBridgeScript(void) {
         "try{post(envelope);}catch(error){pending.delete(id);reject(error);}"
         "});"
         "}"
-        "function selector(value){return typeof value==='number'?{id:value}:{label:String(value)};}"
+        "function selector(value){if(value===undefined)return {};return typeof value==='number'?{id:value}:{label:String(value)};}"
         "function ensureString(value,name){if(typeof value!=='string'||value.length===0){throw new TypeError(name+' must be a non-empty string');}return value;}"
         "function ensureText(value,name){if(typeof value!=='string'){throw new TypeError(name+' must be a string');}return value;}"
         "function ensureNumber(value,name){if(typeof value!=='number'||!isFinite(value)){throw new TypeError(name+' must be a finite number');}return value;}"
@@ -9995,7 +10010,31 @@ static NSString *NativeSdkAppKitBridgeScript(void) {
         "create:function(options){return invoke('native-sdk.window.create',options||{});},"
         "list:function(){return invoke('native-sdk.window.list',{});},"
         "focus:function(value){return invoke('native-sdk.window.focus',selector(value));},"
+        "minimize:function(value){return invoke('native-sdk.window.minimize',selector(value));},"
+        "maximize:function(value){return invoke('native-sdk.window.maximize',selector(value));},"
+        "unmaximize:function(value){return invoke('native-sdk.window.unmaximize',selector(value));},"
+        "requestClose:function(value){return invoke('native-sdk.window.requestClose',selector(value));},"
         "close:function(value){return invoke('native-sdk.window.close',selector(value));}"
+        "});"
+        "function parseUpdateStatus(text){"
+        "var status={downgrade:false};"
+        "text.split('\\n').forEach(function(line){"
+        "if(line==='downgrade'){status.downgrade=true;return;}"
+        "if(line.indexOf('last updated ')===0){status.lastUpdated=line.slice(13);return;}"
+        "var i=line.indexOf(' '),key=line.slice(0,i),value=line.slice(i+1);"
+        "switch(key){case 'size':case 'received':case 'percent':status[key]=Number(value);break;"
+        "case 'state':case 'installed':case 'channel':case 'version':case 'reason':case 'error':case 'authorization':status[key]=value;break;}"
+        "});return status;}"
+        "var updates=Object.freeze({"
+        "status:function(){return invoke('native-sdk.updates.status',{}).then(parseUpdateStatus);},"
+        "check:function(){return invoke('native-sdk.updates.check',{});},"
+        "download:function(){return invoke('native-sdk.updates.download',{});},"
+        "cancel:function(){return invoke('native-sdk.updates.cancel',{});},"
+        "discard:function(){return invoke('native-sdk.updates.discard',{});},"
+        "notes:function(){return invoke('native-sdk.updates.notes',{});},"
+        "restart:function(){return invoke('native-sdk.updates.restart',{});},"
+        "setChannel:function(name){return invoke('native-sdk.updates.channel',{channel:ensureString(name,'channel')});},"
+        "onStatus:function(callback){if(typeof callback!=='function')throw new TypeError('callback must be a function');return on('updates:status',function(text){callback(parseUpdateStatus(text));});}"
         "});"
         "var dialogs=Object.freeze({"
         "openFile:function(options){return invoke('native-sdk.dialog.openFile',options||{});},"
@@ -10050,7 +10089,7 @@ static NSString *NativeSdkAppKitBridgeScript(void) {
         "focusPrevious:function(options){options=options||{};return invoke('native-sdk.view.focusPrevious',{windowId:options.windowId}).then(viewHandle);},"
         "close:function(options){return invoke('native-sdk.view.close',viewSelectorPayload(options));}"
         "});"
-        "Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,on:on,off:off,commands:commands,windows:windows,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});"
+        "Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});"
         "})();";
 }
 
@@ -13511,6 +13550,16 @@ int native_sdk_appkit_close_window(native_sdk_appkit_host_t *host, uint64_t wind
     if (!object.windows[@(window_id)]) return 0;
     [object closeWindowWithId:window_id];
     return 1;
+}
+
+int native_sdk_appkit_set_window_zoomed(native_sdk_appkit_host_t *host, uint64_t window_id, int zoomed) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    return NativeSdkSetWindowZoomed(object.windows, window_id, zoomed);
+}
+
+int native_sdk_appkit_request_close_window(native_sdk_appkit_host_t *host, uint64_t window_id) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    return NativeSdkRequestWindowClose(object.windows, window_id);
 }
 
 int native_sdk_appkit_minimize_window(native_sdk_appkit_host_t *host, uint64_t window_id) {

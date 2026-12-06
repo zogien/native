@@ -370,4 +370,4 @@ window.zero.on("window:state", ({ maximized }) => {
 });
 ```
 
-Every method fails with `error.WindowNotFound` for an unknown or closed window. The verbs are implemented on Windows; other platforms return `error.UnsupportedService`. Windows and Linux report `maximized`, and so does macOS, where it means zoomed (see [Windows](/docs/windows)), except on the Chromium engine, where it stays `false`.
+Every method fails with `error.WindowNotFound` for an unknown or closed window. Windows and macOS support all four actions. Linux supports minimize and returns `error.UnsupportedService` for the other three. A WebView can call `window.zero.windows.focus()`, `minimize()`, `maximize()`, `unmaximize()`, `requestClose()`, or `close()` without an argument to act on the window that sent the bridge message. Pass a numeric ID or a label to select a window explicitly. These [built-in commands](/docs/bridge/builtin-commands) use the window permission.

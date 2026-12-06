@@ -1,6 +1,6 @@
 # Window controls
 
-A Windows fixture for page-drawn title bars. Three chromeless windows draw Minimize, Maximize/Restore, and Close buttons in their WebViews; each button invokes an app command that calls `Runtime.minimizeWindow`, `maximizeWindow`, `unmaximizeWindow`, or `requestCloseWindow`.
+Three chromeless windows draw their own title bars on Windows and macOS. Their WebView buttons call `window.zero.windows.minimize`, `maximize`, `unmaximize`, and `requestClose` without arguments to act on their own window.
 
 - **main** is resizable and lists which window the user closed last.
 - **palette** uses `close_policy = "hide"`: its Close hides it and keeps its page, and main's Show palette brings it back.

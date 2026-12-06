@@ -121,6 +121,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     2 => {
                         single_instance.beginClosing();
                         self.app_stop_delivered = true;
+                        self.update_status.stop(self);
                         app.stop(self) catch |err| log(self, "app.stop.failed", @errorName(err), &.{trace.string("app", app.name)});
                     },
                     3 => self.disarmMediaSurfaceWakes(),
@@ -322,6 +323,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 },
                 .start => {
                     try app.start(self);
+                    self.update_status.start(self) catch |err| log(self, "updates.attach.failed", @errorName(err), &.{});
                 },
                 .extensions_start => {
                     if (self.options.extensions) |registry| try registry.startAll(extensionContext(self));
@@ -533,6 +535,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 },
                 .mark_stop => {
                     self.app_stop_delivered = true;
+                    self.update_status.stop(self);
                     // A release the app staged but did not restart into
                     // installs as the app quits, where the platform
                     // installs on exit (macOS); hosts may exit the process
@@ -610,6 +613,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     // channel uses; their completions run before the app
                     // drains its own work.
                     self.adoptDialogResults();
+                    self.update_status.deliver(self) catch |err| log(self, "updates.status.emit_failed", @errorName(err), &.{});
                     try dispatchEvent(self, app, .effects_wake);
                 },
                 .capability_gpu_surface_frame => {
@@ -1282,6 +1286,8 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
         const resolveWindowSelector = BuiltinBridgeMethods.resolveWindowSelector;
         const writeWindowListJson = BuiltinBridgeMethods.writeWindowListJson;
 
+        const dispatchUpdates = BuiltinBridgeMethods.dispatchUpdatesBridgeCommand;
+
         fn handleCompiledBuiltinBridgeMessage(self: *Runtime, app: App, message: platform.BridgeMessage) anyerror!bool {
             const request = bridge.parseRequest(message.bytes) catch return false;
             const plan = builtin_coordination.route(self.builtin_coordination_policy.?, .none, request.command);
@@ -1294,20 +1300,23 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 self.invalidateFor(.command, null);
                 return true;
             }
+            var quit = false;
             const response: ?[]const u8 = switch (plan.family()) {
                 .none => unreachable,
                 .command => dispatchCommandBridgeCommand(self, app, request, message.window_id, message.webview_label, &result_buffer, &response_buffer),
-                .window => dispatchWindowBridgeCommand(self, request, &result_buffer, &response_buffer),
+                .window => dispatchWindowBridgeCommand(self, request, message.window_id, &result_buffer, &response_buffer),
                 .view => dispatchViewBridgeCommand(self, request, message.window_id, &result_buffer, &response_buffer),
                 .webview => dispatchWebViewBridgeCommand(self, request, message.window_id, &result_buffer, &response_buffer),
                 .platform => dispatchPlatformBridgeCommand(self, request, &result_buffer, &response_buffer),
                 .dialog => dispatchDialogBridgeCommand(self, request, message, &result_buffer, &response_buffer),
                 .os => dispatchOsBridgeCommand(self, request, message.origin, &result_buffer, &response_buffer),
                 .clipboard => dispatchClipboardBridgeCommand(self, request, &result_buffer, &response_buffer),
+                .updates => dispatchUpdates(self, request, &result_buffer, &response_buffer, &quit),
                 .credentials => dispatchCredentialBridgeCommand(self, request, &result_buffer, &response_buffer),
             };
             // Dialogs answer later, when they finish.
             if (response) |bytes| try completeBridgeResponse(self, message.window_id, message.webview_label, bytes);
+            if (quit) try self.quitApp();
             self.invalidateFor(.command, null);
             return true;
         }
@@ -1323,8 +1332,9 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             const is_dialog = std.mem.startsWith(u8, request.command, "native-sdk.dialog.");
             const is_os = std.mem.startsWith(u8, request.command, "native-sdk.os.");
             const is_clipboard = std.mem.startsWith(u8, request.command, "native-sdk.clipboard.");
+            const is_updates = std.mem.startsWith(u8, request.command, update_engine.request_prefix);
             const is_credentials = std.mem.startsWith(u8, request.command, "native-sdk.credentials.");
-            if (!is_command and !is_window and !is_view and !is_webview and !is_platform and !is_dialog and !is_os and !is_clipboard and !is_credentials) return false;
+            if (!is_command and !is_window and !is_view and !is_webview and !is_platform and !is_dialog and !is_os and !is_clipboard and !is_credentials and !is_updates) return false;
 
             var response_buffer: [bridge.max_response_bytes]u8 = undefined;
             var result_buffer: [bridge.max_result_bytes]u8 = undefined;
@@ -1351,6 +1361,8 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     "OS API is not permitted"
                 else if (is_clipboard)
                     "Clipboard API is not permitted"
+                else if (is_updates)
+                    "Updates API is not permitted"
                 else if (is_credentials)
                     "Credentials API is not permitted"
                 else
@@ -1360,10 +1372,11 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 self.invalidateFor(.command, null);
                 return true;
             }
+            var quit = false;
             const result: ?[]const u8 = if (is_command)
                 dispatchCommandBridgeCommand(self, app, request, message.window_id, message.webview_label, &result_buffer, &response_buffer)
             else if (is_window)
-                dispatchWindowBridgeCommand(self, request, &result_buffer, &response_buffer)
+                dispatchWindowBridgeCommand(self, request, message.window_id, &result_buffer, &response_buffer)
             else if (is_view)
                 dispatchViewBridgeCommand(self, request, message.window_id, &result_buffer, &response_buffer)
             else if (is_webview)
@@ -1374,6 +1387,8 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 dispatchDialogBridgeCommand(self, request, message, &result_buffer, &response_buffer)
             else if (is_clipboard)
                 dispatchClipboardBridgeCommand(self, request, &result_buffer, &response_buffer)
+            else if (is_updates)
+                dispatchUpdates(self, request, &result_buffer, &response_buffer, &quit)
             else if (is_credentials)
                 dispatchCredentialBridgeCommand(self, request, &result_buffer, &response_buffer)
             else
@@ -1381,6 +1396,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
 
             // Dialogs answer later, when they finish.
             if (result) |bytes| try completeBridgeResponse(self, message.window_id, message.webview_label, bytes);
+            if (quit) try self.quitApp();
             self.invalidateFor(.command, null);
             return true;
         }

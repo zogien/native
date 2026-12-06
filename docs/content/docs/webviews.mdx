@@ -154,7 +154,7 @@ The event identifies the view by `windowId` and `label`. `process` is `"content"
 | WebView2 | Failure reason | Process exit code; the HRESULT for `"launch_failed"` |
 | WebKitGTK | `"crashed"`, `"out_of_memory"` or `"killed"` | `null` |
 
-On Windows, every WebView in an app shares one WebView2 browser process. When it exits, each view reports its own event. Recovering a view starts a new browser process once the old one has released the profile folder. A WebView whose engine fails to start reports `"launch_failed"` and stays in place, so a reload can try again.
+On Windows, every WebView in an app shares one WebView2 browser process. When it exits, each view reports its own event. A browser process that shuts down without failing, as WebView2's does once every view's engine is closed, reports `"exited"` with no `platformCode`. Recovering a view starts a new browser process once the old one has released the profile folder. A WebView whose engine fails to start reports `"launch_failed"` and stays in place, so a reload can try again. If WebView2 closes one view's engine while other views keep the browser process running, nothing is reported; reloading or navigating that view starts a new engine.
 
 To recover a pane, change its `webPanes(model)` descriptor's `reloadToken`. For a view outside that projection, including a window's main WebView, export `webViewReloadToken(model: Model, windowId: number, label: Uint8Array): number`. Return a nonnegative safe integer for each view. The first value establishes a baseline. Changing the value reloads that view's declared content.
 
