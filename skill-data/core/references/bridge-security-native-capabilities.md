@@ -91,14 +91,29 @@ Prefer exact origins over `"*"`. Use `"*"` only for commands that expose no nati
 
 ## Builtin commands
 
-The Native SDK includes builtin bridge commands for windows, layered WebViews, and dialogs. These are controlled separately from app-defined commands via `builtin_bridge`.
+The Native SDK includes builtin bridge commands for windows, layered WebViews, dialogs, and app updates. These are controlled separately from app-defined commands via `builtin_bridge`.
 
-Window commands:
+Window commands (the `window` permission):
 
 - `native-sdk.window.list`
 - `native-sdk.window.create`
 - `native-sdk.window.focus`
+- `native-sdk.window.minimize`
+- `native-sdk.window.maximize`
+- `native-sdk.window.unmaximize`
+- `native-sdk.window.requestClose`
 - `native-sdk.window.close`
+
+Update commands (the `updates` permission, default-deny: list each one in `bridge.commands`):
+
+- `native-sdk.updates.status`
+- `native-sdk.updates.check`
+- `native-sdk.updates.download`
+- `native-sdk.updates.cancel`
+- `native-sdk.updates.discard`
+- `native-sdk.updates.notes`
+- `native-sdk.updates.restart`
+- `native-sdk.updates.channel`
 
 Layered WebView commands:
 
@@ -152,6 +167,18 @@ await window.zero.windows.focus(win.id);
 await window.zero.windows.close(win.id);
 ```
 
+A page that draws its own title bar calls the window actions without an argument; they act on the window whose page called them. `requestClose()` applies the window's `close_policy` like the system close button, while `close()` closes unconditionally. `maximize()` rejects with `WindowNotResizable` or `WindowHidden`. Follow `window:state` so the button shows the real state, whoever changed it:
+
+```javascript
+minimizeButton.onclick = () => window.zero.windows.minimize();
+maximizeButton.onclick = () => (maximized ? window.zero.windows.unmaximize() : window.zero.windows.maximize());
+closeButton.onclick = () => window.zero.windows.requestClose();
+window.zero.on("window:state", ({ maximized: value }) => {
+  maximized = value;
+  maximizeButton.textContent = value ? "Restore" : "Maximize";
+});
+```
+
 Window state persistence uses stable labels. Use meaningful labels like `main`, `settings`, `tools`, or `preview`.
 
 ## Layered WebViews
@@ -179,6 +206,20 @@ Rules:
 - `main` is reserved for the startup WebView.
 - Child WebViews receive `window.zero` only with `bridge: true`.
 - Backend gaps should reject with `invalid_request`.
+
+## App updates from JavaScript
+
+The app-driven updater (an `updates` manifest block; `"mode": "app"` on macOS) is reachable from a page through `window.zero.updates`. Grant `updates` and allow each command the page uses for its origin. `status()` and `onStatus` deliver a parsed snapshot (`state`, `installed`, `downgrade`, and when present `version`, `percent`, `reason`, `error`, `lastUpdated`, ...). A refused request rejects with `handler_failed` and the updater's reason, such as `busy` or `unsupported`. `restart()` replies, then the app quits and the staged release relaunches.
+
+```javascript
+const unsubscribe = window.zero.updates.onStatus(render);
+render(await window.zero.updates.status());
+checkButton.onclick = () => window.zero.updates.check();
+downloadButton.onclick = () => window.zero.updates.download();
+restartButton.onclick = () => window.zero.updates.restart();
+```
+
+A standalone development build reports `state: "unsupported"` with `reason: "not_installed"`; updates apply to the packaged `.app` on macOS, the installer's copy on Windows, and the AppImage on Linux.
 
 ## Dialogs
 
