@@ -1,4 +1,4 @@
-//! The Win32 surface the setup program, launcher and uninstaller use,
+//! The Win32 surface the launcher, installer helper and uninstaller use,
 //! declared here so the program links nothing beyond the system DLLs.
 
 const std = @import("std");
@@ -212,6 +212,210 @@ pub const IPropertyStore = extern struct {
     };
 };
 
+/// VARIANT, 16 bytes on 32-bit and 24 bytes on 64-bit Windows; only the
+/// VT_EMPTY, VT_I4 and VT_BSTR forms are used here.
+pub const VARIANT = extern struct {
+    vt: u16 = VT_EMPTY,
+    reserved1: u16 = 0,
+    reserved2: u16 = 0,
+    reserved3: u16 = 0,
+    value: [2]usize = .{ 0, 0 },
+};
+pub const VT_EMPTY: u16 = 0;
+pub const VT_I4: u16 = 3;
+pub const VT_BSTR: u16 = 8;
+pub const BSTR = [*:0]u16;
+
+pub const CLSCTX_ALL: DWORD = 0x17;
+/// ShellWindowTypeConstants.SWC_DESKTOP and
+/// ShellWindowFindWindowOptions.SWFO_NEEDDISPATCH (exdisp.h).
+pub const SWC_DESKTOP: i32 = 8;
+pub const SWFO_NEEDDISPATCH: i32 = 1;
+/// SVGIO_BACKGROUND (shobjidl.h).
+pub const SVGIO_BACKGROUND: u32 = 0;
+
+pub const CLSID_ShellWindows = GUID.parse("9BA05972-F6A8-11CF-A442-00A0C90A8F39");
+pub const IID_IShellWindows = GUID.parse("85CB6900-4D95-11CF-960C-0080C7F4EE85");
+pub const IID_IServiceProvider = GUID.parse("6D5140C1-7436-11CE-8034-00AA006009FA");
+pub const SID_STopLevelBrowser = GUID.parse("4C96BE40-915C-11CF-99D3-00AA004AE837");
+pub const IID_IShellBrowser = GUID.parse("000214E2-0000-0000-C000-000000000046");
+pub const IID_IDispatch = GUID.parse("00020400-0000-0000-C000-000000000046");
+pub const IID_IShellFolderViewDual = GUID.parse("E7A1AF80-4D96-11CF-960C-0080C7F4EE85");
+pub const IID_IShellDispatch2 = GUID.parse("A4C6892C-3BA9-11D2-9DEA-00C04FB16162");
+
+/// The IUnknown and IDispatch slots every dual interface below starts with.
+pub const IDispatchVtbl = extern struct {
+    unknown: IUnknownVtbl,
+    GetTypeInfoCount: *const anyopaque,
+    GetTypeInfo: *const anyopaque,
+    GetIDsOfNames: *const anyopaque,
+    Invoke: *const anyopaque,
+};
+
+/// The slots are in exdisp.h, shobjidl.h and shldisp.h order; the test
+/// below pins the index of each method used.
+pub const IShellWindows = extern struct {
+    vtable: *const Vtbl,
+    pub const Vtbl = extern struct {
+        dispatch: IDispatchVtbl,
+        get_Count: *const anyopaque,
+        Item: *const anyopaque,
+        _NewEnum: *const anyopaque,
+        Register: *const anyopaque,
+        RegisterPending: *const anyopaque,
+        Revoke: *const anyopaque,
+        OnNavigate: *const anyopaque,
+        OnActivated: *const anyopaque,
+        FindWindowSW: *const fn (*IShellWindows, *const VARIANT, *const VARIANT, i32, *i32, i32, *?*anyopaque) callconv(.winapi) HRESULT,
+    };
+};
+
+pub const IServiceProvider = extern struct {
+    vtable: *const Vtbl,
+    pub const Vtbl = extern struct {
+        unknown: IUnknownVtbl,
+        QueryService: *const fn (*IServiceProvider, *const GUID, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+    };
+};
+
+pub const IShellBrowser = extern struct {
+    vtable: *const Vtbl,
+    pub const Vtbl = extern struct {
+        unknown: IUnknownVtbl,
+        GetWindow: *const anyopaque,
+        ContextSensitiveHelp: *const anyopaque,
+        InsertMenusSB: *const anyopaque,
+        SetMenuSB: *const anyopaque,
+        RemoveMenusSB: *const anyopaque,
+        SetStatusTextSB: *const anyopaque,
+        EnableModelessSB: *const anyopaque,
+        TranslateAcceleratorSB: *const anyopaque,
+        BrowseObject: *const anyopaque,
+        GetViewStateStream: *const anyopaque,
+        GetControlWindow: *const anyopaque,
+        SendControlMsg: *const anyopaque,
+        QueryActiveShellView: *const fn (*IShellBrowser, *?*anyopaque) callconv(.winapi) HRESULT,
+    };
+};
+
+pub const IShellView = extern struct {
+    vtable: *const Vtbl,
+    pub const Vtbl = extern struct {
+        unknown: IUnknownVtbl,
+        GetWindow: *const anyopaque,
+        ContextSensitiveHelp: *const anyopaque,
+        TranslateAccelerator: *const anyopaque,
+        EnableModeless: *const anyopaque,
+        UIActivate: *const anyopaque,
+        Refresh: *const anyopaque,
+        CreateViewWindow: *const anyopaque,
+        DestroyViewWindow: *const anyopaque,
+        GetCurrentInfo: *const anyopaque,
+        AddPropertySheetPages: *const anyopaque,
+        SaveViewState: *const anyopaque,
+        SelectItem: *const anyopaque,
+        GetItemObject: *const fn (*IShellView, u32, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
+    };
+};
+
+pub const IShellFolderViewDual = extern struct {
+    vtable: *const Vtbl,
+    pub const Vtbl = extern struct {
+        dispatch: IDispatchVtbl,
+        get_Application: *const fn (*IShellFolderViewDual, *?*anyopaque) callconv(.winapi) HRESULT,
+    };
+};
+
+pub const IShellDispatch2 = extern struct {
+    vtable: *const Vtbl,
+    pub const Vtbl = extern struct {
+        dispatch: IDispatchVtbl,
+        /// IShellDispatch: get_Application through ControlPanelItem.
+        shell_dispatch: [23]*const anyopaque,
+        IsRestricted: *const anyopaque,
+        ShellExecute: *const fn (*IShellDispatch2, BSTR, VARIANT, VARIANT, VARIANT, VARIANT) callconv(.winapi) HRESULT,
+    };
+};
+
+/// Releases a COM interface pointer through its IUnknown slots.
+fn release(object: *anyopaque) void {
+    const vtable: *const *const IUnknownVtbl = @ptrCast(@alignCast(object));
+    _ = vtable.*.Release(object);
+}
+
+fn queryInterface(object: *anyopaque, iid: *const GUID) ?*anyopaque {
+    const vtable: *const *const IUnknownVtbl = @ptrCast(@alignCast(object));
+    var result: ?*anyopaque = null;
+    if (vtable.*.QueryInterface(object, iid, &result) < 0) return null;
+    return result;
+}
+
+/// Starts `file` in `directory` through the desktop's shell, so it runs
+/// as the signed-in user even when this process is elevated: the shell
+/// window's IShellDispatch2::ShellExecute, the approach of Raymond Chen's
+/// "How can I launch an unelevated process from my elevated process"
+/// (The Old New Thing, 2013), which Tauri's and electron-builder's NSIS
+/// plugins also take. False when there is no desktop shell to ask.
+pub fn shellExecuteAsDesktopUser(file: [*:0]const u16, directory: [*:0]const u16) bool {
+    const initialized = CoInitializeEx(null, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    defer if (initialized >= 0) CoUninitialize();
+
+    var windows_object: ?*anyopaque = null;
+    if (CoCreateInstance(&CLSID_ShellWindows, null, CLSCTX_ALL, &IID_IShellWindows, &windows_object) < 0) return false;
+    const shell_windows: *IShellWindows = @ptrCast(@alignCast(windows_object orelse return false));
+    defer release(shell_windows);
+
+    // CSIDL_DESKTOP (0) as a VT_I4 location: the desktop window.
+    const location: VARIANT = .{ .vt = VT_I4 };
+    const location_root: VARIANT = .{};
+    var hwnd: i32 = 0;
+    var desktop: ?*anyopaque = null;
+    if (shell_windows.vtable.FindWindowSW(shell_windows, &location, &location_root, SWC_DESKTOP, &hwnd, SWFO_NEEDDISPATCH, &desktop) != 0) return false;
+    const desktop_object = desktop orelse return false;
+    defer release(desktop_object);
+
+    const provider: *IServiceProvider = @ptrCast(@alignCast(queryInterface(desktop_object, &IID_IServiceProvider) orelse return false));
+    defer release(provider);
+    var browser_object: ?*anyopaque = null;
+    if (provider.vtable.QueryService(provider, &SID_STopLevelBrowser, &IID_IShellBrowser, &browser_object) < 0) return false;
+    const browser: *IShellBrowser = @ptrCast(@alignCast(browser_object orelse return false));
+    defer release(browser);
+
+    var view_object: ?*anyopaque = null;
+    if (browser.vtable.QueryActiveShellView(browser, &view_object) < 0) return false;
+    const view: *IShellView = @ptrCast(@alignCast(view_object orelse return false));
+    defer release(view);
+    var background: ?*anyopaque = null;
+    if (view.vtable.GetItemObject(view, SVGIO_BACKGROUND, &IID_IDispatch, &background) < 0) return false;
+    const background_object = background orelse return false;
+    defer release(background_object);
+
+    const folder_view: *IShellFolderViewDual = @ptrCast(@alignCast(queryInterface(background_object, &IID_IShellFolderViewDual) orelse return false));
+    defer release(folder_view);
+    var application: ?*anyopaque = null;
+    if (folder_view.vtable.get_Application(folder_view, &application) < 0) return false;
+    const application_object = application orelse return false;
+    defer release(application_object);
+    const shell: *IShellDispatch2 = @ptrCast(@alignCast(queryInterface(application_object, &IID_IShellDispatch2) orelse return false));
+    defer release(shell);
+
+    const file_b = SysAllocString(file) orelse return false;
+    defer SysFreeString(file_b);
+    const empty_b = SysAllocString(std.unicode.utf8ToUtf16LeStringLiteral("")) orelse return false;
+    defer SysFreeString(empty_b);
+    const directory_b = SysAllocString(directory) orelse return false;
+    defer SysFreeString(directory_b);
+    var arguments: VARIANT = .{ .vt = VT_BSTR };
+    arguments.value[0] = @intFromPtr(empty_b);
+    var working_directory: VARIANT = .{ .vt = VT_BSTR };
+    working_directory.value[0] = @intFromPtr(directory_b);
+    var operation: VARIANT = .{ .vt = VT_BSTR };
+    operation.value[0] = @intFromPtr(empty_b);
+    var show: VARIANT = .{ .vt = VT_I4 };
+    show.value[0] = @intCast(SW_SHOWNORMAL);
+    return shell.vtable.ShellExecute(shell, file_b, arguments, working_directory, operation, show) >= 0;
+}
+
 pub extern "kernel32" fn GetLastError() callconv(.winapi) DWORD;
 pub extern "kernel32" fn GetModuleFileNameW(hModule: ?HANDLE, lpFilename: [*]u16, nSize: DWORD) callconv(.winapi) DWORD;
 pub extern "kernel32" fn GetCommandLineW() callconv(.winapi) [*:0]u16;
@@ -256,6 +460,11 @@ pub extern "ole32" fn CoInitializeEx(pvReserved: ?*anyopaque, dwCoInit: DWORD) c
 pub extern "ole32" fn CoUninitialize() callconv(.winapi) void;
 pub extern "ole32" fn CoCreateInstance(rclsid: *const GUID, pUnkOuter: ?*anyopaque, dwClsContext: DWORD, riid: *const GUID, ppv: *?*anyopaque) callconv(.winapi) HRESULT;
 pub extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(.winapi) void;
+
+pub extern "oleaut32" fn SysAllocString(psz: [*:0]const u16) callconv(.winapi) ?BSTR;
+pub extern "oleaut32" fn SysFreeString(bstrString: ?BSTR) callconv(.winapi) void;
+
+pub extern "urlmon" fn URLDownloadToFileW(pCaller: ?*anyopaque, szURL: [*:0]const u16, szFileName: [*:0]const u16, dwReserved: DWORD, lpfnCB: ?*anyopaque) callconv(.winapi) HRESULT;
 
 pub extern "advapi32" fn RegCreateKeyExW(hKey: HKEY, lpSubKey: [*:0]const u16, Reserved: DWORD, lpClass: ?[*:0]const u16, dwOptions: DWORD, samDesired: DWORD, lpSecurityAttributes: ?*anyopaque, phkResult: *HKEY, lpdwDisposition: ?*DWORD) callconv(.winapi) i32;
 pub extern "advapi32" fn RegOpenKeyExW(hKey: HKEY, lpSubKey: [*:0]const u16, ulOptions: DWORD, samDesired: DWORD, phkResult: *HKEY) callconv(.winapi) i32;
@@ -317,4 +526,16 @@ test "GUIDs parse from their registry form" {
     try std.testing.expectEqual(@as(u8, 0x46), guid.data4[7]);
     try std.testing.expectEqual(@as(usize, if (@sizeOf(usize) == 8) 24 else 16), @sizeOf(PROPVARIANT));
     if (@sizeOf(usize) == 8) try std.testing.expectEqual(@as(usize, 112), @sizeOf(SHELLEXECUTEINFOW));
+}
+
+test "the shell interfaces put each method in its header slot" {
+    const slot = @sizeOf(usize);
+    try std.testing.expectEqual(@as(usize, if (slot == 8) 24 else 16), @sizeOf(VARIANT));
+    // Indices from the C vtables in exdisp.h, shobjidl.h and shldisp.h.
+    try std.testing.expectEqual(15 * slot, @offsetOf(IShellWindows.Vtbl, "FindWindowSW"));
+    try std.testing.expectEqual(3 * slot, @offsetOf(IServiceProvider.Vtbl, "QueryService"));
+    try std.testing.expectEqual(15 * slot, @offsetOf(IShellBrowser.Vtbl, "QueryActiveShellView"));
+    try std.testing.expectEqual(15 * slot, @offsetOf(IShellView.Vtbl, "GetItemObject"));
+    try std.testing.expectEqual(7 * slot, @offsetOf(IShellFolderViewDual.Vtbl, "get_Application"));
+    try std.testing.expectEqual(31 * slot, @offsetOf(IShellDispatch2.Vtbl, "ShellExecute"));
 }

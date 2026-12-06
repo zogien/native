@@ -20,7 +20,7 @@ Who runs the update depends on the platform:
     </tr>
     <tr>
       <td>Windows</td>
-      <td>The app runs it: it asks the updater to check, download, and restart, follows its progress, and shows its own UI (see <a href="#drive-updates-from-the-app">Drive updates from the app</a>). Apps installed by the SDK's setup program, <a href="/docs/packaging#per-user-installer">per user</a> or <a href="/docs/packaging#installer-for-all-users">for all users</a>. For a per-user install, a downloaded release is staged beside the installed one and moves into place when the app restarts or next launches. An install for all users installs it when the app restarts, after one UAC prompt.</td>
+      <td>The app runs it: it asks the updater to check, download, and restart, follows its progress, and shows its own UI (see <a href="#drive-updates-from-the-app">Drive updates from the app</a>). Apps installed by the SDK's <a href="/docs/packaging#installer">installer</a> (or the setup program of SDK versions before it), for the current user or for all users, in the default folder or one the user chose. For a per-user install, a downloaded release is staged beside the installed one and moves into place when the app restarts or next launches. An install for all users installs it when the app restarts, after one UAC prompt.</td>
     </tr>
     <tr>
       <td>Linux</td>
@@ -142,7 +142,7 @@ That ZIP contains exactly the packaged `.app`. Do not use the user-facing DMG as
 
 ### Windows
 
-Package the app with the setup program for new installs and the update archive for existing ones:
+Package the app with the installer for new installs and the update archive for existing ones:
 
 ```bash
 native build
@@ -156,7 +156,7 @@ zig-out/package/my-app-1.1.0-windows-x86_64-setup.exe
 zig-out/package/my-app-1.1.0-windows-x86_64-update.zip
 ```
 
-The update archive is the same install image the setup program carries. Code-sign `zig-out/bin/my-app.exe` before `native package` so both carry the signed executable. When the manifest enables updates, `zig build package` on Windows requests both.
+The update archive is the same install image the [installer](/docs/packaging#installer) installs, which needs NSIS on the packaging host. With the manifest's `installer.sign_command`, packaging signs the executables and the launcher before it builds either, so both carry the signed files; otherwise code-sign `zig-out/bin/my-app.exe` before `native package`. When the manifest enables updates, `zig build package` on Windows requests both.
 
 ### Linux
 
@@ -409,7 +409,7 @@ export function updateVersion(model: Model): Uint8Array {
 
 A staged release waits in `ready` until the app asks to restart, and otherwise:
 
-- On a per-user Windows install it applies at the next launch: the launcher the setup program installed moves it into place before it starts the app, whichever way the app is opened (Start menu, a document, a link). An install for all users never installs a release at launch; it stays `ready` until the app asks to restart.
+- On a per-user Windows install it applies at the next launch: the launcher the installer installed moves it into place before it starts the app, whichever way the app is opened (Start menu, a document, a link). An install for all users never installs a release at launch; it stays `ready` until the app asks to restart.
 - On a user-writable macOS install it installs when the app quits normally: a helper replaces the `.app` once the process has exited, without reopening it. A release staged before a crash or a forced quit stays `ready` at the next launch and installs at the next quit.
 - On Linux it installs when the app quits normally: the new AppImage replaces the running one, which the AppImage runtime keeps open until the app exits. A release staged before a crash or a forced quit stays `ready` at the next launch and installs at the next quit.
 
@@ -475,7 +475,7 @@ Unsigned and ad-hoc apps can use the Ed25519 trust path for development. Public 
 
 - macOS requests administrator approval when the bundle or its parent is not writable, or the bundle belongs to another user. Authorized installs require a canonical path on the writable system Data volume, a Developer ID app without the App Sandbox entitlement, and its same-team helper. Translocated apps, external or network volumes, and read-only disks cannot use authorization.
 - The system job starts the bundled helper by path using the deprecated `SMJobSubmit` API. For this launch, each path component must belong to root, an administrator, or the user requesting the update. Group write access is allowed only for wheel or admin. World write access and ACL entries that grant write access prevent the launch. A standard user can update an app an administrator installed in `/Applications`, and an app they dragged there with Finder themselves; the bundle keeps its owner. A path another standard user can modify reports `read_only`.
-- Windows: apps installed by the SDK's setup program update; a development build or a copied folder reports `not_installed`. An install for all users updates through one UAC prompt on an explicit `restart`, never automatically at launch; declining the prompt answers `restart_failed`, and the release stays `ready`. Its elevated launcher verifies the signed feed again with the keys the installed version carries. The updater does not check the Authenticode signature of a release, and the previous version stays in `app.prev\` without an automatic rollback.
+- Windows: apps installed by the SDK's installer (or the setup program of SDK versions before it) update, whichever folder they were installed in; a development build or a copied folder reports `not_installed`. An install counts as for all users when HKLM's uninstall entry records its folder. An install for all users updates through one UAC prompt on an explicit `restart`, never automatically at launch; declining the prompt answers `restart_failed`, and the release stays `ready`. Its elevated launcher verifies the signed feed again with the keys the installed version carries. The updater does not check the Authenticode signature of a release, and the previous version stays in `app.prev\` without an automatic rollback.
 - Linux: only AppImages update. An app installed from a `.deb` or `.rpm` package, a Flatpak, or the plain artifact directory reports `not_installed`. An AppImage in a folder the user cannot write, or reached through a symbolic link, reports `read_only`: the rename would fail, or would replace the link instead of the AppImage. The updated AppImage keeps the file name the user gave it, so links and launchers that point at it keep working, and a version in that name stays the old one. The previous AppImage is not kept.
 - Full releases are supported: a ZIP, or the whole AppImage. Delta updates, channels, phased rollout, skipped-version preferences, and automatic background installation are not implemented yet.
 - An app renamed in Finder is supported; the update ZIP may keep its original bundle filename.

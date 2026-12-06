@@ -1,5 +1,6 @@
 //! The Windows half of the updater (engine.zig) for apps installed by
-//! the SDK's setup program (src/windows_install):
+//! the SDK's installer (src/tooling/windows_nsis.zig), or the setup
+//! program of SDK versions before it, in any folder (src/windows_install):
 //!
 //!   <root>\<name>.exe    the launcher
 //!   <root>\app\          the running version (this executable is app\bin\<name>.exe)

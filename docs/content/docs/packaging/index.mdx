@@ -138,6 +138,10 @@ The manifest drives packaging metadata:
       <td><code>dmg</code></td>
       <td>Optional macOS disk-image branding and Finder layout; defaults already produce a styled drag-to-Applications image</td>
     </tr>
+    <tr>
+      <td><code>installer</code></td>
+      <td>Optional Windows installer settings: who it installs for, license, languages, shortcuts, hooks, WebView2 and signing (see <a href="#installer">Installer</a>)</td>
+    </tr>
   </tbody>
 </table>
 
@@ -298,13 +302,23 @@ Windows packaging is in early development. The packager copies the binary and as
 
 The artifact keeps the executable in `bin\` and mirrors the asset tree at its app-relative path under `resources\` (`resources\assets\`, or `resources\dist\` for frontend assets). When the executable runs from `bin\`, the packaged app reads relative asset paths such as `assets/fonts/mono.ttf`, and serves a relative WebView asset root, from that `resources\` directory, whatever the working directory of the launch. A development binary outside `bin\`, or an asset missing from the package, keeps resolving against the working directory. Linux artifacts use the same layout for startup asset reads; the Linux WebView host still serves its asset root from the working directory.
 
-### Per-user installer
+### Installer
 
 ```bash
 native package --target windows --manifest app.json --binary zig-out/bin/MyApp.exe --installer
 ```
 
-`--installer` also writes `<name>-<version>-windows-<arch>-setup.exe` beside the artifact directory, for the architecture of the packaged executable. Running it installs the app for the current user, without administrator rights, and then starts it:
+`--installer` also writes `<name>-<version>-windows-<arch>-setup.exe` beside the artifact directory, for the architecture of the packaged executable. It is an [NSIS](https://nsis.sourceforge.io/) installer, the installer technology Electron and Tauri also use: a wizard with a welcome page, the license, the choice of who to install for, the install folder, the Start menu folder, and a finish page that can start the app and create a desktop shortcut. The wizard speaks English and Simplified Chinese.
+
+**Prerequisite: NSIS 3.08 or later** on the packaging host, on Windows, macOS or Linux. The SDK never downloads it:
+
+- Windows: `winget install NSIS.NSIS` or `choco install nsis`
+- Debian and Ubuntu: `apt install nsis`
+- macOS: `brew install makensis`
+
+Packaging looks for makensis in this order: `--makensis <path>`, `makensis` on `PATH`, then on Windows the folder NSIS's own installer recorded (the default value of `HKLM\Software\WOW6432Node\NSIS`, then `HKLM\Software\NSIS`, which also finds a winget install in a custom folder), then `%ProgramFiles(x86)%\NSIS` and `%ProgramFiles%\NSIS`. Without one, packaging stops before it writes anything and says how to install it. An app with updates needs NSIS for `zig build package` on Windows too, which builds the installer beside the update archive.
+
+#### What it installs
 
 <table>
   <thead>
@@ -316,79 +330,130 @@ native package --target windows --manifest app.json --binary zig-out/bin/MyApp.e
   <tbody>
     <tr>
       <td>The app</td>
-      <td><code>{"%LOCALAPPDATA%\\Programs\\<display name>\\app\\"}</code>, the artifact directory</td>
+      <td><code>{"<folder>\\app\\"}</code>, the artifact directory. The default folder is <code>{"%LOCALAPPDATA%\\Programs\\<display name>"}</code> for the current user and <code>{"%ProgramFiles%\\<display name>"}</code> for all users; the folder of an earlier installation when there is one</td>
     </tr>
     <tr>
       <td>The launcher</td>
-      <td><code>{"%LOCALAPPDATA%\\Programs\\<display name>\\<name>.exe"}</code>, at a path that stays the same across versions; it starts <code>{"app\\bin\\<name>.exe"}</code> with the arguments it received</td>
+      <td><code>{"<folder>\\<name>.exe"}</code>, at a path that stays the same across versions; it starts <code>{"app\\bin\\<name>.exe"}</code> with the arguments it received</td>
     </tr>
     <tr>
-      <td>Start menu shortcut</td>
-      <td>Points at the launcher and carries the app's bundle id as its AppUserModelID, the id the app's process also claims, so taskbar grouping and pins follow the app</td>
+      <td>The uninstaller</td>
+      <td><code>{"<folder>\\uninstall.exe"}</code></td>
+    </tr>
+    <tr>
+      <td>Shortcuts</td>
+      <td>In the Start menu folder the user chose, and on the desktop when the finish page's box is checked. They point at the launcher and carry the app's bundle id as their AppUserModelID, the id the app's process also claims, so taskbar grouping and pins follow the app</td>
     </tr>
     <tr>
       <td>Settings &gt; Apps entry</td>
-      <td><code>{"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\<bundle-id>"}</code></td>
+      <td><code>{"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\<bundle-id>"}</code>, under HKCU for the current user or HKLM for all users</td>
     </tr>
     <tr>
       <td>File associations and URL schemes</td>
-      <td>The manifest's <code>file_associations</code> and <code>url_schemes</code>, under <code>HKCU\Software\Classes</code>, opening through the launcher</td>
+      <td>The manifest's <code>file_associations</code> and <code>url_schemes</code>, under <code>Software\Classes</code> of the same hive, opening through the launcher</td>
     </tr>
   </tbody>
 </table>
 
-Running a setup program again reinstalls or replaces the installed version; the app must not be running. `--silent` installs without dialogs and without starting the app, and exits with code 2 while the app runs. The setup program checks its own payload against the SHA-256 it carries before installing anything.
+Running an installer over an installation asks to close the app while it runs, then replaces the installed version (and any staged or previous one) with its own. It refuses a folder that holds another app. An installation for the current user never asks for administrator rights, so it refuses a folder the user cannot write to.
 
-An installed app can update itself: add `--update-archive` to also write the archive the [updater](/docs/updates) downloads, the same install image as the setup program's.
+Uninstall from Settings &gt; Apps. The uninstaller removes the shortcuts, the registry entries (including the notification identity the app registers under `Software\Classes\AppUserModelId\<bundle-id>`), the launcher, the app's folders and itself; other files in the folder, and the app's data under `%LOCALAPPDATA%\<bundle-id>`, stay.
 
-Uninstall from Settings > Apps, or run `<name>.exe --uninstall` (`--silent` skips the confirmation). It removes the shortcut, the registry entries (including the notification identity the app registers under `HKCU\Software\Classes\AppUserModelId\<bundle-id>`) and the install folder. The app's data under `%LOCALAPPDATA%\<bundle-id>` stays.
+#### Who it installs for
 
-The SDK does not sign the setup program or the launcher. Sign `bin\<name>.exe` before packaging and the setup program after it; the launcher the setup program installs stays unsigned.
+`installer.install_mode` in the manifest decides, and `--install-scope user|machine` replaces it for one package:
 
-### Installer for all users
-
-```bash
-native package --target windows --manifest app.json --binary zig-out/bin/MyApp.exe --installer --install-scope machine
-```
-
-`--install-scope machine` writes a setup program that installs the app for every user of the computer. It asks for administrator approval through a UAC prompt, installs, and then starts the app as the user who ran it, without administrator rights. `--install-scope user` is the per-user installer above and the default. The flag requires `--installer` and `--target windows`.
-
-<table>
-  <thead>
-    <tr>
-      <th>Installed</th>
-      <th>Where</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td>The app</td>
-      <td><code>{"%ProgramFiles%\\<display name>\\app\\"}</code>; users run it but cannot change it</td>
-    </tr>
-    <tr>
-      <td>The launcher</td>
-      <td><code>{"%ProgramFiles%\\<display name>\\<name>.exe"}</code></td>
-    </tr>
-    <tr>
-      <td>Start menu shortcut</td>
-      <td>In the Start menu of every user</td>
-    </tr>
-    <tr>
-      <td>Settings &gt; Apps entry</td>
-      <td><code>{"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\<bundle-id>"}</code></td>
-    </tr>
-    <tr>
-      <td>File associations and URL schemes</td>
-      <td>Under <code>HKLM\Software\Classes</code>; a user's own <code>HKCU\Software\Classes</code> entries still take precedence for that user</td>
-    </tr>
-  </tbody>
-</table>
-
-The setup program refuses to install for all users while the current account has its own per-user installation of the app; uninstall that one first. It does not move a per-user installation. `--silent` skips the dialogs as before; a process that already runs elevated, such as a deployment tool running as an administrator, installs without the UAC prompt. Running a setup program for all users again updates that installation.
-
-Uninstall from Settings > Apps, or run `<name>.exe --uninstall`; removing an installation for all users also asks for administrator approval. Each user's app data stays.
+- `"current_user"` (the default): no administrator rights.
+- `"per_machine"`: every user of the computer. The installer asks for administrator approval through the UAC prompt, and starts the app on the finish page as the signed-in user, not as administrator. It refuses to install while the current account has a per-user installation of the app: that one's classes would shadow the shared ones. Uninstall it first.
+- `"both"`: administrators choose on an install-mode page; other users install for themselves. An earlier installation's scope is preselected.
 
 Both scopes use the same update archive. An app installed for all users updates on restart, after one UAC prompt (see [Updates](/docs/updates#current-limits)).
+
+#### Silent installs
+
+`/S` installs and uninstalls without the wizard; `/D=<folder>` (last on the command line, unquoted) picks the folder. A silent install does not start the app, creates the desktop shortcut when `desktop_shortcut` is on, and exits with code 2 while the app runs. A silent install for all users still needs an elevated caller, such as a deployment tool running as an administrator. With `install_mode` `"both"`, `/AllUsers` and `/CurrentUser` pick the scope.
+
+#### Configure it in the manifest
+
+```json:app.json
+"installer": {
+  "install_mode": "both",
+  "license": "LICENSE.rtf",
+  "languages": ["zh-CN", "en-US"],
+  "webview2_min_version": "110.0.1587.40",
+  "sign_command": "signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /a %1"
+}
+```
+
+<table>
+  <thead>
+    <tr>
+      <th>Key</th>
+      <th>Default</th>
+      <th>Meaning</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>install_mode</code></td>
+      <td><code>"current_user"</code></td>
+      <td><code>"current_user"</code>, <code>"per_machine"</code> or <code>"both"</code></td>
+    </tr>
+    <tr>
+      <td><code>allow_change_directory</code></td>
+      <td><code>true</code></td>
+      <td>Show the directory page</td>
+    </tr>
+    <tr>
+      <td><code>license</code></td>
+      <td>none</td>
+      <td>A project-relative <code>.txt</code> or <code>.rtf</code> file shown on the license page. Save a <code>.txt</code> license as UTF-8 with a byte order mark</td>
+    </tr>
+    <tr>
+      <td><code>languages</code></td>
+      <td><code>["en-US", "zh-CN"]</code></td>
+      <td>The wizard's languages: <code>"en-US"</code> and <code>"zh-CN"</code>. The installer shows the system's language when it is listed, the first one otherwise</td>
+    </tr>
+    <tr>
+      <td><code>desktop_shortcut</code></td>
+      <td><code>true</code></td>
+      <td>Whether the finish page's desktop-shortcut box starts checked, and whether a silent install creates the shortcut</td>
+    </tr>
+    <tr>
+      <td><code>run_after_finish</code></td>
+      <td><code>true</code></td>
+      <td>Whether the finish page's box to start the app starts checked</td>
+    </tr>
+    <tr>
+      <td><code>hooks</code></td>
+      <td>none</td>
+      <td>A project-relative <code>.nsh</code> file that defines any of the macros <code>NATIVE_HOOK_PREINSTALL</code>, <code>NATIVE_HOOK_POSTINSTALL</code>, <code>NATIVE_HOOK_PREUNINSTALL</code> and <code>NATIVE_HOOK_POSTUNINSTALL</code>. Pre-install runs after the checks, before the installed version is replaced; post-install after everything is in place</td>
+    </tr>
+    <tr>
+      <td><code>webview2</code></td>
+      <td><code>"download_bootstrapper"</code></td>
+      <td>For apps that ship the WebView2 layer: <code>"download_bootstrapper"</code> installs the Evergreen WebView2 runtime when it is missing, downloading Microsoft's bootstrapper during the install; <code>"skip"</code> never checks. Native-rendered apps never check</td>
+    </tr>
+    <tr>
+      <td><code>webview2_min_version</code></td>
+      <td>none</td>
+      <td>A runtime version such as <code>"110.0.1587.40"</code>; an older installed runtime is updated through Microsoft's updater</td>
+    </tr>
+    <tr>
+      <td><code>sign_command</code></td>
+      <td>none</td>
+      <td>A command that signs one file, named <code>%1</code>; see below</td>
+    </tr>
+  </tbody>
+</table>
+
+`native validate` checks the object, and packaging refuses unknown keys and values, and a license or hooks file it cannot read.
+
+#### Signing
+
+`sign_command` signs everything the installer puts on the computer. Packaging runs it on `bin\<name>.exe`, on `bin\<name>_services.exe` when the app has services, and on the launcher, before it builds the update archive and the installer from them; makensis runs it on the installer and on the uninstaller it embeds (`!finalize` and `!uninstfinalize`). A command that fails stops packaging.
+
+The command is split into words at spaces; double quotes keep a word's spaces together. `%1` is replaced by the file's path. It runs without a shell, in the manifest's folder, so it may not contain `$`, `'`, backticks or `%` other than `%1`; to read a secret from the environment or run several steps, point it at a script. Any signer works: `signtool`, `osslsigncode` on Linux and macOS, or a cloud signing tool.
 
 ## Frontend assets
 

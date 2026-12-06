@@ -265,6 +265,12 @@ pub fn build(b: *std.Build) void {
     const json_tests = testArtifact(b, json_mod);
     const app_runner_assets_tests = testArtifact(b, app_runner_assets_mod);
     const windows_install_tests = testArtifact(b, windows_install_mod);
+    // The NSIS installer generator on its own: its compile test runs
+    // wherever makensis 3.08+ is installed (the Windows CI runner has it)
+    // and skips elsewhere.
+    const windows_nsis_mod = module(b, target, optimize, "src/tooling/windows_nsis.zig");
+    windows_nsis_mod.addImport("windows_install_config", module(b, target, optimize, "src/windows_install/config.zig"));
+    const windows_nsis_tests = testArtifact(b, windows_nsis_mod);
     const canvas_tests = testArtifact(b, canvas_mod);
     // Keep the GTK software-present damage math in a C-only executable: it
     // exercises the production helper without requiring GTK headers, a
@@ -493,9 +499,9 @@ pub fn build(b: *std.Build) void {
     const windows_launcher_x86_64 = windowsLauncher(b, .x86_64).getEmittedBin();
     const windows_launcher_aarch64 = windowsLauncher(b, .aarch64).getEmittedBin();
     tooling_mod.addImport("windows_install_config", module(b, target, optimize, "src/windows_install/config.zig"));
-    tooling_mod.addImport("windows_install_payload", module(b, target, optimize, "src/windows_install/payload.zig"));
-    // `native package --installer` writes the Windows setup program and
-    // launcher from these prebuilt copies, so packaging needs no compiler.
+    // `native package --installer` and `--update-archive` put these
+    // prebuilt launchers into the install image, so packaging needs no
+    // compiler.
     tooling_mod.addAnonymousImport("windows_launcher_x86_64", .{ .root_source_file = windows_launcher_x86_64 });
     tooling_mod.addAnonymousImport("windows_launcher_aarch64", .{ .root_source_file = windows_launcher_aarch64 });
     tooling_mod.addIncludePath(b.path("third_party/sqlite"));
@@ -621,7 +627,6 @@ pub fn build(b: *std.Build) void {
     host_tooling_mod.addImport("sqlite_engine", module(b, host_target, optimize, "src/runtime/sqlite_engine.zig"));
     host_tooling_mod.addImport("update_feed", host_update_feed_mod);
     host_tooling_mod.addImport("windows_install_config", module(b, host_target, optimize, "src/windows_install/config.zig"));
-    host_tooling_mod.addImport("windows_install_payload", module(b, host_target, optimize, "src/windows_install/payload.zig"));
     host_tooling_mod.addAnonymousImport("windows_launcher_x86_64", .{ .root_source_file = windows_launcher_x86_64 });
     host_tooling_mod.addAnonymousImport("windows_launcher_aarch64", .{ .root_source_file = windows_launcher_aarch64 });
     host_tooling_mod.addIncludePath(b.path("third_party/sqlite"));
@@ -970,6 +975,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(json_tests).step);
     test_step.dependOn(&b.addRunArtifact(app_runner_assets_tests).step);
     test_step.dependOn(&b.addRunArtifact(windows_install_tests).step);
+    test_step.dependOn(&b.addRunArtifact(windows_nsis_tests).step);
     test_step.dependOn(&b.addRunArtifact(app_runner_window_placement_tests).step);
     test_step.dependOn(&app_runner_test_run.step);
     test_step.dependOn(&b.addRunArtifact(canvas_tests).step);
@@ -3017,7 +3023,8 @@ pub fn build(b: *std.Build) void {
     addTestStep(b, "test-app-dirs", "Run app directory module tests", app_dirs_tests);
     addTestStep(b, "test-trace", "Run trace module tests", trace_tests);
     addTestStep(b, "test-app-manifest", "Run app manifest module tests", app_manifest_tests);
-    addTestStep(b, "test-windows-install", "Run Windows setup, launcher and install switch tests", windows_install_tests);
+    addTestStep(b, "test-windows-install", "Run Windows launcher, installer helper and install switch tests", windows_install_tests);
+    addTestStep(b, "test-windows-nsis", "Run the Windows NSIS installer generator tests, compiling with makensis when installed", windows_nsis_tests);
     addTestStep(b, "test-diagnostics", "Run diagnostics module tests", diagnostics_tests);
     addTestStep(b, "test-platform-info", "Run platform info module tests", platform_info_tests);
     addTestStep(b, "test-json", "Run JSON primitive tests", json_tests);
@@ -4882,8 +4889,9 @@ fn cliBuildCommit(b: *std.Build) []const u8 {
     return trimmed;
 }
 
-/// The Windows setup program, launcher and uninstaller of installed apps
-/// (src/windows_install), built for one Windows architecture.
+/// The launcher, installer helper and earlier-setup uninstaller of
+/// installed apps (src/windows_install), built for one Windows
+/// architecture.
 fn windowsLauncher(b: *std.Build, arch: std.Target.Cpu.Arch) *std.Build.Step.Compile {
     const target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .windows });
     const launcher = b.addExecutable(.{

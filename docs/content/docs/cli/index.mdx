@@ -156,6 +156,12 @@ Package the app for distribution. The manifest is picked up at `app.json` (falli
   <dd>Name of a <code>notarytool</code> Keychain profile created with <code>xcrun notarytool store-credentials</code>.</dd>
   <dt><code>--archive</code></dt>
   <dd>Create a distributable archive. On macOS this is a styled DMG with the app, an Applications alias, a generated or custom background, and the Finder layout declared by the app manifest.</dd>
+  <dt><code>--installer</code></dt>
+  <dd>Windows: also build the NSIS installer the manifest's <code>installer</code> object describes (see <a href="/docs/packaging#installer">Installer</a>). Needs NSIS 3.08 or later.</dd>
+  <dt><code>--install-scope</code></dt>
+  <dd>With <code>--installer</code>: install for the current <code>user</code> or for all users (<code>machine</code>), replacing the manifest's <code>installer.install_mode</code>.</dd>
+  <dt><code>--makensis</code></dt>
+  <dd>With <code>--installer</code>: the makensis to build with, instead of looking on <code>PATH</code>, in the folder NSIS recorded in the registry, and under Program Files.</dd>
 </dl>
 
 ### Platform shortcuts

@@ -20,7 +20,7 @@ pub const Host = enum { windows, macos_appkit, linux, other };
 /// manifest sets `updates.mode` to `app` get a backend; elsewhere the
 /// updater reports why it cannot update. On Windows and Linux the app
 /// drives updates whatever `mode` says, and only an install the SDK made
-/// (a setup program's install, an AppImage) can update itself. App mode
+/// (the SDK installer's install, an AppImage) can update itself. App mode
 /// on macOS also turns the host's own update UI off. Setting
 /// NATIVE_SDK_UPDATES_FEED_URL replaces the manifest's feed URL to test an
 /// update end to end, and may then name a loopback http:// server; the

@@ -5,6 +5,7 @@ const diagnostics = @import("diagnostics");
 const json_to_zon = @import("json_to_zon.zig");
 const raw_manifest = @import("raw_manifest.zig");
 const web_engine_tool = @import("web_engine.zig");
+const windows_nsis = @import("windows_nsis.zig");
 
 pub const ValidationResult = struct {
     ok: bool,
@@ -65,6 +66,7 @@ pub const Metadata = struct {
     url_schemes: []const UrlSchemeMetadata = &.{},
     updates: UpdateMetadata = .{},
     dmg: DmgMetadata = .{},
+    installer: InstallerMetadata = .{},
 
     pub fn displayName(self: Metadata) []const u8 {
         return self.display_name orelse self.name;
@@ -226,6 +228,13 @@ pub const Metadata = struct {
             if (item.name) |value| allocator.free(value);
         }
         if (self.dmg.items.len > 0) allocator.free(self.dmg.items);
+        inline for (.{ "install_mode", "license", "hooks", "webview2", "webview2_min_version", "sign_command" }) |name| {
+            if (@field(self.installer, name)) |value| allocator.free(value);
+        }
+        if (self.installer.languages) |tags| {
+            for (tags) |tag| allocator.free(tag);
+            allocator.free(tags);
+        }
     }
 };
 
@@ -428,6 +437,91 @@ pub const DmgMetadata = struct {
     applications_link: bool = true,
     items: []const DmgItemMetadata = &.{},
 };
+
+/// The manifest's `installer` object (raw_manifest.RawInstaller); null
+/// strings keep the defaults.
+pub const InstallerMetadata = struct {
+    install_mode: ?[]const u8 = null,
+    allow_change_directory: bool = true,
+    license: ?[]const u8 = null,
+    languages: ?[]const []const u8 = null,
+    desktop_shortcut: bool = true,
+    run_after_finish: bool = true,
+    hooks: ?[]const u8 = null,
+    webview2: ?[]const u8 = null,
+    webview2_min_version: ?[]const u8 = null,
+    sign_command: ?[]const u8 = null,
+
+    pub fn installMode(self: InstallerMetadata) !windows_nsis.InstallMode {
+        const value = self.install_mode orelse return .current_user;
+        return std.meta.stringToEnum(windows_nsis.InstallMode, value) orelse error.InvalidInstallerMode;
+    }
+
+    pub fn webView2Mode(self: InstallerMetadata) !windows_nsis.WebView2Mode {
+        const value = self.webview2 orelse return .download_bootstrapper;
+        return std.meta.stringToEnum(windows_nsis.WebView2Mode, value) orelse error.InvalidWebView2Mode;
+    }
+
+    /// The interface languages, the first the fallback.
+    pub fn languageTags(self: InstallerMetadata) []const []const u8 {
+        return self.languages orelse &windows_nsis.default_languages;
+    }
+};
+
+pub const installer_settings_message = "app manifest installer settings are invalid - install_mode is \"current_user\", \"per_machine\" or \"both\"; license is a project-relative .txt or .rtf file and hooks a project-relative .nsh file, neither with $ or quotes; languages lists distinct supported tags (en-US, zh-CN); webview2 is \"download_bootstrapper\" or \"skip\"; webview2_min_version is a dotted version such as \"110.0.1587.40\"; sign_command is a command line naming the file as %1, without $, ', ` or other %";
+
+/// The `installer` object's values, before any file is read.
+pub fn validateInstallerSettings(allocator: std.mem.Allocator, installer: InstallerMetadata) !void {
+    _ = try installer.installMode();
+    _ = try installer.webView2Mode();
+    if (installer.license) |path| try validateInstallerPath(path, &.{ ".txt", ".rtf" });
+    if (installer.hooks) |path| try validateInstallerPath(path, &.{".nsh"});
+    const tags = installer.languageTags();
+    if (tags.len == 0 or tags.len > windows_nsis.languages.len) return error.InvalidInstallerLanguages;
+    for (tags, 0..) |tag, index| {
+        _ = windows_nsis.findLanguage(tag) orelse return error.InvalidInstallerLanguages;
+        for (tags[0..index]) |earlier| if (std.ascii.eqlIgnoreCase(earlier, tag)) return error.InvalidInstallerLanguages;
+    }
+    if (installer.webview2_min_version) |version| {
+        var parts = std.mem.splitScalar(u8, version, '.');
+        var count: usize = 0;
+        while (parts.next()) |part| : (count += 1) {
+            if (part.len == 0 or part.len > 9) return error.InvalidWebView2MinVersion;
+            for (part) |byte| if (!std.ascii.isDigit(byte)) return error.InvalidWebView2MinVersion;
+        }
+        if (count > 4) return error.InvalidWebView2MinVersion;
+    }
+    if (installer.sign_command) |command| {
+        const words = windows_nsis.parseSignCommand(allocator, command) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.InvalidSignCommand => return error.InvalidSignCommand,
+        };
+        for (words) |word| allocator.free(word);
+        allocator.free(words);
+    }
+}
+
+fn validateInstallerPath(path: []const u8, extensions: []const []const u8) !void {
+    validateRelativePath(path) catch return error.InvalidInstallerPath;
+    windows_nsis.checkCompilePath(path) catch return error.InvalidInstallerPath;
+    for (extensions) |extension| {
+        if (app_icon_tool.pathHasExtension(path, extension)) return;
+    }
+    return error.InvalidInstallerPath;
+}
+
+/// The license and hooks files, relative to the manifest's folder; a
+/// message when one cannot be read.
+pub fn checkInstallerSources(allocator: std.mem.Allocator, io: std.Io, manifest_dir: []const u8, installer: InstallerMetadata) !?[]const u8 {
+    for ([_]?[]const u8{ installer.license, installer.hooks }, [_][]const u8{ "license", "hooks" }) |value, name| {
+        const path = value orelse continue;
+        const resolved = try std.fs.path.join(allocator, &.{ manifest_dir, path });
+        defer allocator.free(resolved);
+        const stat = std.Io.Dir.cwd().statFile(io, resolved, .{}) catch return try std.fmt.allocPrint(allocator, "app manifest installer {s} file {s} could not be read", .{ name, path });
+        if (stat.kind != .file) return try std.fmt.allocPrint(allocator, "app manifest installer {s} {s} is not a file", .{ name, path });
+    }
+    return null;
+}
 
 pub const UpdateMetadata = struct {
     feed_url: ?[]const u8 = null,
@@ -638,6 +732,13 @@ pub fn validateFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) 
     if (try checkDmgSources(allocator, io, std.fs.path.dirname(path) orelse ".", metadata.dmg)) |dmg_message| {
         return .{ .ok = false, .message = dmg_message };
     }
+    validateInstallerSettings(allocator, metadata.installer) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .{ .ok = false, .message = installer_settings_message },
+    };
+    if (try checkInstallerSources(allocator, io, std.fs.path.dirname(path) orelse ".", metadata.installer)) |installer_message| {
+        return .{ .ok = false, .message = installer_message };
+    }
     const manifest_web_engine = parseWebEngine(metadata.web_engine) catch return .{ .ok = false, .message = "app manifest web engine is invalid" };
     const manifest_webview_layer = parseWebViewLayer(metadata.webview_layer) catch return .{ .ok = false, .message = "app manifest webview_layer is invalid - expected \"auto\", \"include\", or \"exclude\"" };
     if (!std.mem.eql(u8, metadata.core_compiler, "external")) {
@@ -789,7 +890,31 @@ fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
         .url_schemes = try convertRawUrlSchemes(allocator, raw.url_schemes),
         .updates = try duplicateRawUpdates(allocator, raw.updates),
         .dmg = try convertRawDmg(allocator, raw.dmg),
+        .installer = try convertRawInstaller(allocator, raw.installer),
     };
+}
+
+fn convertRawInstaller(allocator: std.mem.Allocator, raw: raw_manifest.RawInstaller) !InstallerMetadata {
+    return .{
+        .install_mode = try duplicateOptionalString(allocator, raw.install_mode),
+        .allow_change_directory = raw.allow_change_directory,
+        .license = try duplicateOptionalString(allocator, raw.license),
+        .languages = if (raw.languages) |tags| try duplicateStringListAlways(allocator, tags) else null,
+        .desktop_shortcut = raw.desktop_shortcut,
+        .run_after_finish = raw.run_after_finish,
+        .hooks = try duplicateOptionalString(allocator, raw.hooks),
+        .webview2 = try duplicateOptionalString(allocator, raw.webview2),
+        .webview2_min_version = try duplicateOptionalString(allocator, raw.webview2_min_version),
+        .sign_command = try duplicateOptionalString(allocator, raw.sign_command),
+    };
+}
+
+/// Like duplicateStringList, but an empty list is allocated too, so
+/// `deinit` frees it either way.
+fn duplicateStringListAlways(allocator: std.mem.Allocator, values: []const []const u8) ![]const []const u8 {
+    const out = try allocator.alloc([]const u8, values.len);
+    for (values, 0..) |value, index| out[index] = try allocator.dupe(u8, value);
+    return out;
 }
 
 fn duplicateRawUpdates(allocator: std.mem.Allocator, raw: RawUpdates) !UpdateMetadata {
@@ -4107,4 +4232,96 @@ test "window drag declarations survive JSON and ZON configuration conversions" {
         try std.testing.expect(shell.windows[0].window_drag_regions);
         try std.testing.expect(shell.windows[0].views[0].window_drag_regions);
     }
+}
+
+test "the installer object parses from app.json and app.zon" {
+    const allocator = std.testing.allocator;
+    const json =
+        \\{"id":"dev.example.notes","name":"notes","version":"1.2.3","installer":{"install_mode":"both","allow_change_directory":false,"license":"LICENSE.txt","languages":["zh-CN","en-US"],"desktop_shortcut":false,"run_after_finish":false,"hooks":"installer/hooks.nsh","webview2":"skip","webview2_min_version":"110.0.1587.40","sign_command":"signtool sign /a \"%1\""}}
+    ;
+    const metadata = try parseJsonText(allocator, json);
+    defer metadata.deinit(allocator);
+    try validateInstallerSettings(allocator, metadata.installer);
+    try std.testing.expectEqual(windows_nsis.InstallMode.both, try metadata.installer.installMode());
+    try std.testing.expectEqual(windows_nsis.WebView2Mode.skip, try metadata.installer.webView2Mode());
+    try std.testing.expect(!metadata.installer.allow_change_directory);
+    try std.testing.expect(!metadata.installer.desktop_shortcut);
+    try std.testing.expect(!metadata.installer.run_after_finish);
+    try std.testing.expectEqualStrings("zh-CN", metadata.installer.languageTags()[0]);
+    try std.testing.expectEqualStrings("installer/hooks.nsh", metadata.installer.hooks.?);
+
+    const zon =
+        \\.{
+        \\    .id = "dev.example.notes",
+        \\    .name = "notes",
+        \\    .version = "1.2.3",
+        \\    .installer = .{ .install_mode = "per_machine", .license = "LICENSE.rtf", .languages = .{"en-US"} },
+        \\}
+    ;
+    const from_zon = try parseText(allocator, zon);
+    defer from_zon.deinit(allocator);
+    try validateInstallerSettings(allocator, from_zon.installer);
+    try std.testing.expectEqual(windows_nsis.InstallMode.per_machine, try from_zon.installer.installMode());
+    try std.testing.expectEqual(@as(usize, 1), from_zon.installer.languageTags().len);
+
+    // Without the object: a per-user wizard in English and Chinese that
+    // checks WebView2 by downloading the bootstrapper.
+    const plain = try parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\"}");
+    defer plain.deinit(allocator);
+    try validateInstallerSettings(allocator, plain.installer);
+    try std.testing.expectEqual(windows_nsis.InstallMode.current_user, try plain.installer.installMode());
+    try std.testing.expectEqual(windows_nsis.WebView2Mode.download_bootstrapper, try plain.installer.webView2Mode());
+    try std.testing.expect(plain.installer.allow_change_directory and plain.installer.desktop_shortcut and plain.installer.run_after_finish);
+    try std.testing.expectEqualStrings("en-US", plain.installer.languageTags()[0]);
+    try std.testing.expectEqualStrings("zh-CN", plain.installer.languageTags()[1]);
+}
+
+test "the installer object refuses unknown keys and values" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.UnknownField, parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\",\"installer\":{\"one_click\":true}}"));
+    try std.testing.expectError(error.ParseZon, parseText(allocator, ".{ .id = \"dev.example.notes\", .name = \"notes\", .version = \"1.2.3\", .installer = .{ .one_click = true } }"));
+
+    const bad = [_]InstallerMetadata{
+        .{ .install_mode = "everyone" },
+        .{ .webview2 = "embed_bootstrapper" },
+        .{ .license = "/etc/LICENSE.txt" },
+        .{ .license = "../LICENSE.txt" },
+        .{ .license = "LICENSE.md" },
+        .{ .license = "docs/$LICENSE.txt" },
+        .{ .hooks = "installer/hooks.nsi" },
+        .{ .languages = &.{} },
+        .{ .languages = &.{"fr-FR"} },
+        .{ .languages = &.{ "en-US", "en-us" } },
+        .{ .webview2_min_version = "110.x" },
+        .{ .webview2_min_version = "1.2.3.4.5" },
+        .{ .webview2_min_version = "" },
+        .{ .sign_command = "signtool sign" },
+        .{ .sign_command = "signtool sign /p %PASSWORD% %1" },
+    };
+    for (bad) |installer| {
+        if (validateInstallerSettings(allocator, installer)) |_| {
+            std.debug.print("accepted: {any}\n", .{installer});
+            return error.TestExpectedError;
+        } else |_| {}
+    }
+}
+
+test "the installer's license and hooks are read relative to the manifest" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-installer-sources";
+    try cwd.deleteTree(io, root);
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/installer");
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/LICENSE.txt", .data = "license" });
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/installer/hooks.nsh", .data = "" });
+
+    try std.testing.expect((try checkInstallerSources(allocator, io, root, .{ .license = "LICENSE.txt", .hooks = "installer/hooks.nsh" })) == null);
+    const missing = (try checkInstallerSources(allocator, io, root, .{ .license = "LICENSE.txt", .hooks = "installer/missing.nsh" })).?;
+    defer allocator.free(missing);
+    try std.testing.expectEqualStrings("app manifest installer hooks file installer/missing.nsh could not be read", missing);
+    const folder = (try checkInstallerSources(allocator, io, root, .{ .license = "installer" })).?;
+    defer allocator.free(folder);
+    try std.testing.expectEqualStrings("app manifest installer license installer is not a file", folder);
 }

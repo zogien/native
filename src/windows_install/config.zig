@@ -1,14 +1,13 @@
 //! The install configuration `native package --installer` writes into the
-//! install image as `app\native-install.json`. The setup program, the
-//! launcher and the uninstaller read it to name the install folder, the
-//! executable they start, the shortcut, the uninstall entry, and the
-//! registry values the app registers under Software\Classes (in HKCU, or
-//! HKLM for an installation for all users).
+//! install image as `app\native-install.json`. The launcher, its
+//! installer helper, the updater and the earlier setup program's
+//! uninstaller read it to name the executable they start, the shortcut,
+//! the uninstall entry, and the registry values the app registers under
+//! Software\Classes (in HKCU, or HKLM for an installation for all users).
 //!
-//! The setup payload is checked against its SHA-256 before anything is
-//! read, but the values still name paths and registry keys, so every
-//! field is validated: file names are plain names, registry keys stay
-//! under Software\Classes, and nothing escapes the install folder.
+//! The values name paths and registry keys, so every field is validated:
+//! file names are plain names, registry keys stay under Software\Classes,
+//! and nothing escapes the install folder.
 
 const std = @import("std");
 
@@ -34,7 +33,7 @@ pub const RegistryCleanup = struct {
     if_value: ?[]const u8 = null,
 };
 
-/// Who the setup program installs for.
+/// Who an installation is for.
 pub const Scope = enum {
     /// The current user, under %LOCALAPPDATA%\Programs, without
     /// administrator rights.
@@ -57,10 +56,10 @@ pub const InstallConfig = struct {
     icon: []const u8 = "",
     registry: []const RegistryValue = &.{},
     registry_cleanup: []const RegistryCleanup = &.{},
-    /// Only the setup payload's copy can say `machine`. The image every
-    /// installation keeps is also the update archive, the same for both
-    /// scopes, so its copy keeps the default, and an installed app tells
-    /// its scope from the registry (machine.zig).
+    /// Only the earlier setup program's payload said `machine`. The
+    /// image every installation keeps is also the update archive, the
+    /// same for both scopes, so its copy keeps the default, and an
+    /// installed app tells its scope from the registry (machine.zig).
     scope: Scope = .user,
     /// The update keys the app's manifest trusts, comma-separated
     /// (`public_key`, then `public_keys`), or empty without updates. An

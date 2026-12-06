@@ -162,6 +162,10 @@ A fuller manifest for an app that also [embeds web content](/docs/frontend) and 
       <td>Optional macOS DMG presentation: volume name, PNG/JPEG/TIFF background (with automatic adjacent <code>@2x</code> discovery), usable Finder canvas and icon sizes, simple app/Applications positions, or an explicit positioned <code>items</code> list of the app, Applications alias, project files/directories, and absolute links. The zero-config defaults produce a complete drag-to-Applications layout.</td>
     </tr>
     <tr>
+      <td><code>installer</code></td>
+      <td>Optional Windows installer settings for <code>native package --installer</code>: <code>install_mode</code> (<code>current_user</code>, <code>per_machine</code> or <code>both</code>), <code>allow_change_directory</code>, a <code>license</code> file, <code>languages</code> (<code>en-US</code>, <code>zh-CN</code>), <code>desktop_shortcut</code> and <code>run_after_finish</code> defaults, a <code>hooks</code> file, <code>webview2</code> (<code>download_bootstrapper</code> or <code>skip</code>) with <code>webview2_min_version</code>, and a <code>sign_command</code> (see <a href="/docs/packaging#installer">Installer</a>).</td>
+    </tr>
+    <tr>
       <td><code>permissions</code></td>
       <td>Runtime permissions (see <a href="/docs/security">Security</a>). Audio capture uses <code>microphone</code> and <code>system_audio</code>; macOS packaging emits the matching microphone, audio-capture, and screen-capture usage descriptions only when declared</td>
     </tr>
