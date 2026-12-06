@@ -6,6 +6,181 @@ Native SDK uses **Zig 0.16.0** for the toolkit and Zig-core apps. Default apps u
 
 Zig 0.16 changed several standard-library APIs. Use this page to resolve errors from code written for earlier versions. The CLI also provides this guide through `native skills get zig`.
 
+## WebView apps
+
+In a classic `sdk.App`, the system WebView owns the HTML and Zig owns the desktop integration. The page can invoke built-in bridge commands that the app enables. For app-specific behavior, register a bridge command and use the runtime or effects in Zig.
+
+<table>
+  <thead><tr><th>Capability</th><th>Entry point in a WebView app</th></tr></thead>
+  <tbody>
+    <tr><td>Windows and child WebViews</td><td>Built-in <code>native-sdk.window.*</code> and <code>native-sdk.webview.*</code> commands, or Zig window methods such as <code>runtime.focusWindow</code>.</td></tr>
+    <tr><td>File dialogs, clipboard and credentials</td><td>Built-in <code>native-sdk.dialog.*</code>, <code>native-sdk.clipboard.*</code> and <code>native-sdk.credentials.*</code> commands.</td></tr>
+    <tr><td>Open a URL, reveal a file, manage recent documents or show a notification</td><td>Built-in <code>native-sdk.os.*</code> commands or the corresponding runtime methods, such as <code>runtime.showNotification</code>.</td></tr>
+    <tr><td>Menu, tray and notification actions</td><td>Handle the app-defined action in Zig's <code>.command</code> event. Call <code>runtime.emitWindowEvent</code> for the window that should display it.</td></tr>
+    <tr><td>File drops and application activation</td><td>Subscribe on the page to host events such as <code>drop:files</code> and <code>app:activate</code>.</td></tr>
+    <tr><td>Second launches</td><td>Effects channel source <code>native-sdk.app.launches</code>, with optional confirmation via the <code>native-sdk.app.launchReply</code> request.</td></tr>
+    <tr><td>Application updates</td><td>Effects requests under <code>native-sdk.updates.*</code> and the <code>native-sdk.updates</code> status channel source.</td></tr>
+    <tr><td>Launch at login</td><td>Effects requests <code>native-sdk.launch-at-login.status</code> (empty payload) and <code>native-sdk.launch-at-login.set</code> (one byte, 1 to enable or 0 to disable). Forward the returned status or error to the page.</td></tr>
+  </tbody>
+</table>
+
+See [System capabilities](/docs/capabilities) for the permission and platform requirements of individual commands.
+
+### Check for updates from a button
+
+This single-window app uses the system WebView. In the manifest, include the `webview` capability, enable `single_instance`, and set the app ID to match the runner's bundle ID. Configure the feed and its public key in the manifest's `updates` block. On macOS set `mode` to `"app"` and run the packaged `.app`. The runner configures the engine once at startup. Set `check_on_start` there for an automatic check, or leave it false to check on demand. [Update configuration and packaging](/docs/updates)
+
+Put these files side by side. The page subscribes first, then invokes the app's watch command to receive the current status. Clicking **Check for updates** invokes a separate app command. Its immediate return acknowledges the bridge call. The effects result arrives on `reply` and the status changes arrive on `updates`. An overlapping check can return `busy` on the request's error route. An unreachable feed instead produces a status containing the lines `state error` and `error network`.
+
+```html:src/page.html
+<!doctype html>
+<meta charset="utf-8">
+<button id="check">Check for updates</button>
+<button id="download">Download</button>
+<button id="restart">Restart to install</button>
+<pre id="history"></pre>
+<script>
+  const historyView = document.querySelector("#history");
+  function show(value) { historyView.append(document.createTextNode(value + "\n")); }
+  for (const name of ["updates", "command", "launch"]) {
+    window.zero.on(name, detail => show(name + " " + JSON.stringify(detail)));
+  }
+  window.zero.on("reply", ({ ok, text }) => show((ok ? "ok " : "err ") + text));
+  for (const action of ["check", "download", "restart"]) {
+    document.getElementById(action).onclick = () => window.zero.invoke("app." + action, null).catch(e => show(e.message));
+  }
+  window.zero.invoke("app.watch", null).catch(e => show(e.message));
+</script>
+```
+
+```zig:src/main.zig
+const std = @import("std");
+const sdk = @import("native_sdk");
+const runner = @import("runner");
+
+const Msg = union(enum) {
+    status: sdk.EffectChannelEvent,
+    launch: sdk.EffectChannelEvent,
+    reply: sdk.EffectHostResult,
+};
+const Effects = sdk.Effects(Msg);
+const origins = &.{"zero://inline"};
+const commands = [_][]const u8{ "app.watch", "app.check", "app.download", "app.restart" };
+
+const App = struct {
+    fx: *Effects,
+    watching: bool = false,
+    next_key: u64 = 3,
+
+    fn from(context: *anyopaque) *@This() {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn start(context: *anyopaque, runtime: *sdk.Runtime) !void {
+        const fx = from(context).fx;
+        fx.bindServices(&runtime.options.platform.services);
+        const launches = fx.openChannel(.{ .key = 1, .on_event = Effects.channelMsg(.launch) });
+        if (fx.startChannelSource(1, launches, "native-sdk.app.launches", "").state != .started)
+            return error.LaunchSourceFailed;
+    }
+
+    fn invoke(context: *anyopaque, call: sdk.bridge.Invocation, _: []u8) ![]const u8 {
+        const self = from(context);
+        const name = call.request.command;
+        if (std.mem.eql(u8, name, "app.watch")) {
+            if (!self.watching) {
+                const ch = self.fx.openChannel(.{ .key = 2, .on_event = Effects.channelMsg(.status) });
+                if (self.fx.startChannelSource(2, ch, "native-sdk.updates", "").state != .started)
+                    return error.UpdateSourceFailed;
+                self.watching = true;
+                return "null";
+            }
+            // A reloaded page needs a fresh snapshot.
+            self.request("native-sdk.updates.status");
+        } else if (std.mem.eql(u8, name, "app.check")) {
+            self.request("native-sdk.updates.check");
+        } else if (std.mem.eql(u8, name, "app.download")) {
+            self.request("native-sdk.updates.download");
+        } else if (std.mem.eql(u8, name, "app.restart")) {
+            self.request("native-sdk.updates.restart");
+        } else return error.UnknownCommand;
+        return "null";
+    }
+
+    fn request(self: *@This(), name: []const u8) void {
+        self.fx.hostRequest(.{ .key = self.next_key, .name = name, .on_result = Effects.hostMsg(.reply) });
+        self.next_key += 1;
+    }
+
+    fn send(runtime: *sdk.Runtime, name: []const u8, detail: anytype) !void {
+        var buf: [sdk.platform.max_window_event_detail_bytes]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buf);
+        try std.json.Stringify.value(detail, .{}, &out);
+        try runtime.emitWindowEvent(1, name, out.buffered()); // This app has one window.
+    }
+
+    fn event(context: *anyopaque, runtime: *sdk.Runtime, incoming: sdk.Event) !void {
+        const fx = from(context).fx;
+        switch (incoming) {
+            .effects_wake => {
+                var batch = fx.drainBoundary();
+                while (fx.takeMsgWithin(&batch)) |msg| switch (msg) {
+                    .status => |s| if (s.kind == .data) try send(runtime, "updates", s.bytes),
+                    .launch => |l| if (l.kind == .data) {
+                        // Paths on Unix can contain arbitrary bytes. Preserve the NUL separators too.
+                        var buf: [std.base64.standard.Encoder.calcSize(4096)]u8 = undefined;
+                        try send(runtime, "launch", std.base64.standard.Encoder.encode(&buf, l.bytes));
+                    },
+                    .reply => |r| try send(runtime, "reply", .{ .ok = r.ok, .text = r.bytes }),
+                };
+            },
+            .command => |c| try send(runtime, "command", c.name),
+            else => {},
+        }
+    }
+
+    fn stop(context: *anyopaque, _: *sdk.Runtime) !void {
+        from(context).fx.deinit();
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const fx = try init.gpa.create(Effects);
+    defer init.gpa.destroy(fx);
+    fx.* = Effects.init(init.gpa);
+    var app = App{ .fx = fx };
+    var handlers: [commands.len]sdk.BridgeHandler = undefined;
+    var policies: [commands.len]sdk.BridgeCommandPolicy = undefined;
+    for (commands, &handlers, &policies) |name, *handler, *policy| {
+        handler.* = .{ .name = name, .context = &app, .invoke_fn = App.invoke };
+        policy.* = .{ .name = name, .origins = origins };
+    }
+    try runner.runWithOptions(.{
+        .name = "effects-guide",
+        .context = &app,
+        .source = sdk.WebViewSource.html(@embedFile("page.html")),
+        .start_fn = App.start,
+        .event_fn = App.event,
+        .stop_fn = App.stop,
+    }, .{
+        .app_name = "effects-guide",
+        .bundle_id = "dev.native_sdk.effects-guide",
+        .bridge = .{ .policy = .{ .enabled = true, .commands = &policies }, .registry = .{ .handlers = &handlers } },
+        .security = .{ .navigation = .{ .allowed_origins = origins } },
+    }, init);
+}
+```
+
+The `start` hook binds the platform services while the runtime is live. Each channel and outstanding request has a distinct key. The `.effects_wake` handler takes messages within one drain boundary and encodes their bytes as JSON before reading the next message. Copy any bytes you want to retain. The example sends to its single main window; a multi-window app should track the intended window for each result. The page can also listen for the DOM event `native-sdk:updates` and read `event.detail`.
+
+Follow the update channel from `checking` to `available`, then from `downloading` to `ready`. When the user requests a restart, effects handles quitting after the host accepts installation. In the updated version the status includes `last updated <from> <to>` for that launch. The `stop` hook deinitializes effects while the platform services are still available. [Update requests and status fields](/docs/updates#drive-updates-from-the-app)
+
+### Confirm a second launch
+
+With an empty source payload, each launch event carries the caller's working directory and arguments as NUL-separated bytes. The example base64-encodes the record for transport to JavaScript. To have the second process wait for the app's decision, pass `"confirm"` to `startChannelSource`. The first field is then a single-use token. A macOS system file or URL open has an empty token and needs no reply.
+
+For a nonempty token, send an effects host request named `native-sdk.app.launchReply`. Its payload is one byte for acceptance (1 or 0), followed by the reason and token, each prefixed by its byte length as a little-endian `u32`. An acceptance has an empty reason. A rejection can include up to 1024 bytes of UTF-8 text. Reply promptly while the secondary process is waiting. [Single-instance launches and exit codes](/docs/app-zon#application-confirmation)
+
 <span id="the-one-big-idea" />
 
 ## Explicit IO and allocators
