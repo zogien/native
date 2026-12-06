@@ -339,6 +339,38 @@ test "compiled builtin coordination preserves successful window view and webview
     }
 }
 
+test "compiled builtin coordination returns window control refusals" {
+    _ = core.initialModel();
+    const Harness = sdk.TestHarness();
+    for ([_]?policy.Policy{ null, compiled }) |route| {
+        const h = try Harness.create(std.testing.allocator, .{});
+        defer h.destroy(std.testing.allocator);
+        h.runtime.options.builtin_bridge = .{ .enabled = true, .commands = &.{
+            .{ .name = "native-sdk.window.maximize", .permissions = &.{"window"}, .origins = &.{"zero://inline"} },
+        } };
+        const app = sdk.App{ .context = h, .name = "window actions", .source = sdk.WebViewSource.html(""), .builtin_coordination_policy = route };
+        try h.start(app);
+        _ = try h.runtime.createWindow(.{ .label = "fixed", .resizable = false });
+        const hidden = try h.runtime.createWindow(.{ .label = "hidden" });
+        try h.runtime.hideWindow(hidden.id);
+        const Case = struct { verb: []const u8 = "maximize", label: []const u8 = "main", origin: []const u8 = "zero://inline", grant: bool = true, expected: []const u8 };
+        for ([_]Case{
+            .{ .grant = false, .expected = "permission_denied" },
+            .{ .verb = "minimize", .expected = "permission_denied" },
+            .{ .origin = "another-origin", .expected = "permission_denied" },
+            .{ .label = "missing", .expected = "Window was not found" },
+            .{ .label = "fixed", .expected = "WindowNotResizable" },
+            .{ .label = "hidden", .expected = "WindowHidden" },
+        }) |case| {
+            h.runtime.options.security.permissions = if (case.grant) &.{"window"} else &.{};
+            var raw: [512]u8 = undefined;
+            const request = try std.fmt.bufPrint(&raw, "{{\"id\":\"action\",\"command\":\"native-sdk.window.{s}\",\"payload\":{{\"label\":\"{s}\"}}}}", .{ case.verb, case.label });
+            try h.runtime.dispatchPlatformEvent(app, .{ .bridge_message = .{ .bytes = request, .origin = case.origin, .window_id = 1 } });
+            try std.testing.expect(std.mem.indexOf(u8, h.null_platform.lastBridgeResponse(), case.expected) != null);
+        }
+    }
+}
+
 fn expectUpdate(h: anytype, app: sdk.App, verb: []const u8, payload: []const u8, origin: []const u8, fragment: []const u8) !void {
     var raw: [512]u8 = undefined;
     const request = try std.fmt.bufPrint(&raw, "{{\"id\":\"update\",\"command\":\"native-sdk.updates.{s}\",\"payload\":{s}}}", .{ verb, payload });

@@ -298,8 +298,8 @@ pub fn builtinBridgeErrorMessage(err: anyerror) []const u8 {
     return switch (err) {
         error.UnsupportedService => "Native service is not available on this platform",
         error.UnsupportedWindowTransparency => "This backend cannot make window content transparent",
-        error.WindowNotResizable => "Window is not resizable",
-        error.WindowHidden => "Window is hidden",
+        error.WindowNotResizable => "WindowNotResizable",
+        error.WindowHidden => "WindowHidden",
         error.WindowNotFound => "Window was not found",
         error.WindowLimitReached => "Window limit reached",
         error.DuplicateWindowLabel => "Window id or label already exists",

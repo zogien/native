@@ -71,8 +71,8 @@ const NSC_BUILTIN_VERBS: nscContracts.Immutable<NscBuiltinVerb[]> = [
 const NSC_BUILTIN_ERRORS: nscContracts.Immutable<NscBuiltinError[]> = [
   {"name": "UnsupportedService", "code": 0, "message": "Native service is not available on this platform"},
   {"name": "UnsupportedWindowTransparency", "code": 0, "message": "This backend cannot make window content transparent"},
-  {"name": "WindowNotResizable", "code": 0, "message": "Window is not resizable"},
-  {"name": "WindowHidden", "code": 0, "message": "Window is hidden"},
+  {"name": "WindowNotResizable", "code": 0, "message": "WindowNotResizable"},
+  {"name": "WindowHidden", "code": 0, "message": "WindowHidden"},
   {"name": "WindowNotFound", "code": 0, "message": "Window was not found"},
   {"name": "WindowLimitReached", "code": 0, "message": "Window limit reached"},
   {"name": "DuplicateWindowLabel", "code": 0, "message": "Window id or label already exists"},
