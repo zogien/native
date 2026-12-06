@@ -2075,6 +2075,49 @@ static int native_sdk_policy_list_matches(char **values, int count, const char *
 }
 
 #if NATIVE_SDK_HAS_WEBKITGTK
+/* The resources/ directory of a packaged Linux artifact: `native package`
+ * stages the executable in bin/ and the app-relative asset tree in
+ * resources/ beside it, and an AppImage runs that same tree from its
+ * mount. NULL when the executable is not in a bin/ directory. */
+static const char *native_sdk_packaged_resources_dir(void) {
+    static gsize resolved = 0;
+    static char *directory = NULL;
+    if (g_once_init_enter(&resolved)) {
+        char *exe = g_file_read_link("/proc/self/exe", NULL);
+        if (exe) {
+            char *bin = g_path_get_dirname(exe);
+            char *bin_name = g_path_get_basename(bin);
+            if (strcmp(bin_name, "bin") == 0) {
+                char *artifact = g_path_get_dirname(bin);
+                directory = g_build_filename(artifact, "resources", NULL);
+                g_free(artifact);
+            }
+            g_free(bin_name);
+            g_free(bin);
+            g_free(exe);
+        }
+        g_once_init_leave(&resolved, 1);
+    }
+    return directory;
+}
+
+/* A relative WebView asset root names a directory of the packaged asset
+ * tree when the app runs from a package, the tree the macOS host finds in
+ * its bundle's Resources and the Windows host in resources\. In
+ * development it stays relative to the working directory. */
+static char *native_sdk_asset_root_path(const char *root) {
+    const int current = !root[0] || strcmp(root, ".") == 0;
+    if (root[0] != '/') {
+        const char *resources = native_sdk_packaged_resources_dir();
+        if (resources) {
+            char *candidate = current ? g_strdup(resources) : g_build_filename(resources, root, NULL);
+            if (g_file_test(candidate, G_FILE_TEST_IS_DIR)) return candidate;
+            g_free(candidate);
+        }
+    }
+    return g_strdup(current ? "." : root);
+}
+
 static int native_sdk_path_is_safe(const char *path) {
     if (!path || !path[0]) return 0;
     if (path[0] == '/' || strchr(path, '\\')) return 0;
@@ -4123,7 +4166,9 @@ void native_sdk_gtk_load_window_webview(native_sdk_gtk_host_t *host, uint64_t wi
                 return;
             }
         }
-        char *canonical_root = g_canonicalize_filename(root, NULL);
+        char *root_path = native_sdk_asset_root_path(root);
+        char *canonical_root = g_canonicalize_filename(root_path, NULL);
+        g_free(root_path);
         free(root);
         win->asset_root = canonical_root ? native_sdk_strndup(canonical_root, strlen(canonical_root)) : native_sdk_strndup(".", 1);
         g_free(canonical_root);

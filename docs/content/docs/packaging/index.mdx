@@ -314,7 +314,7 @@ To build without a download, pass the runtime file with `--appimage-runtime <pat
 
 `--appimage` requires `--target linux` and the app executable. On Linux, `--update-archive` requires `--appimage`: a Linux release is an AppImage, not a ZIP.
 
-The Linux WebView host still serves a frontend from the working directory (see [Windows](#windows)), which in an AppImage is wherever the user started it. An app that embeds web content therefore cannot ship as an AppImage yet; native-rendered apps are unaffected.
+An app that embeds web content ships as an AppImage like any other: the Linux WebView host serves a relative asset root from the image's `resources/` directory, whatever directory the user starts it from (see [Windows](#windows) for the layout).
 
 ## Windows
 
@@ -324,7 +324,7 @@ native package --target windows --manifest app.json --binary zig-out/bin/MyApp.e
 
 Windows packaging is in early development. The packager copies the binary and assets into a distributable directory structure and writes a multi-size `app-icon.ico` generated from your icon source (or copies a prebuilt `.ico` from `.icons` untouched). When file associations or URL schemes are configured, the artifact also includes `install/register-file-types.ps1`, which registers the package-local executable under the current user's `HKCU\Software\Classes` registry keys.
 
-The artifact keeps the executable in `bin\` and mirrors the asset tree at its app-relative path under `resources\` (`resources\assets\`, or `resources\dist\` for frontend assets). When the executable runs from `bin\`, the packaged app reads relative asset paths such as `assets/fonts/mono.ttf`, and serves a relative WebView asset root, from that `resources\` directory, whatever the working directory of the launch. A development binary outside `bin\`, or an asset missing from the package, keeps resolving against the working directory. Linux artifacts use the same layout for startup asset reads; the Linux WebView host still serves its asset root from the working directory.
+The artifact keeps the executable in `bin\` and mirrors the asset tree at its app-relative path under `resources\` (`resources\assets\`, or `resources\dist\` for frontend assets). When the executable runs from `bin\`, the packaged app reads relative asset paths such as `assets/fonts/mono.ttf`, and serves a relative WebView asset root, from that `resources\` directory, whatever the working directory of the launch. A development binary outside `bin\`, or an asset missing from the package, keeps resolving against the working directory. Linux artifacts and AppImages use the same layout, for startup asset reads and the WebView asset root alike.
 
 ### Installer
 

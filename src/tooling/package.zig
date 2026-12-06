@@ -1054,10 +1054,10 @@ fn macosAssetOutputPath(allocator: std.mem.Allocator, output_path: []const u8, o
 
 /// Where a Windows or Linux artifact carries the app's assets: the macOS
 /// bundle's layout (macosAssetOutputPath) under resources/. The packaged
-/// runner and Windows host resolve relative asset paths against the
-/// resources/ directory beside the executable's bin/, so a relative path
-/// the app reads ("assets/fonts/mono.ttf") names the same file it names
-/// in a dev run.
+/// runner and the Windows and Linux hosts resolve relative asset paths
+/// (and a relative WebView asset root) against the resources/ directory
+/// beside the executable's bin/, so a relative path the app reads
+/// ("assets/fonts/mono.ttf") names the same file it names in a dev run.
 fn desktopAssetOutputPath(allocator: std.mem.Allocator, options: PackageOptions) ![]const u8 {
     if (options.frontend != null) return assetOutputPath(allocator, options.output_path, "resources", options);
     if (appRelativeAssetSubpath(options.assets_dir)) |subpath| {
