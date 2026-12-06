@@ -80,6 +80,26 @@ Use `window.zero.platform.supports(...)` when `js_window_api` is enabled. It acc
       <td>Focus a window by ID</td>
     </tr>
     <tr>
+      <td><code>native-sdk.window.minimize</code></td>
+      <td><code>window</code></td>
+      <td>Minimize the selected window</td>
+    </tr>
+    <tr>
+      <td><code>native-sdk.window.maximize</code></td>
+      <td><code>window</code></td>
+      <td>Maximize a resizable, visible window</td>
+    </tr>
+    <tr>
+      <td><code>native-sdk.window.unmaximize</code></td>
+      <td><code>window</code></td>
+      <td>Restore the normal frame</td>
+    </tr>
+    <tr>
+      <td><code>native-sdk.window.requestClose</code></td>
+      <td><code>window</code></td>
+      <td>Apply the window’s user-close policy</td>
+    </tr>
+    <tr>
       <td><code>native-sdk.window.close</code></td>
       <td><code>window</code></td>
       <td>Close a window by ID</td>
@@ -88,6 +108,14 @@ Use `window.zero.platform.supports(...)` when `js_window_api` is enabled. It acc
 </table>
 
 Window commands are available through `window.zero.windows.*` when `js_window_api` is `true`, but the runtime still checks the request origin and the `window` permission when permissions are configured. Use an explicit `builtin_bridge` policy when you want per-command origin lists.
+
+The four title-bar actions accept the same ID or label as `focus` and return the window record. Read `maximized` when handling `window:state` to follow changes initiated by the OS.
+
+## Update commands
+
+Grant the `updates` permission and list each permitted command under `bridge.commands` with its allowed origins. The available commands are `native-sdk.updates.status`, `check`, `download`, `cancel`, `discard`, `notes`, `restart`, and `channel`, all with the same `native-sdk.updates.` prefix. Only `channel` takes an argument, an object such as `{ channel: "beta" }`. The raw `status` and `notes` results are strings. The other operations resolve to `null`. Engine refusals reject with code `handler_failed` and the engine’s reason in `message`.
+
+See [Using the updater from a WebView](/docs/updates#using-the-updater-from-a-webview) for the JavaScript API.
 
 ## View Commands
 
@@ -347,6 +375,7 @@ const app_permissions = [_][]const u8{
     native_sdk.security.permission_view,
     native_sdk.security.permission_dialog,
     native_sdk.security.permission_window,
+    native_sdk.security.permission_updates,
     native_sdk.security.permission_network,
     native_sdk.security.permission_filesystem,
     native_sdk.security.permission_clipboard,
@@ -367,6 +396,8 @@ const app_permissions = [_][]const u8{
 .builtin_bridge = .{
     .enabled = true,
     .commands = &.{
+        .{ .name = "native-sdk.window.maximize", .permissions = .{ "window" }, .origins = .{ "zero://app" } },
+        .{ .name = "native-sdk.updates.status", .permissions = .{ "updates" }, .origins = .{ "zero://app" } },
         .{ .name = "native-sdk.window.list", .permissions = .{ "window" }, .origins = .{ "zero://app" } },
         .{ .name = "native-sdk.command.invoke", .permissions = .{ "command" }, .origins = .{ "zero://app" } },
         .{ .name = "native-sdk.command.list", .permissions = .{ "command" }, .origins = .{ "zero://app" } },
