@@ -83,8 +83,11 @@ def exercise_lock_files(binary, work):
     assert_standalone("endpoint", "endpoint")
     assert sock.read_bytes() == b"keep endpoint file"
     sock.unlink()
+    # The standalone run left an empty log on macOS: wait for the
+    # replacement's own write, or the secondary may claim the lock first.
+    log.unlink()
     with primary(binary, work, env) as replacement:
-        wait_for(lambda: log.read_bytes() == b"", replacement)
+        wait_for(lambda: log.exists() and log.read_bytes() == b"", replacement)
         secondary(binary, work, env, "after-endpoint-failure")
         wait_for(lambda: log.read_bytes().endswith(b"\0after-endpoint-failure"), replacement)
 
