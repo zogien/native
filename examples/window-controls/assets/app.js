@@ -1,6 +1,5 @@
 // A page-drawn title bar: the buttons call the app's window commands, and
 // the maximize button follows the window's own state, whoever changed it.
-const label = document.body.dataset.window;
 const stateText = document.querySelector('#state');
 const maximizeButton = document.querySelector('#maximize');
 const errorText = document.querySelector('#error');
@@ -12,8 +11,8 @@ function render(value) {
   maximizeButton.textContent = value ? 'Restore' : 'Maximize';
 }
 
-function control(name, target = label) {
-  window.zero.windows[name](target).catch(error => {
+function control(name, ...args) {
+  window.zero.windows[name](...args).catch(error => {
     errorText.textContent = 'Error: ' + error.message;
   });
 }
@@ -35,10 +34,10 @@ window.zero.on('fixture:closed', detail => {
   if (closed) closed.textContent = 'Closed: ' + detail.label;
 });
 
-// The initial state comes from the window list, so a reload while
-// maximized starts right.
-window.zero.windows.list().then(windows => {
-  const own = windows.find(window => window.label === label);
+// The WebView list is scoped to this window, even when several windows
+// load the same page. Use its window ID to read the state after a reload.
+Promise.all([window.zero.webviews.list(), window.zero.windows.list()]).then(([views, windows]) => {
+  const own = windows.find(window => window.id === views[0].windowId);
   render(own ? own.maximized : false);
 }, error => {
   errorText.textContent = 'Error: ' + error.message;

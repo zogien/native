@@ -64,6 +64,15 @@
   "bridge": {
     "commands": [
       {
+        "name": "native-sdk.webview.list",
+        "permissions": [
+          "window"
+        ],
+        "origins": [
+          "zero://app"
+        ]
+      },
+      {
         "name": "native-sdk.window.list",
         "permissions": [
           "window"
