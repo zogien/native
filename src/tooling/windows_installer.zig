@@ -101,8 +101,15 @@ pub fn prepareImage(allocator: std.mem.Allocator, io: std.Io, options: Options) 
     const cwd = try std.process.currentPathAlloc(io, arena);
     const image_dir = try std.fs.path.resolve(arena, &.{ cwd, options.artifact_dir });
     const project_dir = try std.fs.path.resolve(arena, &.{ cwd, options.project_dir });
+    var targets: std.ArrayList([]const u8) = .empty;
     for (candidates) |relative| {
         artifact.access(io, relative, .{}) catch continue;
+        try targets.append(arena, relative);
+    }
+    for (options.metadata.external_bin) |bin| {
+        try targets.append(arena, try std.fs.path.join(arena, &.{ "bin", bin.destination() }));
+    }
+    for (targets.items) |relative| {
         const file = try std.fs.path.join(arena, &.{ image_dir, relative });
         try runSignCommand(io, try windows_nsis.signArgv(arena, words, file), project_dir, file);
     }
@@ -461,7 +468,7 @@ test "the installer follows the manifest's installer object, and --install-scope
     try std.testing.expect((try nsisScript(arena, io, options)).webview2 == null);
 }
 
-test "sign_command signs the app's executables and the launcher, and a failure stops packaging" {
+test "sign_command receives each staged executable once and a sidecar signing failure stops image preparation" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var cwd = std.Io.Dir.cwd();
@@ -470,12 +477,39 @@ test "sign_command signs the app's executables and the launcher, and a failure s
     defer cwd.deleteTree(io, root) catch {};
     try cwd.createDirPath(io, root ++ "/artifact/bin");
     try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/notes.exe", .data = "app" });
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/notes_services.exe", .data = "service" });
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/search tool.exe", .data = "search" });
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/helper.exe", .data = "helper" });
 
-    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.notes", .name = "notes", .version = "1.2.3" };
-    var options: Options = .{ .artifact_dir = root ++ "/artifact", .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/unused" };
-    // A command that succeeds without changing anything.
-    options.metadata.installer.sign_command = if (@import("builtin").os.tag == .windows) "cmd.exe /d /c rem %1" else "true %1";
+    const windows = @import("builtin").os.tag == .windows;
+    try cwd.writeFile(io, .{
+        .sub_path = if (windows) root ++ "/sign.cmd" else root ++ "/sign.sh",
+        .data = if (windows)
+            "@if not exist \"%~1\" exit /b 1\r\n@if exist reject if /i \"%~nx1\"==\"helper.exe\" exit /b 1\r\n@echo %~nx1>>signed.txt\r\n"
+        else
+            \\test -f "$1" || exit 1
+            \\name=$(basename "$1")
+            \\if test -f reject && test "$name" = helper.exe; then exit 1; fi
+            \\echo "$name" >> signed.txt
+        ,
+    });
+    const metadata: manifest_tool.Metadata = .{
+        .id = "dev.example.notes",
+        .name = "notes",
+        .version = "1.2.3",
+        .external_bin = &.{ .{ .path = "vendor/search.exe", .name = "search tool.exe" }, .{ .path = "vendor/helper.exe" } },
+        .installer = .{ .sign_command = if (windows) "cmd.exe /d /c sign.cmd %1" else "sh sign.sh %1" },
+    };
+    const options: Options = .{ .artifact_dir = root ++ "/artifact", .project_dir = root, .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/unused" };
     try prepareImage(allocator, io, options);
-    options.metadata.installer.sign_command = "native-sdk-test-no-such-signer %1";
+    const log = try cwd.readFileAlloc(io, root ++ "/signed.txt", allocator, .unlimited);
+    defer allocator.free(log);
+    var signed = std.mem.tokenizeAny(u8, log, "\r\n");
+    for ([_][]const u8{ "notes.exe", "notes_services.exe", launcher_file_in_image, "search tool.exe", "helper.exe" }) |expected| {
+        try std.testing.expectEqualStrings(expected, signed.next() orelse return error.MissingSignCommand);
+    }
+    try std.testing.expect(signed.next() == null);
+
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/reject", .data = "" });
     try std.testing.expectError(error.SignCommandFailed, prepareImage(allocator, io, options));
 }

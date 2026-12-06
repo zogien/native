@@ -14,7 +14,7 @@ pub const CodesignArgs = struct {
     entitlements: ?[]const u8 = null,
     hardened_runtime: bool = false,
     secure_timestamp: bool = false,
-    deep: bool = true,
+    deep: bool = false,
     identifier: ?[]const u8 = null,
 };
 
@@ -105,7 +105,7 @@ pub fn notarizeSubmitArgv(buffer: *[9][]const u8, artifact_path: []const u8, key
 }
 
 pub fn signAdHoc(allocator: std.mem.Allocator, io: std.Io, app_path: []const u8) !SignResult {
-    return runSign(allocator, io, .{ .app_path = app_path, .identity = "-", .deep = true });
+    return runSign(allocator, io, .{ .app_path = app_path, .identity = "-", .deep = false });
 }
 
 pub fn signIdentity(allocator: std.mem.Allocator, io: std.Io, app_path: []const u8, identity: []const u8, entitlements: ?[]const u8) !SignResult {
@@ -115,7 +115,7 @@ pub fn signIdentity(allocator: std.mem.Allocator, io: std.Io, app_path: []const 
         .entitlements = entitlements,
         .hardened_runtime = true,
         .secure_timestamp = true,
-        .deep = true,
+        .deep = false,
     });
 }
 
@@ -229,7 +229,7 @@ fn runTool(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) !
 test "ad-hoc sign argv keeps a spaced bundle path as one argument" {
     var buffer: [sign_argv_capacity][]const u8 = undefined;
     const argv = signArgv(&buffer, .{ .app_path = "/tmp/My Demo App.app" });
-    const expected = [_][]const u8{ "codesign", "--sign", "-", "--force", "--deep", "/tmp/My Demo App.app" };
+    const expected = [_][]const u8{ "codesign", "--sign", "-", "--force", "/tmp/My Demo App.app" };
     try expectArgv(&expected, argv);
 }
 
@@ -245,10 +245,9 @@ test "identity sign argv includes runtime and entitlements as single arguments" 
     const expected = [_][]const u8{
         "codesign",                                         "--sign",
         "Developer ID Application: Test Person (ABCD1234)", "--force",
-        "--deep",                                           "--options",
-        "runtime",                                          "--timestamp",
-        "--entitlements",                                   "assets dir/native-sdk.entitlements",
-        "/tmp/My Demo App.app",
+        "--options",                                        "runtime",
+        "--timestamp",                                      "--entitlements",
+        "assets dir/native-sdk.entitlements",               "/tmp/My Demo App.app",
     };
     try expectArgv(&expected, argv);
 }

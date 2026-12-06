@@ -600,20 +600,11 @@ fn packageUpdateHelper(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir
     const zig = if (options.env_map) |env| try @import("toolchain.zig").resolveZig(allocator, io, env, .{}) else try allocator.dupe(u8, "zig");
     defer allocator.free(zig);
     try args.appendSlice(allocator, &.{ "/bin/bash", source, zig, output });
-    const slices = if (options.binary_path) |binary|
-        try std.process.run(allocator, io, .{ .argv = &.{ "/usr/bin/lipo", "-archs", binary } })
-    else
-        null;
-    defer if (slices) |result| {
-        allocator.free(result.stdout);
-        allocator.free(result.stderr);
-    };
-    if (slices) |result| {
-        if (result.term != .exited or result.term.exited != 0) return error.InvalidMacosBinary;
-        var names = std.mem.tokenizeAny(u8, result.stdout, " \r\n\t");
-        const first = args.items.len;
+    const slices = if (options.binary_path) |binary| try macosArchitectures(allocator, io, binary) else null;
+    defer if (slices) |archs| allocator.free(archs);
+    if (slices) |archs| {
+        var names = std.mem.tokenizeAny(u8, archs, " \r\n\t");
         while (names.next()) |arch| try args.append(allocator, arch);
-        if (args.items.len == first) return error.InvalidMacosBinary;
     }
     const updates = options.metadata.updates;
     const trusted = try std.mem.join(allocator, ",", updates.public_keys);
@@ -671,6 +662,7 @@ pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: Package
         try copyMacosCefRuntime(allocator, io, package_dir, options.cef_dir);
     }
     try packageUpdateHelper(allocator, io, package_dir, options);
+    try copyPackageFiles(allocator, io, package_dir, options);
     const signing_verified = try runSigning(allocator, io, package_dir, options);
 
     return .{
@@ -808,6 +800,7 @@ fn createDesktopArtifact(allocator: std.mem.Allocator, io: std.Io, options: Pack
         try copyDesktopCefRuntime(allocator, io, dir, options.target, options.cef_dir);
     }
     try writeReport(allocator, dir, io, "package-manifest.zon", options, executable_name, bundle_stats.asset_count, windows_subsystem);
+    try copyPackageFiles(allocator, io, dir, options);
     return .{ .path = options.output_path, .artifact_name = std.fs.path.basename(options.output_path), .target = options.target, .asset_count = bundle_stats.asset_count, .web_engine = options.web_engine, .web_layer = webLayerFor(options), .windows_subsystem = windows_subsystem };
 }
 
@@ -1914,6 +1907,135 @@ fn copyFileToDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sour
     try std.Io.Dir.copyFile(std.Io.Dir.cwd(), source_path, dir, dest_subpath, io, .{ .make_path = true, .replace = true });
 }
 
+fn macosArchitectures(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    const result = try std.process.run(allocator, io, .{ .argv = &.{ "/usr/bin/lipo", "-archs", path } });
+    defer allocator.free(result.stderr);
+    errdefer allocator.free(result.stdout);
+    if (result.term != .exited or result.term.exited != 0 or std.mem.trim(u8, result.stdout, " \r\n\t").len == 0) {
+        std.debug.print("error: lipo -archs {s}: {s}\n", .{ path, result.stderr });
+        return error.InvalidMacosBinary;
+    }
+    return result.stdout;
+}
+
+fn checkArchitectures(path: []const u8, required: []const u8, available: []const u8) !void {
+    var needed = std.mem.tokenizeAny(u8, required, " \r\n\t");
+    while (needed.next()) |arch| {
+        var slices = std.mem.tokenizeAny(u8, available, " \r\n\t");
+        while (slices.next()) |slice| {
+            if (std.mem.eql(u8, slice, arch)) break;
+        } else {
+            std.debug.print("error: external_bin '{s}' is missing app architecture {s}\n", .{ path, arch });
+            return error.MissingMacosArchitecture;
+        }
+    }
+}
+
+fn copyPackageFiles(allocator: std.mem.Allocator, io: std.Io, package_dir: std.Io.Dir, options: PackageOptions) !void {
+    const meta = options.metadata;
+    if (meta.external_bin.len == 0 and meta.resources.len == 0) return;
+    const macos = options.target == .macos;
+    const windows = options.target == .windows;
+    const project = try std.Io.Dir.cwd().openDir(io, options.project_dir, .{});
+    defer project.close(io);
+    try manifest_tool.checkPackageFiles(io, project, meta, switch (options.target) {
+        .macos => .macos,
+        .windows => .windows,
+        .linux => .linux,
+        else => unreachable,
+    });
+    const bin_dir = try package_dir.openDir(io, if (macos) "Contents/MacOS" else "bin", .{ .follow_symlinks = false });
+    defer bin_dir.close(io);
+    const app_archs = if (macos and meta.external_bin.len != 0 and options.binary_path != null)
+        try macosArchitectures(allocator, io, options.binary_path.?)
+    else
+        null;
+    defer if (app_archs) |archs| allocator.free(archs);
+    for (meta.external_bin) |bin| {
+        if (macos) {
+            const source = try std.fs.path.join(allocator, &.{ options.project_dir, bin.path });
+            defer allocator.free(source);
+            const slices = try macosArchitectures(allocator, io, source);
+            defer allocator.free(slices);
+            try checkArchitectures(bin.path, app_archs orelse "", slices);
+        }
+        try copyNewFile(project, bin.path, bin_dir, bin.destination(), io);
+        try makeExecutable(bin_dir, io, bin.destination());
+    }
+    const resources = try package_dir.openDir(io, if (macos) "Contents/Resources" else "resources", .{ .follow_symlinks = false });
+    defer resources.close(io);
+    for (meta.resources) |resource| {
+        // runSigning writes its plan after the payload has been assembled.
+        if (macos and std.ascii.eqlIgnoreCase(resource.target[0 .. std.mem.indexOfScalar(u8, resource.target, '/') orelse resource.target.len], "signing-plan.txt"))
+            return error.PackageNameConflict;
+        const parent = try openResourceParent(io, resources, std.fs.path.dirnamePosix(resource.target) orelse "");
+        defer parent.close(io);
+        const name = std.fs.path.basenamePosix(resource.target);
+        if ((try project.statFile(io, resource.path, .{})).kind == .directory) {
+            const src = try project.realPathFileAlloc(io, resource.path, allocator);
+            defer allocator.free(src);
+            const target = try openResourceDirectory(io, parent, name);
+            defer target.close(io);
+            const dest = try target.realPathFileAlloc(io, ".", allocator);
+            defer allocator.free(dest);
+            const relative = try std.fs.path.relative(allocator, src, null, src, dest);
+            defer allocator.free(relative);
+            if (!std.fs.path.isAbsolute(relative) and !std.mem.eql(u8, relative, "..") and !std.mem.startsWith(u8, relative, ".." ++ std.fs.path.sep_str))
+                return error.ResourceContainsDestination;
+            const source = try project.openDir(io, resource.path, .{ .iterate = true });
+            defer source.close(io);
+            try copyResourceDirectory(io, source, target, windows);
+        } else {
+            try copyNewFile(project, resource.path, parent, name, io);
+        }
+    }
+}
+
+fn copyNewFile(source: std.Io.Dir, path: []const u8, destination: std.Io.Dir, name: []const u8, io: std.Io) !void {
+    std.Io.Dir.copyFile(source, path, destination, name, io, .{ .replace = false }) catch |err| {
+        std.debug.print("error: copying '{s}' to '{s}': {t}\n", .{ path, name, err });
+        return err;
+    };
+}
+
+fn openResourceDirectory(io: std.Io, parent: std.Io.Dir, name: []const u8) !std.Io.Dir {
+    parent.createDir(io, name, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    return parent.openDir(io, name, .{ .follow_symlinks = false });
+}
+
+fn openResourceParent(io: std.Io, resources: std.Io.Dir, path: []const u8) !std.Io.Dir {
+    var dir = try resources.openDir(io, ".", .{});
+    errdefer dir.close(io);
+    var components = std.mem.tokenizeScalar(u8, path, '/');
+    while (components.next()) |component| {
+        const next = try openResourceDirectory(io, dir, component);
+        dir.close(io);
+        dir = next;
+    }
+    return dir;
+}
+
+fn copyResourceDirectory(io: std.Io, source: std.Io.Dir, target: std.Io.Dir, windows: bool) !void {
+    var entries = source.iterate();
+    while (try entries.next(io)) |entry| {
+        try manifest_tool.validatePackageComponent(entry.name, windows);
+        switch (entry.kind) {
+            .file => try copyNewFile(source, entry.name, target, entry.name, io),
+            .directory => {
+                const from = try source.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false });
+                defer from.close(io);
+                const to = try openResourceDirectory(io, target, entry.name);
+                defer to.close(io);
+                try copyResourceDirectory(io, from, to, windows);
+            },
+            else => return error.UnsupportedResourceEntry,
+        }
+    }
+}
+
 fn makeExecutable(dir: std.Io.Dir, io: std.Io, subpath: []const u8) !void {
     if (!std.Io.File.Permissions.has_executable_bit) return;
 
@@ -2046,7 +2168,7 @@ fn copyMacosCefRuntime(allocator: std.mem.Allocator, io: std.Io, app_dir: std.Io
 
     const framework_src = try std.fs.path.join(allocator, &.{ cef_dir, "Release", "Chromium Embedded Framework.framework" });
     defer allocator.free(framework_src);
-    try copyTree(allocator, io, framework_src, app_dir, "Contents/Frameworks/Chromium Embedded Framework.framework");
+    try copyTree(allocator, io, framework_src, app_dir, cef_framework_path);
 
     const resources_src = try std.fs.path.join(allocator, &.{ cef_dir, "Resources" });
     defer allocator.free(resources_src);
@@ -2120,84 +2242,97 @@ fn copyTree(allocator: std.mem.Allocator, io: std.Io, source_path: []const u8, d
     }
 }
 
-/// Sign the finished bundle and record the signing plan inside it. The
-/// plan file lives in Contents/Resources, which codesign seals: writing
-/// it AFTER a successful signature would invalidate the resource seal
-/// (`codesign --verify --strict` reports "file added" and a quarantined
-/// install shows Gatekeeper's "damaged" dialog). So the plan is written
-/// BEFORE codesign runs — the sealed file states what was requested and
-/// the signature on the bundle is the proof it happened — and only a
-/// FAILED signing rewrites it, which is safe because a failed codesign
-/// leaves the bundle without a seal to break.
-/// Returns true when the bundle was signed AND the signature verified —
-/// the value the report's "signed, verified" line states. A signing mode
-/// that claims to sign (adhoc or identity) either delivers a verified
-/// signature or fails the whole package with codesign's own reason:
-/// exiting 0 while shipping an unsigned bundle is the release-breaking
-/// failure this pipeline exists to prevent.
-fn runSigning(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options: PackageOptions) !bool {
-    const plan_path = "Contents/Resources/signing-plan.txt";
-    switch (options.signing.mode) {
-        .none => {
-            try writeFile(dir, io, plan_path, "signing=none\nunsigned local package\n");
-            return false;
-        },
-        .adhoc => {
-            try writeFile(dir, io, plan_path, "signing=adhoc\nad-hoc signed\n");
-            const result = try codesign.signAdHoc(allocator, io, options.output_path);
-            defer allocator.free(result.message);
-            if (!result.ok) {
-                try writeFile(dir, io, plan_path, "signing=adhoc\ncodesign --sign - failed; bundle is unsigned\n");
-                std.debug.print("error: ad-hoc code signing failed for {s}, so this package would ship unsigned - codesign said:\n{s}\n  fix what codesign reports above, or package with `--signing none` if an unsigned bundle is what you want\n", .{ options.output_path, trimmedToolOutput(result.message) });
-                return error.SigningFailed;
+const cef_framework_path = "Contents/Frameworks/Chromium Embedded Framework.framework";
+
+/// The caller owns the plan and its strings through an arena. List only
+/// SDK-owned nested code and declared binaries. Resources are sealed as data.
+fn macosSigningPlan(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options: PackageOptions) ![]const codesign.CodesignArgs {
+    if (options.signing.mode == .none) return &.{};
+    const distribution = options.signing.mode == .identity;
+    const identity = if (distribution) options.signing.identity orelse return error.MissingSigningIdentity else "-";
+    var plan: std.ArrayList(codesign.CodesignArgs) = .empty;
+    var sign: codesign.CodesignArgs = .{
+        .identity = identity,
+        .app_path = options.output_path,
+        .hardened_runtime = true,
+        .secure_timestamp = distribution,
+    };
+    for (options.metadata.external_bin) |bin| {
+        var nested = sign;
+        nested.app_path = try std.fs.path.join(arena, &.{ options.output_path, "Contents/MacOS", bin.destination() });
+        nested.identifier = try std.fmt.allocPrint(arena, "{s}.{s}", .{ options.metadata.id, bin.destination() });
+        if (bin.entitlements) |path| nested.entitlements = try std.fs.path.join(arena, &.{ options.project_dir, path });
+        try plan.append(arena, nested);
+    }
+    if (options.service_binary_path != null) {
+        const service = try std.mem.concat(arena, u8, &.{ options.metadata.name, "_services" });
+        sign.app_path = try std.fs.path.join(arena, &.{ options.output_path, "Contents/MacOS", service });
+        try plan.append(arena, sign);
+    }
+    if (options.web_engine == .chromium) {
+        const libs_path = cef_framework_path ++ "/Libraries";
+        const libs = dir.openDir(io, libs_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        if (libs) |libraries| {
+            defer libraries.close(io);
+            var entries = libraries.iterate();
+            while (try entries.next(io)) |entry| {
+                if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".dylib")) continue;
+                sign.app_path = try std.fs.path.join(arena, &.{ options.output_path, libs_path, entry.name });
+                try plan.append(arena, sign);
             }
-        },
-        .identity => {
-            const identity = options.signing.identity orelse {
-                try writeFile(dir, io, plan_path, "signing=identity\nno identity provided; bundle is unsigned\n");
-                std.debug.print("error: --signing identity needs the identity to sign with, so this package would ship unsigned - pass --identity \"Developer ID Application: Your Name (TEAMID)\"\n  `security find-identity -v -p codesigning` lists the identities this machine can sign with\n", .{});
-                return error.SigningFailed;
-            };
-            const plan_text = try std.fmt.allocPrint(allocator, "signing=identity\nsigned with {s}\n", .{identity});
-            defer allocator.free(plan_text);
-            try writeFile(dir, io, plan_path, plan_text);
-            const result = try codesign.signIdentity(allocator, io, options.output_path, identity, options.signing.entitlements);
-            defer allocator.free(result.message);
-            if (!result.ok) {
-                try writeFile(dir, io, plan_path, "signing=identity\ncodesign failed; bundle is unsigned\n");
-                std.debug.print("error: code signing with \"{s}\" failed for {s}, so this package would ship unsigned - codesign said:\n{s}\n  `security find-identity -v -p codesigning` lists the identities this machine can sign with\n", .{ identity, options.output_path, trimmedToolOutput(result.message) });
-                return error.SigningFailed;
-            }
-        },
+        }
+        sign.app_path = try std.fs.path.join(arena, &.{ options.output_path, cef_framework_path });
+        try plan.append(arena, sign);
     }
     if (options.metadata.updates.enabled()) {
-        const helper = try std.fs.path.join(allocator, &.{ options.output_path, update_helper_path });
-        defer allocator.free(helper);
-        const identifier = try std.fmt.allocPrint(allocator, "{s}.native-update", .{options.metadata.id});
-        defer allocator.free(identifier);
-        const distribution = options.signing.mode == .identity;
-        var sign: codesign.CodesignArgs = .{
-            .identity = if (distribution) options.signing.identity.? else "-",
-            .app_path = helper,
-            .identifier = identifier,
-            .deep = false,
-            .hardened_runtime = true,
-            .secure_timestamp = distribution,
-        };
-        const helper_result = try codesign.runSign(allocator, io, sign);
-        defer allocator.free(helper_result.message);
-        if (!helper_result.ok) {
-            std.debug.print("error: update helper signing failed: {s}\n", .{helper_result.message});
+        var helper = sign;
+        helper.app_path = try std.fs.path.join(arena, &.{ options.output_path, update_helper_path });
+        helper.identifier = try std.fmt.allocPrint(arena, "{s}.native-update", .{options.metadata.id});
+        try plan.append(arena, helper);
+    }
+    sign.app_path = options.output_path;
+    sign.hardened_runtime = distribution;
+    sign.entitlements = if (distribution) options.signing.entitlements else null;
+    try plan.append(arena, sign);
+    return plan.items;
+}
+
+/// Write the signing plan before codesign seals Contents/Resources.
+fn runSigning(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options: PackageOptions) !bool {
+    const plan_path = "Contents/Resources/signing-plan.txt";
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const plan = macosSigningPlan(arena.allocator(), io, dir, options) catch |err| switch (err) {
+        error.MissingSigningIdentity => {
+            try writeFile(dir, io, plan_path, "signing=identity\nno identity provided; bundle is unsigned\n");
+            std.debug.print("error: --signing identity requires --identity <Developer ID Application certificate>\n", .{});
             return error.SigningFailed;
-        }
-        sign.identifier = null;
-        sign.app_path = options.output_path;
-        sign.hardened_runtime = distribution;
-        sign.entitlements = if (distribution) options.signing.entitlements else null;
-        const outer = try codesign.runSign(allocator, io, sign);
-        defer allocator.free(outer.message);
-        if (!outer.ok) {
-            std.debug.print("error: outer bundle signing failed: {s}\n", .{outer.message});
+        },
+        else => return err,
+    };
+    if (plan.len == 0) {
+        try writeFile(dir, io, plan_path, "signing=none\nunsigned local package\n");
+        return false;
+    }
+    const plan_text = if (options.signing.mode == .identity)
+        try std.fmt.allocPrint(arena.allocator(), "signing=identity\nsigned with {s}\n", .{options.signing.identity.?})
+    else
+        "signing=adhoc\nad-hoc signed\n";
+    try writeFile(dir, io, plan_path, plan_text);
+    errdefer writeFile(dir, io, plan_path, "signing failed\n") catch {};
+
+    if (!runArchiveCommand(io, &.{ "/usr/bin/xattr", "-cr", options.output_path }, null)) {
+        std.debug.print("error: xattr -cr failed for {s}\n", .{options.output_path});
+        return error.SigningFailed;
+    }
+    for (plan) |target| {
+        const result = try codesign.runSign(allocator, io, target);
+        defer allocator.free(result.message);
+        if (!result.ok) {
+            std.debug.print("error: signing {s}: {s}\n", .{ target.app_path, trimmedToolOutput(result.message) });
             return error.SigningFailed;
         }
     }
@@ -5285,4 +5420,123 @@ test "android artifact carries launcher mipmaps and references them" {
     const manifest = try readPath(gpa, std.testing.io, root ++ "/demo-android/AndroidManifest.xml");
     defer gpa.free(manifest);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "android:icon=\"@mipmap/ic_launcher\"") != null);
+}
+
+test "external programs and resources use the target desktop layout" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "input/nested");
+    try tmp.dir.writeFile(io, .{ .sub_path = "input/nested/data", .data = "fixture" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "program", .data = "exe" });
+    for ([_]PackageTarget{ .windows, .linux, .macos }) |target| {
+        const mac = target == .macos;
+        if (mac) {
+            if (@import("builtin").os.tag != .macos) continue;
+            try std.Io.Dir.copyFile(std.Io.Dir.cwd(), "/bin/echo", tmp.dir, "program", io, .{});
+        }
+        const out = try std.fs.path.join(gpa, &.{ root, @tagName(target) });
+        defer gpa.free(out);
+        const assets = try std.fs.path.join(gpa, &.{ root, "input" });
+        defer gpa.free(assets);
+        const stats = try createPackage(gpa, io, .{
+            .metadata = .{
+                .id = "dev.example.layout",
+                .name = "layout",
+                .version = "1.0.0",
+                .external_bin = &.{.{ .path = "program", .name = "search" }},
+                .resources = &.{ .{ .path = "input", .target = "look/up" }, .{ .path = "input/nested/data", .target = "file" } },
+            },
+            .target = target,
+            .project_dir = root,
+            .output_path = out,
+            .assets_dir = assets,
+        });
+        try std.testing.expect(!stats.signing_verified);
+        const dir = try tmp.dir.openDir(io, @tagName(target), .{});
+        defer dir.close(io);
+        const binary = try dir.statFile(io, if (mac) "Contents/MacOS/search" else "bin/search", .{});
+        if (std.Io.File.Permissions.has_executable_bit) try std.testing.expect(binary.permissions.toMode() & 0o111 != 0);
+        var buf: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("fixture", try dir.readFile(io, if (mac) "Contents/Resources/look/up/nested/data" else "resources/look/up/nested/data", &buf));
+        try std.testing.expectEqualStrings("fixture", try dir.readFile(io, if (mac) "Contents/Resources/file" else "resources/file", &buf));
+    }
+}
+
+test "resources preserve existing SDK files and reject a symlink parent" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "resources/assets");
+    try tmp.dir.createDir(io, "bin", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = "custom" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "resources/assets/taken", .data = "sdk" });
+    var options: PackageOptions = .{
+        .target = .linux,
+        .metadata = .{ .id = "dev.test", .name = "app", .version = "1.0.0", .resources = &.{.{ .path = "data", .target = "assets/taken" }} },
+        .output_path = root,
+        .project_dir = root,
+    };
+    try std.testing.expectError(error.PathAlreadyExists, copyPackageFiles(gpa, io, tmp.dir, options));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("sdk", try tmp.dir.readFile(io, "resources/assets/taken", &buf));
+    if (@import("builtin").os.tag != .windows) {
+        try tmp.dir.symLink(io, "..", "resources/escape", .{ .is_directory = true });
+        options.metadata.resources = &.{.{ .path = "data", .target = "escape/new" }};
+        if (copyPackageFiles(gpa, io, tmp.dir, options)) return error.ExpectedUnsafeParent else |_| {}
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "new", .{}));
+    }
+}
+
+test "macOS signs declared code inside out and skips all signing in none mode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, cef_framework_path ++ "/Libraries");
+    try tmp.dir.writeFile(io, .{ .sub_path = cef_framework_path ++ "/Libraries/libEGL.dylib", .data = "" });
+    var options: PackageOptions = .{
+        .metadata = .{ .id = "dev.example.app", .name = "app", .version = "1.0.0", .updates = .{ .feed_url = "https://example.com" }, .external_bin = &.{ .{ .path = "tool", .entitlements = "tool.plist" }, .{ .path = "other" } } },
+        .output_path = "Example.app",
+        .project_dir = "project",
+        .service_binary_path = "svc",
+        .web_engine = .chromium,
+    };
+    const no_sign = try macosSigningPlan(arena.allocator(), io, tmp.dir, options);
+    try std.testing.expectEqual(0, no_sign.len);
+    for ([_]SigningMode{ .adhoc, .identity }) |mode| {
+        options.signing = .{ .mode = mode, .identity = "Test identity", .entitlements = "outer.plist" };
+        const plan = try macosSigningPlan(arena.allocator(), io, tmp.dir, options);
+        const paths = [_][]const u8{ "Contents/MacOS/tool", "Contents/MacOS/other", "Contents/MacOS/app_services", cef_framework_path ++ "/Libraries/libEGL.dylib", cef_framework_path, update_helper_path };
+        try std.testing.expectEqual(paths.len + 1, plan.len);
+        for (plan[0..paths.len], paths) |entry, subpath| {
+            const expected = try std.fs.path.resolve(arena.allocator(), &.{ "Example.app", subpath });
+            const actual = try std.fs.path.resolve(arena.allocator(), &.{entry.app_path});
+            try std.testing.expectEqualStrings(expected, actual);
+            try std.testing.expect(entry.hardened_runtime);
+        }
+        try std.testing.expectEqualStrings("dev.example.app.tool", plan[0].identifier.?);
+        try std.testing.expectEqualStrings(try std.fs.path.join(arena.allocator(), &.{ "project", "tool.plist" }), plan[0].entitlements.?);
+        try std.testing.expect(plan[1].entitlements == null);
+        try std.testing.expectEqualStrings("dev.example.app.native-update", plan[paths.len - 1].identifier.?);
+        try std.testing.expectEqualStrings(options.output_path, plan[paths.len].app_path);
+        for (plan) |entry| {
+            try std.testing.expect(!entry.deep);
+            try std.testing.expectEqual(mode == .identity, entry.secure_timestamp);
+            try std.testing.expectEqualStrings(if (mode == .identity) "Test identity" else "-", entry.identity);
+        }
+    }
+}
+
+test "an external binary must cover every app architecture" {
+    try checkArchitectures("tool", "arm64 x86_64\n", "x86_64 arm64\n");
+    try std.testing.expectError(error.MissingMacosArchitecture, checkArchitectures("tool", "arm64 x86_64", "arm64"));
+    try std.testing.expectError(error.MissingMacosArchitecture, checkArchitectures("tool", "arm64", "arm64e"));
 }

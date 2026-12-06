@@ -79,6 +79,33 @@
       "items": { "$ref": "#/$defs/urlScheme" }
     },
     "updates": { "$ref": "#/$defs/updates" },
+    "external_bin": {
+      "type": "array",
+      "description": "Additional executables placed beside the desktop app binary.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1, "pattern": "^(?!/)[^:\\\\\\u0000]+$", "description": "Source executable relative to the manifest." },
+          "name": { "type": "string", "minLength": 1, "pattern": "^(?!\\.{1,2}$)[^/:\\\\\\u0000-\\u001f]+$", "description": "Installed filename. Defaults to the source basename." },
+          "entitlements": { "type": "string", "minLength": 1, "pattern": "^(?!/)[^:\\\\\\u0000]+$", "description": "macOS entitlements plist relative to the manifest." }
+        }
+      }
+    },
+    "resources": {
+      "type": "array",
+      "description": "Additional files and directories packaged as desktop app data.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "target"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1, "pattern": "^(?!/)[^:\\\\\\u0000]+$", "description": "Source file or directory relative to the manifest." },
+          "target": { "type": "string", "minLength": 1, "pattern": "^(?!\\.{1,2}(?:/|$))[^/:\\\\\\u0000-\\u001f]+(?:/(?!\\.{1,2}(?:/|$))[^/:\\\\\\u0000-\\u001f]+)*$", "description": "Destination path within the packaged resource directory." }
+        }
+      }
+    },
     "dmg": { "$ref": "#/$defs/dmg" },
     "installer": { "$ref": "#/$defs/installer" }
   },

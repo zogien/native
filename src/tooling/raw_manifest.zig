@@ -55,8 +55,25 @@ pub const RawManifest = struct {
     file_associations: []const RawFileAssociation = &.{},
     url_schemes: []const RawUrlScheme = &.{},
     updates: RawUpdates = .{},
+    external_bin: []const ExternalBin = &.{},
+    resources: []const Resource = &.{},
     dmg: RawDmg = .{},
     installer: RawInstaller = .{},
+};
+
+pub const ExternalBin = struct {
+    path: []const u8,
+    name: ?[]const u8 = null,
+    entitlements: ?[]const u8 = null,
+
+    pub fn destination(self: ExternalBin) []const u8 {
+        return self.name orelse @import("std").fs.path.basenamePosix(self.path);
+    }
+};
+
+pub const Resource = struct {
+    path: []const u8,
+    target: []const u8,
 };
 
 pub const RawUpdates = struct {

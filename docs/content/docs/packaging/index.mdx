@@ -145,6 +145,30 @@ The manifest drives packaging metadata:
   </tbody>
 </table>
 
+### Additional executables and resources
+
+Use `external_bin` to ship a program your desktop app launches and `resources` to ship data it reads. Both accept source paths relative to the manifest directory. For example, this manifest installs a search tool named `rg` and a directory of search patterns.
+
+```json:app.json
+{
+  "id": "com.example.search",
+  "name": "search",
+  "version": "1.0.0",
+  "external_bin": [
+    { "path": "tools/ripgrep", "name": "rg" }
+  ],
+  "resources": [
+    { "path": "search-patterns", "target": "search/patterns" }
+  ]
+}
+```
+
+On macOS the tool lands in `Contents/MacOS/rg` beside the app executable. On Linux and Windows it lands in `bin/`. Supply a binary built for the target and include the `.exe` suffix in the Windows filename. Omit `name` to keep the source filename. Use a unique filename for each program, including the app and its service host.
+
+Resource targets start at `Contents/Resources/` on macOS and `resources/` on Linux and Windows. A directory source copies its contents to the target, including empty directories. Use slash-separated relative targets without `..` components. Existing files, including SDK assets and icons, cause a collision error. Use a fresh output directory when repackaging these files.
+
+On macOS each external executable must contain every architecture reported by `lipo -archs` for the app. A universal app needs universal tools. With ad-hoc or identity signing, the packager clears bundle extended attributes and signs each external binary with hardened runtime and identifier `<bundle id>.<filename>`. Add `"entitlements": "signing/rg.plist"` to an entry if the tool needs its own entitlements. Identity signing adds a secure timestamp. The packager signs SDK nested code and the update helper before sealing the outer app, then verifies the bundle with `codesign --verify --deep --strict --verbose=2`. Resources are sealed as data. The signed app, its binaries and its resources travel together in the DMG and update ZIP.
+
 ## App icons
 
 Drop one square image in your project — `assets/icon.png` (1:1, ideally 1024x1024) or `assets/icon.svg` — list it in `icons`, and packaging generates what each platform needs: a complete `.icns` for macOS (with the platform's rounded-rectangle icon shape and margins applied automatically, so full-bleed artwork looks native in the Dock), a multi-size `.ico` for Windows, and hicolor PNG size sets for Linux, plus asset-catalog and launcher-mipmap images for the mobile host skeletons. Artwork that already has transparent corners is treated as pre-shaped and ships unmasked. For art-directed control, a prebuilt `.icns` (macOS) or `.ico` (Windows) in `icons` always wins untouched. The SDK generates these artifacts with its built-in rasterizer and encoders. `native validate` checks the source up front (square, decodable, large enough) with the same messages packaging prints.
@@ -451,7 +475,7 @@ Both scopes use the same update archive. An app installed for all users updates 
 
 #### Signing
 
-`sign_command` signs everything the installer puts on the computer. Packaging runs it on `bin\<name>.exe`, on `bin\<name>_services.exe` when the app has services, and on the launcher, before it builds the update archive and the installer from them; makensis runs it on the installer and on the uninstaller it embeds (`!finalize` and `!uninstfinalize`). A command that fails stops packaging.
+`sign_command` signs everything the installer puts on the computer. Before building the update archive or installer, packaging runs the command once on the app, its service executable when present, the launcher, and each declared `external_bin` at its installed `bin\<filename>` path. Then makensis runs it on the installer and its embedded uninstaller (`!finalize` and `!uninstfinalize`). A command that fails stops packaging.
 
 The command is split into words at spaces; double quotes keep a word's spaces together. `%1` is replaced by the file's path. It runs without a shell, in the manifest's folder, so it may not contain `$`, `'`, backticks or `%` other than `%1`; to read a secret from the environment or run several steps, point it at a script. Any signer works: `signtool`, `osslsigncode` on Linux and macOS, or a cloud signing tool.
 
