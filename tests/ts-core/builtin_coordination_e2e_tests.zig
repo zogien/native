@@ -182,7 +182,7 @@ fn invoke(h: anytype, family: policy.Family, request: sdk.bridge.Request, output
     return switch (family) {
         .none => unreachable,
         .command => methods.dispatchCommandBridgeCommand(&h.runtime, app, request, 1, "main", result, output),
-        .window => methods.dispatchWindowBridgeCommand(&h.runtime, request, result, output),
+        .window => methods.dispatchWindowBridgeCommand(&h.runtime, request, message.window_id, result, output),
         .view => methods.dispatchViewBridgeCommand(&h.runtime, request, 1, result, output),
         .webview => methods.dispatchWebViewBridgeCommand(&h.runtime, request, 1, result, output),
         .platform => methods.dispatchPlatformBridgeCommand(&h.runtime, request, result, output),
@@ -336,6 +336,58 @@ test "compiled builtin coordination preserves successful window view and webview
         try exact(left, right);
         try exact(lr, rr);
         try exact(a.runtime.automationSnapshot("builtin-coordination"), b.runtime.automationSnapshot("builtin-coordination"));
+    }
+}
+
+fn windowAction(h: *sdk.TestHarness(), app: sdk.App, sender: sdk.platform.WindowId, verb: []const u8, payload: []const u8) !void {
+    var raw: [256]u8 = undefined;
+    const request = try std.fmt.bufPrint(&raw, "{{\"id\":\"action\",\"command\":\"native-sdk.window.{s}\",\"payload\":{s}}}", .{ verb, payload });
+    try h.runtime.dispatchPlatformEvent(app, .{ .bridge_message = .{ .bytes = request, .origin = "zero://inline", .window_id = sender } });
+}
+
+test "compiled builtin coordination and Zig window actions select the sender unless an id or label selects another window" {
+    _ = core.initialModel();
+    const Harness = sdk.TestHarness();
+    for ([_]?policy.Policy{ null, compiled }) |route| {
+        for ([_][]const u8{ "{}", "{\"id\":2}", "{\"label\":\"palette\"}" }) |selector| {
+            const h = try Harness.create(std.testing.allocator, .{});
+            defer h.destroy(std.testing.allocator);
+            h.runtime.options.js_window_api = true;
+            h.runtime.options.security.permissions = &.{"window"};
+            h.runtime.options.security.navigation.allowed_origins = &.{"zero://inline"};
+            const app = sdk.App{ .context = h, .name = "window actions", .source = sdk.WebViewSource.html(""), .builtin_coordination_policy = route };
+            try h.start(app);
+            const palette = try h.runtime.createWindow(.{ .label = "palette", .close_policy = .hide });
+            try std.testing.expectEqual(2, palette.id);
+            const sender = if (std.mem.eql(u8, selector, "{}")) palette.id else 1;
+            const host = &h.null_platform;
+
+            for ([_][]const u8{ "{\"label\":null}", "{\"id\":\"unknown\"}", "{\"id\":999}" }) |invalid| {
+                try windowAction(h, app, palette.id, "minimize", invalid);
+                try std.testing.expect(std.mem.indexOf(u8, host.lastBridgeResponse(), "Window was not found") != null);
+            }
+            try windowAction(h, app, sender, "minimize", selector);
+            try std.testing.expectEqual(1, host.minimizeCountForWindow(palette.id));
+            try std.testing.expectEqual(0, host.minimizeCountForWindow(1));
+
+            try windowAction(h, app, sender, "maximize", selector);
+            try std.testing.expect(host.windowFrameEvent(palette.id).?.window_frame_changed.maximized);
+            try std.testing.expect(!host.windowFrameEvent(1).?.window_frame_changed.maximized);
+            try windowAction(h, app, sender, "unmaximize", selector);
+            try std.testing.expect(!host.windowFrameEvent(palette.id).?.window_frame_changed.maximized);
+
+            try windowAction(h, app, sender, "requestClose", selector);
+            try h.runtime.dispatchPlatformEvent(app, host.takeQueuedCloseRequest() orelse return error.ExpectedCloseRequest);
+            try std.testing.expect(host.windowFrameEvent(palette.id).?.window_frame_changed.hidden);
+            try std.testing.expect(!host.windowFrameEvent(1).?.window_frame_changed.hidden);
+            try windowAction(h, app, sender, "focus", selector);
+            try std.testing.expect(host.windowFrameEvent(palette.id).?.window_frame_changed.focused);
+            try std.testing.expect(!host.windowFrameEvent(1).?.window_frame_changed.focused);
+
+            try windowAction(h, app, sender, "close", selector);
+            try std.testing.expect(!host.windowFrameEvent(palette.id).?.window_frame_changed.open);
+            try std.testing.expect(host.windowFrameEvent(1).?.window_frame_changed.open);
+        }
     }
 }
 

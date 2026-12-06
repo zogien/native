@@ -77,7 +77,7 @@ Use `window.zero.platform.supports(...)` when `js_window_api` is enabled. It acc
     <tr>
       <td><code>native-sdk.window.focus</code></td>
       <td><code>window</code></td>
-      <td>Focus a window by ID</td>
+      <td>Focus the selected window</td>
     </tr>
     <tr>
       <td><code>native-sdk.window.minimize</code></td>
@@ -102,14 +102,14 @@ Use `window.zero.platform.supports(...)` when `js_window_api` is enabled. It acc
     <tr>
       <td><code>native-sdk.window.close</code></td>
       <td><code>window</code></td>
-      <td>Close a window by ID</td>
+      <td>Close the selected window</td>
     </tr>
   </tbody>
 </table>
 
 Window commands are available through `window.zero.windows.*` when `js_window_api` is `true`, but the runtime still checks the request origin and the `window` permission when permissions are configured. Use an explicit `builtin_bridge` policy when you want per-command origin lists.
 
-The four title-bar actions accept the same ID or label as `focus` and return the window record. Read `maximized` when handling `window:state` to follow changes initiated by the OS.
+For `focus`, `minimize`, `maximize`, `unmaximize`, `requestClose`, and `close`, a payload with neither `id` nor `label` selects the window that sent the bridge message. For example, `window.zero.windows.requestClose()` applies the calling window’s close policy. Pass a numeric ID or a label to select another window, as in `window.zero.windows.focus('palette')`. These methods return the selected window record. Read `maximized` when handling `window:state` to follow changes initiated by the OS.
 
 ## Update commands
 

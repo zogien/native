@@ -537,7 +537,7 @@ static const char *NativeSdkCefBridgeScript() {
         "try{post(envelope);}catch(error){pending.delete(id);reject(error);}"
         "});"
         "}"
-        "function selector(value){return typeof value==='number'?{id:value}:{label:String(value)};}"
+        "function selector(value){if(value===undefined)return {};return typeof value==='number'?{id:value}:{label:String(value)};}"
         "function ensureString(value,name){if(typeof value!=='string'||value.length===0){throw new TypeError(name+' must be a non-empty string');}return value;}"
         "function ensureText(value,name){if(typeof value!=='string'){throw new TypeError(name+' must be a string');}return value;}"
         "function ensureNumber(value,name){if(typeof value!=='number'||!isFinite(value)){throw new TypeError(name+' must be a finite number');}return value;}"

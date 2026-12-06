@@ -1298,7 +1298,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             const response: ?[]const u8 = switch (plan.family()) {
                 .none => unreachable,
                 .command => dispatchCommandBridgeCommand(self, app, request, message.window_id, message.webview_label, &result_buffer, &response_buffer),
-                .window => dispatchWindowBridgeCommand(self, request, &result_buffer, &response_buffer),
+                .window => dispatchWindowBridgeCommand(self, request, message.window_id, &result_buffer, &response_buffer),
                 .view => dispatchViewBridgeCommand(self, request, message.window_id, &result_buffer, &response_buffer),
                 .webview => dispatchWebViewBridgeCommand(self, request, message.window_id, &result_buffer, &response_buffer),
                 .platform => dispatchPlatformBridgeCommand(self, request, &result_buffer, &response_buffer),
@@ -1370,7 +1370,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             const result: ?[]const u8 = if (is_command)
                 dispatchCommandBridgeCommand(self, app, request, message.window_id, message.webview_label, &result_buffer, &response_buffer)
             else if (is_window)
-                dispatchWindowBridgeCommand(self, request, &result_buffer, &response_buffer)
+                dispatchWindowBridgeCommand(self, request, message.window_id, &result_buffer, &response_buffer)
             else if (is_view)
                 dispatchViewBridgeCommand(self, request, message.window_id, &result_buffer, &response_buffer)
             else if (is_webview)

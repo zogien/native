@@ -44,7 +44,10 @@ for (const host of ["macos/appkit_host.m", "macos/cef_host.mm", "linux/gtk_host.
     }
     await updates.setChannel("beta");
     assert.deepEqual(requests.at(-1).payload, { channel: "beta" });
-    for (const verb of ["minimize", "maximize", "unmaximize", "requestClose"]) {
+    for (const verb of ["focus", "minimize", "maximize", "unmaximize", "requestClose", "close"]) {
+      await windows[verb]();
+      assert.equal(requests.at(-1).command, `native-sdk.window.${verb}`);
+      assert.deepEqual(requests.at(-1).payload, {});
       for (const selector of [1, "palette"]) {
         await windows[verb](selector);
         assert.equal(requests.at(-1).command, `native-sdk.window.${verb}`);
