@@ -11,6 +11,20 @@
  *  3. An engine that cannot start (the runtime folder override names a
  *     missing folder) reports launch_failed with the HRESULT and leaves
  *     the view in place, and a later reload starts it.
+ *  4. A controller closed behind the host's back lets the browser shut
+ *     down normally, which raises no ProcessFailed. The host still reports
+ *     one browser exit, reason exited, and a reload relaunches the engine.
+ *  5. With a second view keeping the browser process alive, closing the
+ *     main view's controller raises nothing at all. The host goes on
+ *     holding it, and a reload notices the closed controller and starts a
+ *     replacement at once.
+ *  6. When the browser those two views share crashes, each reports once.
+ *     A reload of one view whose report is still queued leaves recovery to
+ *     that report instead of relaunching before the browser has released
+ *     the profile folder, and both views come back.
+ *
+ * The browser exits in 2 and 3 raise both ProcessFailed and
+ * BrowserProcessExited; the exit count checks that each reports once.
  *
  * No app callback may run while a WebView2 callback is on the stack. A
  * watchdog names the phase that stalled. */
@@ -31,6 +45,13 @@ enum Phase {
     kPhaseSecondBrowserExit,
     kPhaseLaunchFailure,
     kPhaseLaunchRetry,
+    kPhaseClosedController,
+    kPhaseClosedControllerReload,
+    kPhaseSideView,
+    kPhaseSharedBrowserClose,
+    kPhaseSharedBrowserReload,
+    kPhaseSharedCrash,
+    kPhaseSharedRecovery,
     kPhaseDone,
 };
 const char *const kPhaseNames[] = {
@@ -42,6 +63,13 @@ const char *const kPhaseNames[] = {
     "waiting for the second browser exit",
     "waiting for the launch failure",
     "waiting for the retried engine's document",
+    "waiting for the closed controller's report",
+    "waiting for the document after the closed controller",
+    "waiting for the side view's engine",
+    "waiting to reload the closed main view",
+    "waiting for the document after the shared-browser reload",
+    "waiting for both views' crash reports",
+    "waiting for both views to come back after the crash",
     "done",
 };
 
@@ -50,6 +78,11 @@ Host *fixture = nullptr;
 int loads = 0;
 int exits = 0;
 uint64_t first_generation = 0;
+uint64_t closed_generation = 0;
+uint64_t crash_main_generation = 0;
+uint64_t crash_side_generation = 0;
+bool main_crash_reported = false;
+bool side_crash_reported = false;
 /* WebView2Loader reads this override on every environment creation. */
 const wchar_t kRuntimeFolderVariable[] = L"WEBVIEW2_BROWSER_EXECUTABLE_FOLDER";
 
@@ -85,6 +118,45 @@ void endBrowserProcess() {
     require(browser != nullptr, "open the browser process");
     require(TerminateProcess(browser, 1) != 0, "end the browser process");
     CloseHandle(browser);
+}
+
+/* Close the main view's controller without telling the host, as WebView2
+ * does when it closes one on its own. */
+void closeMainControllerBehindTheHost() {
+    ChildWebView &main = view("main");
+    require(main.controller != nullptr, "main controller is live");
+    closed_generation = main.engine_generation;
+    require(SUCCEEDED(main.controller->Close()), "close the main controller");
+}
+
+VOID CALLBACK reloadClosedMainView(HWND, UINT, UINT_PTR timer, DWORD) {
+    KillTimer(nullptr, timer);
+    requireOutsideWebViewCallbacks();
+    ChildWebView &main = view("main");
+    require(main.controller != nullptr && main.engine_generation == closed_generation, "no report for a controller closed while the browser serves another view");
+    phase.store(kPhaseSharedBrowserReload);
+    require(native_sdk_windows_reload_webview(fixture, 1, "main", 4) == 1, "reload the closed main view");
+    require(main.creating && main.engine_generation != closed_generation, "the reload relaunched the closed engine at once");
+}
+
+VOID CALLBACK pollSideRecovered(HWND, UINT, UINT_PTR timer, DWORD) {
+    requireOutsideWebViewCallbacks();
+    ChildWebView &side = view("side");
+    if (side.controller == nullptr) return;
+    KillTimer(nullptr, timer);
+    require(side.engine_generation != crash_side_generation, "the side view relaunched after the crash");
+    phase.store(kPhaseDone);
+    native_sdk_windows_stop(fixture);
+}
+
+VOID CALLBACK pollSideView(HWND, UINT, UINT_PTR timer, DWORD) {
+    requireOutsideWebViewCallbacks();
+    ChildWebView &side = view("side");
+    if (side.creating || side.controller == nullptr) return;
+    KillTimer(nullptr, timer);
+    phase.store(kPhaseSharedBrowserClose);
+    closeMainControllerBehindTheHost();
+    require(SetTimer(nullptr, 0, 1000, reloadClosedMainView) != 0, "reload timer");
 }
 
 void bridge(void *, uint64_t window_id,
@@ -124,8 +196,32 @@ void bridge(void *, uint64_t window_id,
         case kPhaseLaunchRetry:
             require(loads == 4, "the retried engine loaded the document once");
             require(view("main").creating == false && view("main").webview != nullptr, "the retried engine is live");
-            phase.store(kPhaseDone);
-            native_sdk_windows_stop(fixture);
+            phase.store(kPhaseClosedController);
+            closeMainControllerBehindTheHost();
+            break;
+        case kPhaseClosedControllerReload:
+            require(loads == 5, "the engine relaunched after the closed controller loaded the document once");
+            require(view("main").engine_generation != closed_generation, "the closed controller's engine was replaced");
+            /* A second view keeps the browser process alive. */
+            phase.store(kPhaseSideView);
+            require(native_sdk_windows_create_webview(fixture, 1, "side", 4, "about:blank", 11, 0, 0, 80, 60, 1, 0, 0) == 1, "create the side view");
+            require(SetTimer(nullptr, 0, 50, pollSideView) != 0, "side view poll timer");
+            break;
+        case kPhaseSharedBrowserReload: {
+            require(loads == 6, "the reload after the shared-browser close loaded the document once");
+            ChildWebView &side = view("side");
+            BOOL visible = FALSE;
+            require(side.controller != nullptr && SUCCEEDED(side.controller->get_IsVisible(&visible)), "the side view's engine stays live");
+            phase.store(kPhaseSharedCrash);
+            crash_main_generation = view("main").engine_generation;
+            crash_side_generation = side.engine_generation;
+            endBrowserProcess();
+            break;
+        }
+        case kPhaseSharedRecovery:
+            require(loads == 7, "the main view came back once after the crash");
+            require(view("main").engine_generation != crash_main_generation, "the main view relaunched after the crash");
+            require(SetTimer(nullptr, 0, 50, pollSideRecovered) != 0, "side recovery poll timer");
             break;
         default:
             require(false, "an unexpected document load");
@@ -179,6 +275,37 @@ void event(void *, const WindowsEvent *incoming) {
                 require(SetEnvironmentVariableW(kRuntimeFolderVariable, nullptr) != 0, "clear the runtime folder override");
                 phase.store(kPhaseLaunchRetry);
                 require(native_sdk_windows_reload_webview(fixture, 1, "main", 4) == 1, "retry the failed launch");
+            } else if (phase.load() == kPhaseClosedController) {
+                require(label == "main", "closed controller view identity");
+                require(incoming->process_gone_process == kWebViewProcessBrowser, "a closed controller reports a browser exit");
+                require(incoming->process_gone_reason == kWebViewGoneExited, "a normal browser shutdown reports exited");
+                require(incoming->has_process_code == 0, "a normal browser shutdown has no exit code");
+                ChildWebView &main = view("main");
+                require(main.controller == nullptr && main.webview == nullptr && !main.creating, "the host dropped the closed controller");
+                require(main.browser_released && main.engine_generation == closed_generation, "the report came with the browser's release");
+                phase.store(kPhaseClosedControllerReload);
+                require(native_sdk_windows_reload_webview(fixture, 1, "main", 4) == 1, "reload after the closed controller");
+                require(main.creating, "the released browser lets the reload relaunch at once");
+            } else if (phase.load() == kPhaseSharedCrash) {
+                require(incoming->process_gone_process == kWebViewProcessBrowser, "a crash of the shared browser is a browser exit");
+                const bool is_main = label == "main";
+                require(is_main || label == "side", "crash report view identity");
+                bool &reported = is_main ? main_crash_reported : side_crash_reported;
+                require(!reported, "each view reports the crash once");
+                reported = true;
+                const bool peer_reported = is_main ? side_crash_reported : main_crash_reported;
+                if (!peer_reported) {
+                    /* The peer's report is still on its way, and its
+                     * controller may already be closed. Reloading it now must
+                     * leave the recovery to that report, not relaunch before
+                     * the crashed browser has released the profile folder. */
+                    const std::string peer = is_main ? "side" : "main";
+                    const uint64_t peer_generation = is_main ? crash_side_generation : crash_main_generation;
+                    require(native_sdk_windows_reload_webview(fixture, 1, peer.c_str(), peer.size()) == 1, "reload the peer before its report");
+                    require(view(peer.c_str()).engine_generation == peer_generation && !view(peer.c_str()).creating, "a reload before the crash report leaves recovery to the report");
+                }
+                require(native_sdk_windows_reload_webview(fixture, 1, label.c_str(), label.size()) == 1, "reload after the crash report");
+                if (main_crash_reported && side_crash_reported) phase.store(kPhaseSharedRecovery);
             } else {
                 require(false, "an unexpected engine exit");
             }
@@ -213,7 +340,7 @@ int main() {
     native_sdk_windows_set_bridge_callback(fixture, bridge, nullptr);
     native_sdk_windows_run(fixture, event, nullptr);
     require(phase.load() == kPhaseDone, "the loop finished every phase");
-    require(exits == 4, "one exit report per lost engine");
+    require(exits == 7, "one exit report per lost engine");
     native_sdk_windows_destroy(fixture);
     SetEvent(finished);
     watchdog.join();
