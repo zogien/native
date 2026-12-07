@@ -269,6 +269,21 @@ test "dialog requests are validated before they queue" {
     try std.testing.expectError(error.DialogQueueFull, harness.runtime.requestOpenDialog(.{}, null, probe.completion("")));
 }
 
+test "message dialogs require a labelled secondary or tertiary cancel role" {
+    const harness = try started();
+    defer harness.destroy(std.testing.allocator);
+    var probe: Probe = .{};
+    for ([_]platform.MessageDialogOptions{
+        .{ .cancel_role = .primary },
+        .{ .cancel_role = .secondary, .tertiary_button = "Cancel" },
+        .{ .cancel_role = .tertiary, .secondary_button = "Cancel" },
+    }) |options| {
+        try std.testing.expectError(error.InvalidDialogOptions, harness.runtime.showMessageDialog(options));
+        try std.testing.expectError(error.InvalidDialogOptions, harness.runtime.requestMessageDialog(options, null, probe.completion("")));
+    }
+    try std.testing.expectEqual(@as(usize, 0), harness.runtime.pendingDialogCount());
+}
+
 test "a failing completion is recorded and the queue moves on" {
     const harness = try started();
     defer harness.destroy(std.testing.allocator);
@@ -321,6 +336,27 @@ test "built-in bridge dialogs answer when the dialog finishes" {
     const response = harness.null_platform.lastBridgeResponse();
     try std.testing.expect(std.mem.indexOf(u8, response, "\"id\":\"pick\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, response, "[\"/a.txt\",\"/b.txt\"]") != null);
+}
+
+test "bridge message dialogs reject invalid cancel roles and retain a valid role" {
+    const harness = try started();
+    defer harness.destroy(std.testing.allocator);
+    allowDialogBridge(harness);
+
+    const prefix = "{\"id\":\"role\",\"command\":\"native-sdk.dialog.showMessage\",\"payload\":";
+    inline for (.{
+        "{\"cancelRole\":\"primary\"}", "{\"cancelRole\":\"secondary\"}", "{\"cancelRole\":\"tertiary\"}",
+        "{\"cancelRole\":\"unknown\"}", "{\"cancelRole\":null}",          "{\"cancelRole\":2}",
+    }) |payload| {
+        try sendBridge(harness, prefix ++ payload ++ "}");
+        try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "\"invalid_params\"") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), harness.runtime.pendingDialogCount());
+    try sendBridge(harness, prefix ++ "{\"tertiaryButton\":\"取消\",\"cancelRole\":\"tertiary\"}}");
+    try std.testing.expectEqual(platform.MessageDialogResult.tertiary, harness.runtime.dialog_broker.entries[0].options.message.cancel_role.?);
+    try harness.null_platform.finishDialog(1, .selected, "", .tertiary);
+    try deliverWakes(harness);
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "\"tertiary\"") != null);
 }
 
 test "built-in bridge dialogs report dismissal, cancellation and failure" {

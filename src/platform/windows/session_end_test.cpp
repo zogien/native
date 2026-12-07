@@ -62,6 +62,7 @@ void appEvent(void *, const WindowsEvent *incoming) {
             confirm.message_len = strlen(confirm.message);
             confirm.primary_button = "Delete";
             confirm.primary_button_len = strlen(confirm.primary_button);
+            confirm.cancel_role = NATIVE_SDK_DIALOG_SECONDARY;
             confirm.secondary_button = "Keep";
             confirm.secondary_button_len = strlen(confirm.secondary_button);
             say("dialog %d", native_sdk_windows_show_message_dialog(app, &confirm));
