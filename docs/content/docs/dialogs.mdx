@@ -2,7 +2,7 @@
 title: "Dialogs"
 ---
 
-The Native SDK provides native file and message dialogs. From Zig, `Runtime.requestOpenDialog(...)`, `Runtime.requestSaveDialog(...)` and `Runtime.requestMessageDialog(...)` show one without blocking and report the answer to a callback. From JavaScript, the [builtin bridge](/docs/bridge/builtin-commands) commands resolve their promise when the dialog closes. While a dialog is open, timers, wakes, bridge messages and the rest of the app keep running.
+The Native SDK provides native file and message dialogs. From Zig, `Runtime.requestOpenDialog(...)`, `Runtime.requestSaveDialog(...)` and `Runtime.requestMessageDialog(...)` report the answer to a callback. From JavaScript, the [builtin bridge](/docs/bridge/builtin-commands) commands resolve their promise when the dialog closes. On hosts with asynchronous dialogs, the app continues to receive timers, wakes and bridge messages while a dialog is open.
 
 `Runtime.showOpenDialog(...)`, `Runtime.showSaveDialog(...)` and `Runtime.showMessageDialog(...)` remain for existing code. They block the event dispatch that calls them until the dialog closes: every event the app would receive meanwhile waits, and a dialog left open long enough fills the host's event queue and stops the app. Use the request calls in new code.
 
@@ -26,7 +26,7 @@ fn projectChosen(context: *anyopaque, runtime: *native_sdk.Runtime, tag: []const
 }
 ```
 
-The request returns a `DialogRequestId` at once. `on_result` runs exactly once, from a later event dispatch, never inside the call that requested or cancelled the dialog; if the app stops first, it does not run. The completion's `tag` (at most 80 bytes) is copied and handed back unchanged. `tag` and `result.paths` are valid only during the call.
+On hosts with asynchronous dialogs, the request returns a `DialogRequestId` at once. `on_result` runs exactly once, from a later event dispatch, never inside the call that requested or cancelled the dialog; if the app stops first, it does not run. The completion's `tag` (at most 80 bytes) is copied and handed back unchanged. `tag` and `result.paths` are valid only during the call.
 
 <table>
   <thead>
@@ -51,11 +51,11 @@ The request returns a `DialogRequestId` at once. `on_result` runs exactly once, 
   </tbody>
 </table>
 
-`.cancelled` means the dialog closed without an answer: the user cancelled or dismissed it, the app cancelled it, or its window closed. `.failed` means the platform could not show it.
+`.cancelled` means the request ended without a selection. When a message dialog sets `cancel_role`, pressing Escape selects that button and reports `.selected`. `.failed` means the platform could not show the dialog.
 
 - **Parent window.** The second argument names the owning window. `null` picks the focused window, then the first visible one, and shows the dialog without a parent when no window is visible. To show a dialog without any parent, call `runtime.requestDialog(.{ .options = .{ .open = options }, .detached = true }, completion)`.
 - **One at a time per window.** A window shows one dialog at a time, and so do dialogs without a parent; later requests wait and open in order. At most 8 requests can be pending at once (`error.DialogQueueFull`).
-- **Cancelling.** `runtime.cancelDialog(id)` closes a dialog early, or drops it before it shows; it reports `.cancelled`. Closing a window cancels its dialogs.
+- **Cancelling.** `runtime.cancelDialog(id)` cancels a queued request before it shows and reports `.cancelled`. Closing the parent window also cancels its queued requests. On hosts with asynchronous dialogs, either action can dismiss a dialog that is already open.
 
 How each platform presents them:
 
@@ -68,8 +68,12 @@ How each platform presents them:
   </thead>
   <tbody>
     <tr>
-      <td>macOS</td>
-      <td>A sheet on the parent window. A hidden or minimized parent gets a free-standing panel instead. A message dialog without any window is app-modal, but runs outside every event dispatch, so events still reach the app.</td>
+      <td>macOS (system WebView)</td>
+      <td>AppKit shows a sheet on a visible, non-minimized parent window. Without a usable parent, file dialogs use a free-standing panel and message dialogs are app-modal. In both message dialog presentations, the app continues to receive events and <code>runtime.cancelDialog(id)</code> dismisses the alert with outcome <code>.cancelled</code>.</td>
+    </tr>
+    <tr>
+      <td>macOS (Chromium)</td>
+      <td>Message dialogs are app-modal even with a visible parent window. A Zig request that opens the alert returns its ID only after the alert closes. Even if the app already knows the request ID, <code>runtime.cancelDialog(id)</code> leaves the open alert on screen. The JavaScript bridge uses the same blocking alert without creating a dialog request ID.</td>
     </tr>
     <tr>
       <td>Windows</td>
@@ -82,7 +86,7 @@ How each platform presents them:
   </tbody>
 </table>
 
-Apps built with the Chromium web engine show the blocking dialogs instead. The request calls still answer through `on_result` from a later dispatch; the bridge commands answer from the blocking dialog, as they always have.
+Chromium builds use blocking dialogs. Zig delivers the result to `on_result` on a later dispatch. The builtin bridge answers directly when the blocking call returns.
 
 ### From an app bridge command
 
@@ -256,8 +260,6 @@ When you omit the role, Escape follows each host's existing button shortcuts and
 - **macOS** uses AppKit's shortcuts. A button titled `Cancel` can receive Escape automatically. A label such as `取消` can leave Escape unbound.
 - **Windows** reports a TaskDialog dismissal as `.cancelled` (JavaScript `"dismissed"`). The blocking Zig API returns the second visible button, or the primary button when it is the only one. The legacy MessageBox fallback uses system captions and its existing button mapping.
 - **GTK** reports dismissal as `.cancelled` (JavaScript `"dismissed"`). The blocking Zig API returns `.primary`.
-
-Cancelling a pending request with `runtime.cancelDialog` or closing its parent window still reports `.cancelled`.
 
 On Windows, a message dialog that the end of the session cancels (logoff, shutdown, or a Restart Manager close) fails with `error.SessionEnding` instead of returning a button, so no button stands in for an answer the user never gave. See the [close policy](/docs/windows#close-policy) notes on session end.
 
