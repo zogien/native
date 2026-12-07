@@ -2963,10 +2963,6 @@ fn createMacosDmg(allocator: std.mem.Allocator, io: std.Io, options: PackageOpti
     defer allocator.free(app_name);
     var source_dir = try cwd.openDir(io, source_path, .{});
     defer source_dir.close(io);
-    // Disable per-volume logging before the writable image is first mounted.
-    // Otherwise fseventsd can recreate its directory during detach.
-    try source_dir.createDir(io, ".fseventsd", .default_dir);
-    try source_dir.writeFile(io, .{ .sub_path = ".fseventsd/no_log", .data = "" });
     try stageDmgItems(allocator, io, options, source_dir, source_path, app_path, app_name);
 
     const retina_background_source = try dmgRetinaBackgroundSourceAlloc(allocator, io, options.project_dir, dmg.background);
@@ -2986,6 +2982,19 @@ fn createMacosDmg(allocator: std.mem.Allocator, io: std.Io, options: PackageOpti
             std.debug.print("error: could not write the DMG window layout to .DS_Store: {s}\n", .{@errorName(err)});
             return err;
         };
+        // On a fresh HFS+ mount fseventsd initializes asynchronously. If
+        // cleanup wins that race, the daemon creates its log during detach.
+        // Hosts with volume logging disabled never create the UUID.
+        for (0..40) |_| {
+            root.access(io, ".fseventsd/fseventsd-uuid", .{}) catch |err| switch (err) {
+                error.FileNotFound => {
+                    try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+                    continue;
+                },
+                else => break,
+            };
+            break;
+        }
         for ([_][]const u8{ ".fseventsd", ".Trashes" }) |name| {
             root.deleteTree(io, name) catch |err| {
                 std.debug.print("error: could not remove {s} from the DMG: {s}\n", .{ name, @errorName(err) });
