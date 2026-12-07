@@ -616,6 +616,12 @@ fn packageUpdateHelper(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir
 }
 
 pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) !PackageStats {
+    const minimum = manifest_tool.macos_version.resolve(options.metadata.macos_minimum, options.web_engine == .chromium) catch |err| {
+        std.debug.print("error: {s}\n", .{manifest_tool.macos_version.message(err)});
+        return err;
+    };
+    var version_buffer: [32]u8 = undefined;
+    const minimum_text = try std.fmt.bufPrint(&version_buffer, "{f}", .{minimum});
     var cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, options.output_path);
     var package_dir = try cwd.openDir(io, options.output_path, .{});
@@ -639,13 +645,13 @@ pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: Package
         try makeExecutable(package_dir, io, service_subpath);
     }
 
-    const info_plist = try macosInfoPlist(allocator, options.metadata, executable_name);
+    const info_plist = try macosInfoPlist(allocator, options.metadata, executable_name, minimum_text);
     defer allocator.free(info_plist);
     const plan = resolveIconPlan(options.metadata);
     try writeFile(package_dir, io, "Contents/PkgInfo", "APPL????");
     try writeFile(package_dir, io, "Contents/Resources/README.txt", "Unsigned local Native SDK macOS app bundle.\n");
     const bundle_stats = if (plan.composer) |path|
-        try bundleComposerResources(allocator, io, package_dir, options, path, plan.prebuilt_icns, info_plist)
+        try bundleComposerResources(allocator, io, package_dir, options, path, plan.prebuilt_icns, info_plist, minimum_text)
     else blk: {
         const assets_output = try macosAssetOutputPath(allocator, options.output_path, options);
         defer allocator.free(assets_output);
@@ -1081,7 +1087,6 @@ fn appRelativeAssetSubpath(assets_dir: []const u8) ?[]const u8 {
     return assets_dir;
 }
 
-const macos_minimum_version = "11.0";
 const macos_catalog_icon = "AppIcon";
 
 const macos_catalog_key = "  <key>CFBundleIconName</key>\n  <string>" ++ macos_catalog_icon ++ "</string>\n";
@@ -1108,7 +1113,7 @@ fn removePreviousComposerCatalog(allocator: std.mem.Allocator, io: std.Io, dir: 
     }
 }
 
-fn macosInfoPlist(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata, executable_name: []const u8) ![]const u8 {
+fn macosInfoPlist(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata, executable_name: []const u8, macos_minimum_version: []const u8) ![]const u8 {
     const plan = resolveIconPlan(metadata);
     const icon_name = if (plan.prebuilt_icns) |path| std.fs.path.basename(path) else "AppIcon.icns";
     const catalog_key = if (plan.composer != null) macos_catalog_key else "";
@@ -1318,6 +1323,7 @@ fn bundleComposerResources(
     path: []const u8,
     prebuilt: ?[]const u8,
     info_plist: []const u8,
+    macos_minimum_version: []const u8,
 ) !assets_tool.BundleStats {
     if (@import("builtin").os.tag != .macos) {
         std.debug.print("error: packaging {s} for macOS requires a macOS host with Xcode 26 or later\n", .{path});
@@ -3870,7 +3876,7 @@ test "Composer plan keeps the first icon of each kind and declares both macOS ic
     try std.testing.expectEqual(app_icon_tool.SourceKind.svg, plan.source_kind);
     try std.testing.expectEqualStrings("win.ico", plan.prebuilt_ico.?);
 
-    const plist = try macosInfoPlist(std.testing.allocator, metadata, metadata.name);
+    const plist = try macosInfoPlist(std.testing.allocator, metadata, metadata.name, manifest_tool.macos_version.sdk_floor);
     defer std.testing.allocator.free(plist);
     try std.testing.expect(std.mem.indexOf(u8, plist, "<key>CFBundleIconName</key>\n  <string>AppIcon</string>") != null);
     try std.testing.expect(std.mem.indexOf(u8, plist, "<key>CFBundleIconFile</key>\n  <string>old.icns</string>") != null);
@@ -3881,12 +3887,12 @@ test "Composer packaging requires macOS before trying actool" {
     try std.testing.expectError(error.IconComposerRequiresMacos, bundleComposerResources(std.testing.allocator, std.testing.io, .cwd(), .{
         .metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.0.0", .icons = &.{"Beacon.icon"} },
         .output_path = "Demo.app",
-    }, "Beacon.icon", null, ""));
+    }, "Beacon.icon", null, "", manifest_tool.macos_version.sdk_floor));
 }
 
 test "plist template includes identity executable and version" {
     const metadata: manifest_tool.Metadata = .{ .id = "dev.example.app", .name = "demo", .display_name = "Demo App", .description = "A demo of the packaging pipeline.", .version = "1.2.3", .icons = &.{"assets/icon.icns"} };
-    const plist = try macosInfoPlist(std.testing.allocator, metadata, "demo");
+    const plist = try macosInfoPlist(std.testing.allocator, metadata, "demo", manifest_tool.macos_version.sdk_floor);
     defer std.testing.allocator.free(plist);
     try std.testing.expect(std.mem.indexOf(u8, plist, "CFBundleIdentifier") != null);
     try std.testing.expect(std.mem.indexOf(u8, plist, "CFBundleDisplayName") != null);
@@ -3907,7 +3913,7 @@ test "plist template includes identity executable and version" {
 
     // Without a description the key is absent, not emitted empty.
     const bare: manifest_tool.Metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.2.3" };
-    const bare_plist = try macosInfoPlist(std.testing.allocator, bare, "demo");
+    const bare_plist = try macosInfoPlist(std.testing.allocator, bare, "demo", manifest_tool.macos_version.sdk_floor);
     defer std.testing.allocator.free(bare_plist);
     try std.testing.expect(std.mem.indexOf(u8, bare_plist, "NSHumanReadableCopyright") == null);
 }
@@ -3921,7 +3927,7 @@ test "plist capture usage descriptions follow manifest permissions" {
         .version = "1.0.0",
         .permissions = &capture_permissions,
     };
-    const plist = try macosInfoPlist(std.testing.allocator, capture, "recorder");
+    const plist = try macosInfoPlist(std.testing.allocator, capture, "recorder", manifest_tool.macos_version.sdk_floor);
     defer std.testing.allocator.free(plist);
     try std.testing.expect(std.mem.indexOf(u8, plist, "NSMicrophoneUsageDescription") != null);
     try std.testing.expect(std.mem.indexOf(u8, plist, "NSAudioCaptureUsageDescription") != null);
@@ -3929,7 +3935,7 @@ test "plist capture usage descriptions follow manifest permissions" {
     try std.testing.expect(std.mem.indexOf(u8, plist, "Audio &amp; Voice captures microphone audio") != null);
 
     const bare: manifest_tool.Metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.0.0" };
-    const bare_plist = try macosInfoPlist(std.testing.allocator, bare, "demo");
+    const bare_plist = try macosInfoPlist(std.testing.allocator, bare, "demo", manifest_tool.macos_version.sdk_floor);
     defer std.testing.allocator.free(bare_plist);
     try std.testing.expect(std.mem.indexOf(u8, bare_plist, "NSMicrophoneUsageDescription") == null);
     try std.testing.expect(std.mem.indexOf(u8, bare_plist, "NSAudioCaptureUsageDescription") == null);
@@ -3943,12 +3949,12 @@ test "plist launch policy follows dock visibility" {
         .version = "1.0.0",
         .dock_visible = false,
     };
-    const accessory_plist = try macosInfoPlist(std.testing.allocator, accessory, "menu");
+    const accessory_plist = try macosInfoPlist(std.testing.allocator, accessory, "menu", manifest_tool.macos_version.sdk_floor);
     defer std.testing.allocator.free(accessory_plist);
     try std.testing.expect(std.mem.indexOf(u8, accessory_plist, "<key>LSUIElement</key>\n  <true/>") != null);
 
     const regular: manifest_tool.Metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.0.0" };
-    const regular_plist = try macosInfoPlist(std.testing.allocator, regular, "demo");
+    const regular_plist = try macosInfoPlist(std.testing.allocator, regular, "demo", manifest_tool.macos_version.sdk_floor);
     defer std.testing.allocator.free(regular_plist);
     try std.testing.expect(std.mem.indexOf(u8, regular_plist, "LSUIElement") == null);
 }
@@ -3991,7 +3997,7 @@ test "plist template includes document and URL registrations" {
         .file_associations = &associations,
         .url_schemes = &schemes,
     };
-    const plist = try macosInfoPlist(std.testing.allocator, metadata, "demo");
+    const plist = try macosInfoPlist(std.testing.allocator, metadata, "demo", manifest_tool.macos_version.sdk_floor);
     defer std.testing.allocator.free(plist);
     try std.testing.expect(std.mem.indexOf(u8, plist, "CFBundleDocumentTypes") != null);
     try std.testing.expect(std.mem.indexOf(u8, plist, "CFBundleTypeRole") != null);

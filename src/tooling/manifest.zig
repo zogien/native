@@ -7,7 +7,10 @@ const raw_manifest = @import("raw_manifest.zig");
 const web_engine_tool = @import("web_engine.zig");
 const windows_nsis = @import("windows_nsis.zig");
 
+pub const macos_version = @import("macos_version.zig");
+
 pub const ValidationResult = struct {
+    macos_minimum: ?macos_version.Resolved = null,
     ok: bool,
     message: []const u8,
 };
@@ -21,6 +24,7 @@ pub const Metadata = struct {
     description: ?[]const u8 = null,
     version: []const u8,
     icons: []const []const u8 = &.{},
+    macos_minimum: ?[]const u8 = null,
     platforms: []const []const u8 = &.{},
     permissions: []const []const u8 = &.{},
     capabilities: []const []const u8 = &.{},
@@ -82,6 +86,7 @@ pub const Metadata = struct {
         if (self.theme) |value| allocator.free(value);
         if (self.theme_accent) |value| allocator.free(value);
         allocator.free(self.version);
+        if (self.macos_minimum) |version| allocator.free(version);
         allocator.free(self.web_engine);
         allocator.free(self.webview_layer);
         allocator.free(self.core_compiler);
@@ -650,6 +655,10 @@ pub fn isJsonPath(path: []const u8) bool {
 }
 
 pub fn validateFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !ValidationResult {
+    return validateFileWithEngine(allocator, io, path, null);
+}
+
+pub fn validateFileWithEngine(allocator: std.mem.Allocator, io: std.Io, path: []const u8, engine_override: ?web_engine_tool.Engine) !ValidationResult {
     const source = try readFile(allocator, io, path);
     defer allocator.free(source);
 
@@ -762,7 +771,9 @@ pub fn validateFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) 
         }
         return .{ .ok = false, .message = "app manifest core_compiler is invalid - expected \"external\" (the default and only lane)" };
     }
-    const platform_settings = parsePlatformSettings(allocator, metadata.platforms) catch return .{ .ok = false, .message = "app manifest platforms are invalid" };
+    const chromium = if (engine_override) |engine| engine == .chromium else manifest_web_engine == .chromium;
+    const minimum = macos_version.resolve(metadata.macos_minimum, chromium) catch |err| return .{ .ok = false, .message = macos_version.message(err) };
+    const platform_settings = parsePlatformSettings(allocator, metadata.platforms, metadata.macos_minimum) catch return .{ .ok = false, .message = "app manifest platforms are invalid" };
     defer allocator.free(platform_settings);
 
     const manifest: app_manifest.Manifest = .{
@@ -797,7 +808,7 @@ pub fn validateFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) 
             else => "manifest fields failed semantic validation",
         },
     };
-    return .{ .ok = true, .message = if (isJsonPath(path)) "app.json is valid" else "app.zon is valid" };
+    return .{ .ok = true, .macos_minimum = minimum, .message = if (isJsonPath(path)) "app.json is valid" else "app.zon is valid" };
 }
 
 /// Re-parse a failed manifest with std.zon diagnostics enabled so the
@@ -824,6 +835,10 @@ fn zonParseFailureMessage(allocator: std.mem.Allocator, source: []const u8) ?[]c
 }
 
 fn parseFailureMessage(allocator: std.mem.Allocator, path: []const u8, source: []const u8, err: anyerror) []const u8 {
+    switch (err) {
+        error.WindowsMinimum, error.LinuxMinimum, error.IosMinimum, error.AndroidMinimum => return macos_version.message(@errorCast(err)),
+        else => {},
+    }
     if (!isJsonPath(path)) return zonParseFailureMessage(allocator, source) orelse "app.zon metadata could not be parsed";
     if (err == error.NullNotAllowed) return "app.json cannot contain null values - omit optional fields instead";
     return std.fmt.allocPrint(allocator, "{s} could not be parsed as a Native SDK manifest ({s})", .{ std.fs.path.basename(path), @errorName(err) }) catch "app.json metadata could not be parsed";
@@ -861,6 +876,7 @@ pub fn parseTextForPath(allocator: std.mem.Allocator, path: []const u8, source: 
 }
 
 fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
+    const macos_minimum = try raw.minimum_os_version.declaration();
     if (raw.assets.fonts.len > 8) return error.TooManyFontAssets;
     for (raw.assets.fonts, 0..) |font, index| {
         if (font.id < 64 or font.id > 9_007_199_254_740_991) return error.InvalidFontAssetId;
@@ -877,6 +893,7 @@ fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
         .theme_accent = if (raw.theme_accent) |value| try allocator.dupe(u8, value) else null,
         .version = try allocator.dupe(u8, raw.version),
         .icons = try duplicateStringList(allocator, raw.icons),
+        .macos_minimum = if (macos_minimum) |version| try allocator.dupe(u8, version) else null,
         .platforms = try duplicateStringList(allocator, raw.platforms),
         .permissions = try duplicateStringList(allocator, raw.permissions),
         .capabilities = try duplicateStringList(allocator, raw.capabilities),
@@ -1392,6 +1409,7 @@ pub fn printDiagnostic(result: ValidationResult) void {
     var writer = std.Io.Writer.fixed(&buffer);
     diagnostics.formatShort(.{ .severity = severity, .code = diagnostics.code("manifest", if (result.ok) "valid" else "invalid"), .message = result.message }, &writer) catch return;
     std.debug.print("{s}\n", .{writer.buffered()});
+    if (result.macos_minimum) |minimum| std.debug.print("minimum macOS: {f} ({s})\n", .{ minimum, minimum.source });
 }
 
 fn readFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
@@ -1868,12 +1886,17 @@ fn parseShortcutModifiers(values: []const []const u8) !app_manifest.ShortcutModi
     return modifiers;
 }
 
-fn parsePlatformSettings(allocator: std.mem.Allocator, values: []const []const u8) ![]const app_manifest.PlatformSettings {
+/// The declared macOS minimum rides on the `macos` entry only. It never
+/// adds an entry: the list is the set of platforms the app targets (empty
+/// means all of them), and other checks, such as shortcut collisions,
+/// depend on exactly that set.
+fn parsePlatformSettings(allocator: std.mem.Allocator, values: []const []const u8, minimum: ?[]const u8) ![]const app_manifest.PlatformSettings {
     if (values.len == 0) return &.{};
     var platforms: std.ArrayList(app_manifest.PlatformSettings) = .empty;
     errdefer platforms.deinit(allocator);
     for (values) |value| {
-        try platforms.append(allocator, .{ .platform = parsePlatform(value) });
+        const platform = parsePlatform(value);
+        try platforms.append(allocator, .{ .platform = platform, .min_os_version = if (platform == .macos) minimum else null });
     }
     return platforms.toOwnedSlice(allocator);
 }
@@ -4468,4 +4491,98 @@ test "desktop manifest rejects missing sources, name collisions and unsafe targe
     }
     meta.resources = &.{.{ .path = "absent", .target = "data" }};
     try std.testing.expectError(error.FileNotFound, checkPackageFiles(io, tmp.dir, meta, .linux));
+}
+
+test "JSON and ZON minimum OS declarations report the effective deployment target or platform guidance" {
+    const Case = struct {
+        key: ?[]const u8 = "macos",
+        value: []const u8 = "",
+        engine: []const u8 = "system",
+        expected: []const u8,
+        source: ?[]const u8 = null,
+    };
+    const cases = [_]Case{
+        .{ .key = null, .expected = "11.0", .source = "SDK floor" },
+        .{ .key = null, .engine = "chromium", .expected = "12.0", .source = "Chromium engine" },
+        .{ .value = "13.0", .expected = "13.0", .source = "manifest declaration" },
+        .{ .value = "13.5.1", .expected = "13.5.1", .source = "manifest declaration" },
+        .{ .value = "13", .expected = "major.minor" },
+        .{ .value = "13.x", .expected = "major.minor" },
+        .{ .value = "", .expected = "major.minor" },
+        .{ .value = "10.15", .expected = "macOS 11.0" },
+        .{ .engine = "chromium", .value = "11.0", .expected = "macOS 12.0" },
+        .{ .key = "windows", .expected = "installer.webview2_min_version" },
+        .{ .key = "linux", .expected = "oldest target Linux distribution" },
+        .{ .key = "ios", .expected = "ios is not supported yet" },
+        .{ .key = "android", .expected = "android is not supported yet" },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ true, false }) |json| {
+        const name = if (json) "app.json" else "app.zon";
+        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
+        defer std.testing.allocator.free(path);
+        for (cases) |case| {
+            var buffer: [512]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buffer);
+            if (json) {
+                try writer.print("{{\"id\":\"com.example.app\",\"name\":\"demo\",\"version\":\"1.0.0\",\"web_engine\":\"{s}\"", .{case.engine});
+                if (case.key) |key| try writer.print(",\"minimum_os_version\":{{\"{s}\":\"{s}\"}}", .{ key, case.value });
+            } else {
+                try writer.print(".{{ .id = \"com.example.app\", .name = \"demo\", .version = \"1.0.0\", .web_engine = \"{s}\"", .{case.engine});
+                if (case.key) |key| try writer.print(", .minimum_os_version = .{{ .{s} = \"{s}\" }}", .{ key, case.value });
+            }
+            try writer.writeByte('}');
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = writer.buffered() });
+            const result = try validateFile(std.testing.allocator, std.testing.io, path);
+            try std.testing.expectEqual(case.source != null, result.ok);
+            if (case.source) |source| {
+                const minimum = result.macos_minimum.?;
+                try std.testing.expectEqualStrings(case.expected, try std.fmt.bufPrint(&buffer, "{f}", .{minimum}));
+                try std.testing.expectEqualStrings(source, minimum.source);
+            } else {
+                try std.testing.expect(std.mem.indexOf(u8, result.message, case.expected) != null);
+            }
+        }
+    }
+}
+
+test "a macOS minimum declaration leaves the targeted platforms and their checks unchanged" {
+    const Case = struct { platforms: ?[]const u8, other_modifier: []const u8, valid: bool };
+    // `primary` resolves to Control on Windows and Linux and to Command on
+    // macOS, so each pair collides only when that platform is targeted.
+    const cases = [_]Case{
+        .{ .platforms = null, .other_modifier = "control", .valid = false },
+        .{ .platforms = "windows", .other_modifier = "command", .valid = true },
+        .{ .platforms = "macos", .other_modifier = "control", .valid = true },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ true, false }) |json| {
+        const name = if (json) "app.json" else "app.zon";
+        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
+        defer std.testing.allocator.free(path);
+        for (cases) |case| {
+            for ([_]bool{ false, true }) |declared| {
+                var buffer: [512]u8 = undefined;
+                var writer = std.Io.Writer.fixed(&buffer);
+                if (json) {
+                    try writer.writeAll("{\"id\":\"com.example.app\",\"name\":\"demo\",\"version\":\"1.0.0\"");
+                    if (case.platforms) |platform| try writer.print(",\"platforms\":[\"{s}\"]", .{platform});
+                    try writer.print(",\"shortcuts\":[{{\"id\":\"save\",\"key\":\"s\",\"modifiers\":[\"primary\"]}},{{\"id\":\"other\",\"key\":\"s\",\"modifiers\":[\"{s}\"]}}]", .{case.other_modifier});
+                    if (declared) try writer.writeAll(",\"minimum_os_version\":{\"macos\":\"13.0\"}");
+                    try writer.writeByte('}');
+                } else {
+                    try writer.writeAll(".{ .id = \"com.example.app\", .name = \"demo\", .version = \"1.0.0\"");
+                    if (case.platforms) |platform| try writer.print(", .platforms = .{{\"{s}\"}}", .{platform});
+                    try writer.print(", .shortcuts = .{{ .{{ .id = \"save\", .key = \"s\", .modifiers = .{{\"primary\"}} }}, .{{ .id = \"other\", .key = \"s\", .modifiers = .{{\"{s}\"}} }} }}", .{case.other_modifier});
+                    if (declared) try writer.writeAll(", .minimum_os_version = .{ .macos = \"13.0\" }");
+                    try writer.writeAll(" }");
+                }
+                try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = writer.buffered() });
+                const result = try validateFile(std.testing.allocator, std.testing.io, path);
+                try std.testing.expectEqual(case.valid, result.ok);
+            }
+        }
+    }
 }

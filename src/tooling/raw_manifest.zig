@@ -11,6 +11,7 @@ pub const RawManifest = struct {
     description: ?[]const u8 = null,
     version: []const u8,
     icons: []const []const u8 = &.{},
+    minimum_os_version: @import("macos_version.zig").Settings = .{},
     platforms: []const []const u8 = &.{},
     permissions: []const []const u8 = &.{},
     capabilities: []const []const u8 = &.{},

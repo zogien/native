@@ -4,6 +4,7 @@
 //! come from the native-sdk dependency.
 
 const std = @import("std");
+const macos_version = @import("../src/tooling/macos_version.zig");
 const builtin = @import("builtin");
 const json_to_zon = @import("../src/tooling/json_to_zon.zig");
 
@@ -1663,7 +1664,7 @@ pub const MobileTsCore = struct {
 /// a standalone build.zig (it registers the standard `target`/`optimize`
 /// options itself).
 pub fn addMobileLib(b: *std.Build, dep: *std.Build.Dependency, options: MobileLibOptions) void {
-    const target = nativeSdkTarget(b);
+    const target = nativeSdkTarget(b, .{}, false);
     const optimize_request = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size");
     const optimize = exampleOptimizeMode(b, optimize_request, .Debug);
     addMobileLibWithTarget(b, dep, target, optimize, options);
@@ -1816,7 +1817,11 @@ pub fn addApp(b: *std.Build, dep: *std.Build.Dependency, app_options: AppOptions
 }
 
 pub fn addAppArtifacts(b: *std.Build, dep: *std.Build.Dependency, app_options: AppOptions) AppArtifacts {
-    const target = nativeSdkTarget(b);
+    const manifest_name = appManifestName(b, app_options.app_root, app_options.manifest);
+    const app_config = appManifestBuildConfig(b, app_options.app_root, manifest_name);
+    const web_engine_override = b.option(WebEngineOption, "web-engine", "Override app.zon web engine: system, chromium");
+    const web_engine = web_engine_override orelse app_config.web_engine;
+    const target = nativeSdkTarget(b, app_config.minimum_os_version, web_engine == .chromium);
     const optimize_request = b.option(std.builtin.OptimizeMode, "optimize", "Prioritize performance, safety, or binary size");
     const optimize = exampleOptimizeMode(b, optimize_request, .Debug);
     const app_optimize = exampleOptimizeMode(b, optimize_request, .ReleaseFast);
@@ -1844,8 +1849,6 @@ pub fn addAppArtifacts(b: *std.Build, dep: *std.Build.Dependency, app_options: A
             " src/main.zig,\nor keep src/main.zig and delete src/core.ts. (Other Zig files under" ++
             " src/ are fine either way.)\n");
     }
-    const manifest_name = appManifestName(b, app_options.app_root, app_options.manifest);
-    const app_config = appManifestBuildConfig(b, app_options.app_root, manifest_name);
     // The core-compiler setting names the one lane there is; the flag
     // overrides app.zon's `.core_compiler` and both exist so a stated
     // choice stays stateable (and so the removed lane's spelling teaches
@@ -1939,7 +1942,6 @@ pub fn addAppArtifacts(b: *std.Build, dep: *std.Build.Dependency, app_options: A
     const automation_enabled = b.option(bool, "automation", "Enable Native SDK automation artifacts") orelse false;
     const webview_inspection = b.option(bool, "webview-inspect", "Enable macOS system WebView inspection (default: Debug builds only)");
     const js_bridge_enabled = b.option(bool, "js-bridge", "Enable optional JavaScript bridge stubs") orelse false;
-    const web_engine_override = b.option(WebEngineOption, "web-engine", "Override app.zon web engine: system, chromium");
     const web_layer_override = b.option(WebLayerOption, "web-layer", "Override app.zon webview_layer: auto, include, exclude");
     const cef_dir_override = b.option([]const u8, "cef-dir", "Override CEF root directory for Chromium builds");
     const cef_auto_install_override = b.option(bool, "cef-auto-install", "Override app.zon CEF auto-install setting");
@@ -1956,7 +1958,6 @@ pub fn addAppArtifacts(b: *std.Build, dep: *std.Build.Dependency, app_options: A
     if (selected_platform == .windows and target.result.os.tag != .windows) {
         @panic("-Dplatform=windows requires a Windows target");
     }
-    const web_engine = web_engine_override orelse app_config.web_engine;
     const cef_dir = cef_dir_override orelse defaultCefDir(selected_platform, app_config.cef_dir);
     const cef_auto_install = cef_auto_install_override orelse app_config.cef_auto_install;
     if (web_engine == .chromium and selected_platform != .macos) {
@@ -2428,7 +2429,9 @@ fn addMacosInfoPlist(b: *std.Build, app_mod: *std.Build.Module, target: std.Buil
     app_mod.addCSourceFile(.{ .file = generated, .flags = &.{} });
 }
 
-fn nativeSdkTarget(b: *std.Build) std.Build.ResolvedTarget {
+fn nativeSdkTarget(b: *std.Build, settings: macos_version.Settings, chromium: bool) std.Build.ResolvedTarget {
+    const declared = settings.declaration() catch |err| @panic(macos_version.message(err));
+    const minimum = macos_version.resolve(declared, chromium) catch |err| @panic(macos_version.message(err));
     const target = b.standardTargetOptions(.{});
     if (target.result.os.tag != .macos) return target;
 
@@ -2438,7 +2441,7 @@ fn nativeSdkTarget(b: *std.Build) std.Build.ResolvedTarget {
 
     var query = target.query;
     query.os_tag = .macos;
-    query.os_version_min = .{ .semver = .{ .major = 11, .minor = 0, .patch = 0 } };
+    query.os_version_min = .{ .semver = minimum.version };
     return b.resolveTargetQuery(query);
 }
 
@@ -2756,11 +2759,16 @@ fn externalModule(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.R
 // (standardOptimizeOption's default), but ReleaseSafe compiles the same
 // check, so the flag holds for every mode. The Windows hosts meet the same
 // class of problem in the UCRT headers (windowsHostCxxFlags).
+fn macosDeploymentFlag(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
+    return b.fmt("-mmacosx-version-min={f}", .{target.result.os.version_range.semver.min});
+}
+
 pub fn linkPlatform(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, app_mod: *std.Build.Module, exe: *std.Build.Step.Compile, platform: PlatformOption, web_engine: WebEngineOption, web_layer: bool, cef_dir: []const u8, cef_auto_install: bool) void {
     addPlatformLinkSearchPaths(b, platform, web_engine, cef_dir, app_mod);
     if (platform == .macos) {
         const objc_sdk_include = if (b.sysroot) |sysroot| b.fmt("-I{s}/usr/include", .{sysroot}) else "";
-        const objc_flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC", "-mmacosx-version-min=11.0", "-isysroot", sysroot, objc_sdk_include } else &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC", "-mmacosx-version-min=11.0" };
+        const deployment_flag = macosDeploymentFlag(b, target);
+        const objc_flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC", deployment_flag, "-isysroot", sysroot, objc_sdk_include } else &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC", deployment_flag };
         app_mod.addCSourceFile(.{ .file = dep.path("src/platform/macos/update/controller.m"), .flags = objc_flags });
         switch (web_engine) {
             .system => {
@@ -2780,7 +2788,7 @@ pub fn linkPlatform(b: *std.Build, dep: *std.Build.Dependency, target: std.Build
                 // bundled libc++/libc headers). A plain -I shadows libc++'s <string.h>/<math.h>
                 // wrappers in ObjC++ and surfaces SDK nullability gaps as a diagnostic flood.
                 const sdk_include = if (b.sysroot) |sysroot| b.fmt("-isystem{s}/usr/include", .{sysroot}) else "";
-                const flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC++", "-std=c++17", "-stdlib=libc++", "-mmacosx-version-min=11.0", "-isysroot", sysroot, sdk_include, include_arg, define_arg } else &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC++", "-std=c++17", "-stdlib=libc++", "-mmacosx-version-min=11.0", include_arg, define_arg };
+                const flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC++", "-std=c++17", "-stdlib=libc++", deployment_flag, "-isysroot", sysroot, sdk_include, include_arg, define_arg } else &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC++", "-std=c++17", "-stdlib=libc++", deployment_flag, include_arg, define_arg };
                 app_mod.addCSourceFile(.{ .file = dep.path("src/platform/macos/cef_host.mm"), .flags = flags });
                 app_mod.addObjectFile(b.path(b.fmt("{s}/libcef_dll_wrapper/libcef_dll_wrapper.a", .{cef_dir})));
                 app_mod.linkFramework("Chromium Embedded Framework", .{});
@@ -3105,6 +3113,7 @@ fn addCefCheck(b: *std.Build, target: std.Build.ResolvedTarget, cef_dir: []const
 /// over-inclusion is a size cost, wrong exclusion is a broken app.
 const AppManifestBuildConfig = struct {
     app_id: []const u8 = "dev.native_sdk.app",
+    minimum_os_version: macos_version.Settings = .{},
     web_engine: WebEngineOption = .system,
     cef_dir: []const u8 = "third_party/cef/macos",
     cef_auto_install: bool = false,
@@ -3147,6 +3156,7 @@ const InferenceManifest = struct {
     capabilities: []const []const u8 = &.{},
     permissions: []const []const u8 = &.{},
     dock_visible: bool = true,
+    minimum_os_version: macos_version.Settings = .{},
     web_engine: []const u8 = "system",
     webview_layer: []const u8 = "auto",
     core_compiler: []const u8 = "external",
@@ -3212,6 +3222,7 @@ fn appManifestBuildConfig(b: *std.Build, app_root: []const u8, manifest_name: []
     }
     return .{
         .app_id = raw.id,
+        .minimum_os_version = raw.minimum_os_version,
         .web_engine = web_layer_contract.parseWebEngine(raw.web_engine) orelse .system,
         .cef_dir = raw.cef.dir,
         .cef_auto_install = raw.cef.auto_install,

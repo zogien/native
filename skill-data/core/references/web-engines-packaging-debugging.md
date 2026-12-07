@@ -4,6 +4,8 @@ Use this when choosing system WebView vs Chromium, installing CEF, packaging, si
 
 ## Web engine choice
 
+Use `minimum_os_version.macos` to raise the deployment target above the engine default (11.0 for system, 12.0 for Chromium). `native validate` reports the effective version used for compilation and packaging.
+
 Default:
 
 ```zig
