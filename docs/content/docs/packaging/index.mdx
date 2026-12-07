@@ -396,7 +396,7 @@ Packaging looks for makensis in this order: `--makensis <path>`, `makensis` on `
   </tbody>
 </table>
 
-Running an installer over an installation asks to close the app while it runs, then replaces the installed version (and any staged or previous one) with its own. It refuses a folder that holds another app. An installation for the current user never asks for administrator rights, so it refuses a folder the user cannot write to.
+Running an installer over an installation asks to close the app while it runs, then replaces the installed version (and any staged or previous one) with its own. It refuses a folder that holds another app. An installation or upgrade that stopped partway, for example because it was killed or the disk filled up, leaves a folder the installer still recognizes, so running it again into the same folder completes the installation. An installation for the current user never asks for administrator rights, so it refuses a folder the user cannot write to.
 
 Uninstall from Settings &gt; Apps. The uninstaller removes the shortcuts, the registry entries (including the notification identity the app registers under `Software\Classes\AppUserModelId\<bundle-id>`), the launcher, the app's folders and itself; other files in the folder, and the app's data under `%LOCALAPPDATA%\<bundle-id>`, stay.
 
