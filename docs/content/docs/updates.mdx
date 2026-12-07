@@ -135,7 +135,7 @@ native package \
 The command emits the `.app` and a ZIP named like:
 
 ```text
-zig-out/package/my-app-1.1.0-macos-ReleaseFast-update.zip
+zig-out/package/my-app-1.1.0-macos-aarch64-ReleaseFast-update.zip
 ```
 
 That ZIP contains exactly the packaged `.app`. Do not use the user-facing DMG as the update archive. When the manifest enables updates, `zig build package` also requests this updater ZIP automatically; use the direct `native package` command when you need Developer ID signing flags.
@@ -183,7 +183,7 @@ Upload the archive to its final HTTPS URL, then sign its immutable URL, size, di
 native update sign \
   --manifest app.json \
   --private-key ~/Documents/my-app-update.key \
-  --archive zig-out/package/my-app-1.1.0-macos-ReleaseFast-update.zip \
+  --archive zig-out/package/my-app-1.1.0-macos-aarch64-ReleaseFast-update.zip \
   --url https://example.com/releases/my-app-1.1.0-macos-aarch64.zip \
   --target macos-aarch64 \
   --notes "Faster launch and improved export reliability." \

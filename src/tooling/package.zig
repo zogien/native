@@ -310,8 +310,12 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
     if (options.notarize) {
         try runNotarization(allocator, io, options.output_path, options.signing.profile.?, true);
     }
+    const archive_arch = if (options.archive or (options.target == .macos and options.update_archive))
+        try archiveArchitecture(allocator, io, options)
+    else
+        null;
     if (options.archive) {
-        const archive_path = try createArchive(allocator, io, options);
+        const archive_path = try createArchive(allocator, io, options, archive_arch);
         if (archive_path) |path| {
             stats.archive_path = path;
             if (options.target == .macos and options.signing.mode == .identity) {
@@ -338,7 +342,7 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
     if (options.update_archive) {
         if (!options.metadata.updates.enabled()) return error.UpdatesNotConfigured;
         stats.update_archive_path = switch (options.target) {
-            .macos => try createUpdateArchive(allocator, io, options),
+            .macos => try createUpdateArchive(allocator, io, options, archive_arch),
             .windows => try windows_image.?.build(allocator, io, .update_archive),
             // The AppImage is the release (validateAppImageOptions).
             .linux => try allocator.dupe(u8, stats.appimage_path.?),
@@ -546,11 +550,8 @@ pub fn printDiagnostic(stats: PackageStats) void {
     }
 }
 
-fn createUpdateArchive(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) ![]const u8 {
-    const parent = std.fs.path.dirname(options.output_path) orelse ".";
-    const archive_name = try std.fmt.allocPrint(allocator, "{s}-{s}-macos-{s}-update.zip", .{ options.metadata.name, options.metadata.version, options.optimize });
-    defer allocator.free(archive_name);
-    const archive_path = try std.fs.path.join(allocator, &.{ parent, archive_name });
+fn createUpdateArchive(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions, arch: ?ArchiveArch) ![]const u8 {
+    const archive_path = try archivePath(allocator, options, arch, .update);
     errdefer allocator.free(archive_path);
     const app_path = try absolutePathAlloc(allocator, io, options.output_path);
     defer allocator.free(app_path);
@@ -2766,8 +2767,8 @@ fn toLowerAscii(ch: u8) u8 {
     return ch;
 }
 
-fn createArchive(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) !?[]const u8 {
-    const archive_path = try archivePath(allocator, options);
+fn createArchive(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions, arch: ?ArchiveArch) !?[]const u8 {
+    const archive_path = try archivePath(allocator, options, arch, .distribution);
     errdefer allocator.free(archive_path);
     switch (options.target) {
         .ios, .android => {
@@ -3305,15 +3306,43 @@ fn runArchiveCommandQuiet(io: std.Io, argv: []const []const u8, cwd: ?[]const u8
     };
 }
 
-pub fn archivePath(allocator: std.mem.Allocator, options: PackageOptions) ![]const u8 {
+const ArchiveArch = enum { x86_64, aarch64, universal };
+
+fn archiveArchitecture(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) !?ArchiveArch {
+    const binary = options.binary_path orelse return null;
+    switch (options.target) {
+        .windows => return if (try peExecutableIsArm64(io, binary)) .aarch64 else .x86_64,
+        .linux => return switch (try linux_appimage.executableArchAtPath(io, binary)) {
+            .aarch64 => .aarch64,
+            .x86_64 => .x86_64,
+        },
+        .macos => {
+            const architectures = try macosArchitectures(allocator, io, binary);
+            defer allocator.free(architectures);
+            var slices = std.mem.tokenizeAny(u8, architectures, " \r\n\t");
+            var arm = false;
+            var intel = false;
+            while (slices.next()) |slice| {
+                if (std.mem.eql(u8, slice, "arm64")) arm = true;
+                if (std.mem.eql(u8, slice, "x86_64")) intel = true;
+            }
+            if (arm and intel) return .universal;
+            if (arm) return .aarch64;
+            if (intel) return .x86_64;
+            return null;
+        },
+        .ios, .android => return null,
+    }
+}
+
+const ArchiveKind = enum { distribution, update };
+
+pub fn archivePath(allocator: std.mem.Allocator, options: PackageOptions, arch: ?ArchiveArch, kind: ArchiveKind) ![]const u8 {
+    const suffix = if (kind == .update) "-update.zip" else archiveSuffix(options.target);
     const dir = std.fs.path.dirname(options.output_path) orelse ".";
-    return std.fmt.allocPrint(allocator, "{s}/{s}-{s}-{s}-{s}{s}", .{
-        dir,
-        options.metadata.name,
-        options.metadata.version,
-        @tagName(options.target),
-        options.optimize,
-        archiveSuffix(options.target),
+    return std.fmt.allocPrint(allocator, "{s}/{s}-{s}-{s}{s}{s}-{s}{s}", .{
+        dir,                           options.metadata.name,                     options.metadata.version, @tagName(options.target),
+        if (arch != null) "-" else "", if (arch) |value| @tagName(value) else "", options.optimize,         suffix,
     });
 }
 
@@ -3326,17 +3355,34 @@ fn archiveSuffix(target: PackageTarget) []const u8 {
     };
 }
 
-test "archive path includes correct suffix per platform" {
-    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.2.3" };
-    const macos_path = try archivePath(std.testing.allocator, .{ .metadata = metadata, .target = .macos, .output_path = "zig-out/package/demo.app" });
-    defer std.testing.allocator.free(macos_path);
-    try std.testing.expect(std.mem.endsWith(u8, macos_path, ".dmg"));
-    const linux_path = try archivePath(std.testing.allocator, .{ .metadata = metadata, .target = .linux, .output_path = "zig-out/package/demo" });
-    defer std.testing.allocator.free(linux_path);
-    try std.testing.expect(std.mem.endsWith(u8, linux_path, ".tar.gz"));
-    const win_path = try archivePath(std.testing.allocator, .{ .metadata = metadata, .target = .windows, .output_path = "zig-out/package/demo" });
-    defer std.testing.allocator.free(win_path);
-    try std.testing.expect(std.mem.endsWith(u8, win_path, ".zip"));
+test "desktop archive names include the packaged architecture when available" {
+    const cases = [_]struct { PackageTarget, ?ArchiveArch, ArchiveKind, []const u8 }{
+        .{ .macos, .aarch64, .distribution, "dist/demo-1.2.3-macos-aarch64-ReleaseFast.dmg" },
+        .{ .macos, .x86_64, .distribution, "dist/demo-1.2.3-macos-x86_64-ReleaseFast.dmg" },
+        .{ .macos, .universal, .distribution, "dist/demo-1.2.3-macos-universal-ReleaseFast.dmg" },
+        .{ .macos, null, .distribution, "dist/demo-1.2.3-macos-ReleaseFast.dmg" },
+        .{ .windows, .aarch64, .distribution, "dist/demo-1.2.3-windows-aarch64-ReleaseFast.zip" },
+        .{ .windows, .x86_64, .distribution, "dist/demo-1.2.3-windows-x86_64-ReleaseFast.zip" },
+        .{ .windows, null, .distribution, "dist/demo-1.2.3-windows-ReleaseFast.zip" },
+        .{ .linux, .aarch64, .distribution, "dist/demo-1.2.3-linux-aarch64-ReleaseFast.tar.gz" },
+        .{ .linux, .x86_64, .distribution, "dist/demo-1.2.3-linux-x86_64-ReleaseFast.tar.gz" },
+        .{ .linux, null, .distribution, "dist/demo-1.2.3-linux-ReleaseFast.tar.gz" },
+        .{ .macos, .aarch64, .update, "dist/demo-1.2.3-macos-aarch64-ReleaseFast-update.zip" },
+        .{ .macos, .x86_64, .update, "dist/demo-1.2.3-macos-x86_64-ReleaseFast-update.zip" },
+        .{ .macos, .universal, .update, "dist/demo-1.2.3-macos-universal-ReleaseFast-update.zip" },
+        .{ .macos, null, .update, "dist/demo-1.2.3-macos-ReleaseFast-update.zip" },
+    };
+    for (cases) |case| {
+        const target, const arch, const kind, const expected = case;
+        const path = try archivePath(std.testing.allocator, .{
+            .metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.2.3" },
+            .output_path = "dist/demo",
+            .optimize = "ReleaseFast",
+            .target = target,
+        }, arch, kind);
+        defer std.testing.allocator.free(path);
+        try std.testing.expectEqualStrings(expected, path);
+    }
 }
 
 test "default DMG background follows the configured window and draws the install arrow" {
