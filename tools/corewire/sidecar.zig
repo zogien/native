@@ -218,6 +218,7 @@ pub const Channels = struct {
     drop_msg: bool,
     webview_process_gone_msg: bool = false,
     appearance_msg: ?[]const u8,
+    reopen_msg: ?[]const u8 = null,
     chrome_msg: ?[]const u8,
     env_msgs: []const EnvMsg,
 };

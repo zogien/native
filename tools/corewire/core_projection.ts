@@ -104,7 +104,7 @@ function chromeRecord(s: CoreContract, r: RecordType): boolean {
 function mirrorNames(s: CoreContract, out: Diagnostic[]): void {
   const reserved = ["bootCommand", "decoded_model", "RuntimeModel", "RuntimeResult", "runtime_model", "initialRuntimeModel", "updateRuntimeModel", "commitRuntimeModel", "restoreRuntimeModel", "restoreCommittedModel", "runtimeSubscriptions", "runtimeFrameMsg", "dispatchMessage", "std", "shim_rt", "core_abi", "abi", "rt", "msg_tags", "boot", "initialModel", "update", "commitModelRoot", "sidecar_build_id", "sidecar_model_fingerprint", "sidecar_abi_version", "sidecar_snapshot_format", "deterministic", "async_free", "snapshotModel", "modelSnapshot", "persistenceSnapshot", "restoreModel", "referenceAttestedExports", "T", "n", "model", "msg", "payload", "encoded", "cmd_ptr", "cmd_len", "subs_ptr", "subs_len", "snap_ptr", "snap_len", "out", "out_ptr", "out_len", "tag", "tag_name", "name", "frame", "key", "pinch", "value", "self", "index", "args", "args_tuple", "allocator", "fields", "field", "next", "helper_args", "view_unbound", "has_windows"];
   for (const h of s.model_helpers) for (let i = 0; i < h.params.length; i++) reserved.push(`p${i}`);
-  reserved.push("subscriptions", "commandMsg", "frameMsg", "keyMsg", "pinchMsg", "dropMsg", "webViewProcessGoneMsg", "appearanceMsg", "chromeMsg", "envMsgs");
+  reserved.push("subscriptions", "commandMsg", "frameMsg", "keyMsg", "pinchMsg", "dropMsg", "webViewProcessGoneMsg", "appearanceMsg", "reopenMsg", "chromeMsg", "envMsgs");
   if (s.model !== "Model") reserved.push("Model");
   if (s.msg.name !== "Msg") reserved.push("Msg");
   if (s.abi.exports.includes("native_view")) reserved.push("nativeView", "nativeViewEvent", "ptr", "len", "arena");
@@ -153,6 +153,11 @@ function mirrorNames(s: CoreContract, out: Diagnostic[]): void {
   if (s.msg.unbound.length > 0) for (const a of s.msg.arms) if (a.name === "view_unbound") flag(out, "msg.unbound", 'the message arm "view_unbound" collides with the unbound-list declaration the mirror must make; rename the arm in the core source');
 }
 function mirrorChannelShapes(s: CoreContract, out: Diagnostic[]): void {
+  if (s.channels.reopen_msg != null) {
+    const arm = findArm(s, s.channels.reopen_msg);
+    if (!arm || arm.member !== "hasVisibleWindows" || arm.payload.kind !== "scalar" || arm.payload.type?.kind !== "bool")
+      flag(out, "channels.reopen_msg", "the reopen arm must carry exactly { hasVisibleWindows: boolean }");
+  }
   if (s.channels.appearance_msg !== null) {
     const r = channelRecord(s, s.channels.appearance_msg);
     const teaching = "the appearance arm must carry exactly { colorScheme: a light/dark enum, reduceMotion: bool, highContrast: bool } — the host builds this record by field name";

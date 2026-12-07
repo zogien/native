@@ -29,6 +29,31 @@ interface Case {
   readonly src: string;
 }
 
+test("reopenMsg requires a literal naming an arm with one hasVisibleWindows boolean", () => {
+  const source = (fields: string, channel: string) => `
+    export interface Model { readonly count: number }
+    export function initialModel(): Model { return { count: 0 }; }
+    export type Msg = { readonly kind: "reopened"; ${fields} } | { readonly kind: "idle" };
+    export function update(model: Model, msg: Msg): Model { return model; }
+    ${channel}
+  `;
+  const valid = 'export const reopenMsg = "reopened";';
+  for (const channel of [valid, ""]) {
+    const result = check(source("readonly hasVisibleWindows: boolean", channel), { contractEntry: "src/core.ts" });
+    assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+    const channels = JSON.parse(result.contract!).channels;
+    assert.equal(channels.reopen_msg, channel ? "reopened" : undefined);
+  }
+  for (const [fields, channel] of [
+    ["readonly visible: boolean", valid],
+    ["readonly hasVisibleWindows: number", valid],
+    ["readonly hasVisibleWindows?: boolean", valid],
+    ["readonly hasVisibleWindows: boolean; readonly extra: boolean", valid],
+    ["readonly hasVisibleWindows: boolean", 'export const reopenMsg = "idle";'],
+    ["readonly hasVisibleWindows: boolean", 'export const reopenMsg = "unknown";'],
+  ]) assert.ok(check(source(fields, channel)).diagnostics.some(d => d.id === "NS1033"));
+});
+
 const enumCases: Case[] = [
   {
     name: "cross-enum equality, superset filter over category",

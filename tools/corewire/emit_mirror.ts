@@ -279,6 +279,7 @@ class MirrorEmitter extends CodeWriter {
     if (c.pinch_msg) this.print(text.pinchChannel, [msg]);
     if (c.webview_process_gone_msg) this.print(text.webViewProcessGoneChannel, [msg]);
     if (c.drop_msg) this.print(text.dropChannel, [msg]);
+    if (c.reopen_msg != null) this.print('\npub const reopenMsg = "{f}";\n', [zigString(c.reopen_msg)]);
     if (c.appearance_msg !== null) this.print('\n/// The arm the host fills with the structural appearance record.\npub const appearanceMsg = "{f}";\n', [zigString(c.appearance_msg)]);
     if (c.chrome_msg !== null) this.print('\n/// The arm the host fills with the structural window-chrome record.\npub const chromeMsg = "{f}";\n', [zigString(c.chrome_msg)]);
     if (c.env_msgs.length > 0) {

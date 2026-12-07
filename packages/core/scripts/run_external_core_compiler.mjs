@@ -234,6 +234,15 @@ try {
   }
   compiledContract.model_fingerprint = frontendContract.model_fingerprint;
   compiledContract.has_migrate = frontendContract.has_migrate;
+  // The compiler preserves the scalar dispatch ABI but omits its authored
+  // field name. Carry both source-only facts needed by the reopen adapter.
+  const reopen = frontendContract.channels?.reopen_msg;
+  if (reopen != null) {
+    compiledContract.channels.reopen_msg = reopen;
+    const arm = compiledContract.msg.arms.find(a => a.name === reopen);
+    const checkedArm = frontendContract.msg.arms.find(a => a.name === reopen);
+    if (arm && checkedArm) arm.member ??= checkedArm.member;
+  }
   // Model and Msg are re-exported into the generated facade, so the pinned
   // compiler cannot resolve that entry module's viewUnbound list against an
   // entry-owned root declaration. These lists are lint-only source facts:

@@ -4,7 +4,7 @@
 // checker adds the subset rules on the typed AST; the emitter re-derives every
 // rule during emission and turns any gap into a loud internal error.
 
-import { ts, TypedAst, lineColumn, hasExportModifier, exportListBindings, sdkCoreModulePath, sdkBytesModulePath, type ExportListBinding } from "./typed_ast.ts";
+import { ts, TypedAst, exportedInitializer, lineColumn, hasExportModifier, exportListBindings, sdkCoreModulePath, sdkBytesModulePath, type ExportListBinding } from "./typed_ast.ts";
 import path from "node:path";
 import { makeDiagnostic, type SubsetDiagnostic, type RuleId } from "./diagnostics.ts";
 import type { TypeTable } from "./types.ts";
@@ -524,6 +524,7 @@ export class SubsetChecker {
     this.checkLayoutTweensHelper();
     this.checkCanvasHelpers();
     this.checkWebViewProcessGoneChannel();
+    this.checkReopenChannel();
     this.checkBootImageHelper();
     this.checkSliderStateHelper();
     this.checkViewUnbound();
@@ -1585,6 +1586,18 @@ export class SubsetChecker {
       this.report("NS1033", "`layoutTweens` must be a single-Model helper returning `readonly LayoutTween[]`; import the descriptor from `@native-sdk/core/events`.", decl.type ?? decl);
   }
 
+  private checkReopenChannel(): void {
+    const init = exportedInitializer(this.tast, this.entry, "reopenMsg");
+    const decl = init ?? this.entryExportedFunction("reopenMsg");
+    if (!decl) return;
+    const arm = init && ts.isStringLiteral(init) ? this.table.unions.get("Msg")?.arms.find(a => a.tag === init.text) : undefined;
+    const field = arm?.fields[0];
+    if (arm?.fields.length !== 1 || field?.tsName !== "hasVisibleWindows" || field.type.k !== "bool" ||
+        (ts.isPropertySignature(field.decl) && field.decl.questionToken)) {
+      this.report("NS1033", 'Export const reopenMsg naming a Msg arm with exactly { hasVisibleWindows: boolean }.', decl);
+    }
+  }
+
   private checkWebViewProcessGoneChannel(): void {
     const decl = this.entryExportedFunction("webViewProcessGoneMsg");
     if (!decl) return;
@@ -2184,7 +2197,7 @@ export class SubsetChecker {
   /// entry points, but the exports themselves live in the entry module.
   private static readonly entryOnlyExports = new Set([
     "update", "initialModel", "subscriptions", "migrate",
-    "commandMsg", "keyMsg", "frameMsg", "pinchMsg", "dropMsg", "webViewProcessGoneMsg", "appearanceMsg", "chromeMsg", "envMsgs", "themePack", "themeState", "tokenOverrides", "statusItem", "statusItems", "windows", "webPanes", "webViewReloadToken", "layoutTweens", "canvasIcons", "canvasChrome", "canvasChromeSuffix", "canvasAnimations", "canvasFrameMsg", "bootImageMsg", "sliderStateMsg",
+    "commandMsg", "keyMsg", "frameMsg", "pinchMsg", "dropMsg", "webViewProcessGoneMsg", "appearanceMsg", "reopenMsg", "chromeMsg", "envMsgs", "themePack", "themeState", "tokenOverrides", "statusItem", "statusItems", "windows", "webPanes", "webViewReloadToken", "layoutTweens", "canvasIcons", "canvasChrome", "canvasChromeSuffix", "canvasAnimations", "canvasFrameMsg", "bootImageMsg", "sliderStateMsg",
     "viewUnbound", "modelUnbound", "msgUnbound",
   ]);
 

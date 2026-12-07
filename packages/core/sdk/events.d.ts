@@ -385,6 +385,9 @@ export interface FileDropEvent {
     readonly paths: readonly Uint8Array[];
 }
 export type ColorScheme = "light" | "dark";
+export interface ReopenEvent {
+    readonly hasVisibleWindows: boolean;
+}
 export interface AppearanceEvent {
     readonly colorScheme: ColorScheme;
     readonly reduceMotion: boolean;
