@@ -2,6 +2,12 @@
  * opens real dialogs on their own threads and drives them with window
  * messages only, no input injection:
  *
+ *  activation  With the app in the foreground, its own dialog (on a thread
+ *              of its own) does not deactivate the app, and another
+ *              process taking the foreground from that dialog does. It
+ *              runs first, while a just-started process may still take the
+ *              foreground; it is skipped where it cannot. The app window
+ *              is hidden again afterwards.
  *  owned       An open dialog owned by the app window: the request returns
  *              at once, the owner is disabled while it shows, app timers
  *              keep firing, and a cancel reports cancelled on a wake with
@@ -21,8 +27,9 @@
 
 namespace {
 
-enum Phase { kPhaseOwned, kPhaseEarly, kPhaseButton, kPhaseSave, kPhaseClose, kPhaseParentless, kPhaseTeardown, kPhaseDone };
+enum Phase { kPhaseActivation, kPhaseOwned, kPhaseEarly, kPhaseButton, kPhaseSave, kPhaseClose, kPhaseParentless, kPhaseTeardown, kPhaseDone };
 const char *const kPhaseNames[] = {
+    "activation: the app's own dialog keeps the app active, another process deactivates it",
     "owned: an owned open dialog shows, timers fire, and its cancel reports",
     "early: dialogs cancelled before they show report cancelled",
     "button: a task dialog button reports its answer",
@@ -32,9 +39,10 @@ const char *const kPhaseNames[] = {
     "teardown: the host goes away with a dialog open",
     "done",
 };
+constexpr const char *kHoldForegroundArg = "--hold-foreground";
 constexpr uint64_t kAppTimerId = 91;
 
-std::atomic<int> phase{kPhaseOwned};
+std::atomic<int> phase{kPhaseActivation};
 Host *fixture = nullptr;
 int timer_ticks = 0;
 int ticks_when_shown = -1;
@@ -43,6 +51,15 @@ std::map<uint64_t, WindowsDialogResult> results;
 std::map<uint64_t, std::string> result_paths;
 std::string save_name;
 DWORD teardown_thread = 0;
+int deactivated_events = 0;
+
+/* The activation phase's progress. */
+enum ActivationStep { kTakeForeground, kAwaitForeground, kAwaitDialog, kAwaitOtherProcess, kAwaitDeactivation, kAwaitCancel };
+ActivationStep activation_step = kTakeForeground;
+ULONGLONG activation_deadline = 0;
+int deactivated_before_switch = 0;
+int dialog_foreground_ticks = -1;
+PROCESS_INFORMATION other_process = {};
 
 void require(bool condition, const char *message) {
     if (condition) return;
@@ -166,6 +183,138 @@ void requestSave(uint64_t id) {
 }
 
 bool finished(uint64_t id) { return results.count(id) != 0; }
+void requireResult(uint64_t id, int outcome, const char *message);
+
+DWORD foregroundProcess() {
+    DWORD process_id = 0;
+    HWND foreground = GetForegroundWindow();
+    if (foreground) GetWindowThreadProcessId(foreground, &process_id);
+    return process_id;
+}
+
+/* This test again, as another process that takes the foreground for a
+ * while (holdForeground). The foreground process may hand it over. */
+void startOtherProcess() {
+    wchar_t path[MAX_PATH] = {};
+    require(GetModuleFileNameW(nullptr, path, MAX_PATH) > 0, "own path");
+    std::wstring command = L"\"" + std::wstring(path) + L"\" " + widen(kHoldForegroundArg);
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    require(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &other_process) != 0, "start the foreground process");
+}
+
+void stopOtherProcess() {
+    if (!other_process.hProcess) return;
+    TerminateProcess(other_process.hProcess, 0);
+    WaitForSingleObject(other_process.hProcess, 5000);
+    CloseHandle(other_process.hProcess);
+    CloseHandle(other_process.hThread);
+    other_process = {};
+}
+
+/* The rest of the phases, with the app window hidden as they expect. */
+void finishActivation() {
+    stopOtherProcess();
+    ShowWindow(appWindow(1), SW_HIDE);
+    phase.store(kPhaseOwned);
+    requestOpen(1, 1);
+}
+
+/* One step of the activation phase. */
+void advanceActivation() {
+    HWND app = appWindow(1);
+    switch (activation_step) {
+        case kTakeForeground:
+            ShowWindow(app, SW_SHOW);
+            SetForegroundWindow(app);
+            activation_deadline = GetTickCount64() + 2000;
+            activation_step = kAwaitForeground;
+            return;
+        case kAwaitForeground:
+            if (GetForegroundWindow() != app || !fixture->app_active) {
+                if (GetTickCount64() < activation_deadline) return;
+                puts("SKIP (activation): this session cannot give the test the foreground");
+                finishActivation();
+                return;
+            }
+            requestMessage(9, 1);
+            activation_deadline = GetTickCount64() + 5000;
+            activation_step = kAwaitDialog;
+            return;
+        case kAwaitDialog: {
+            /* Other tests may run alongside and take the foreground for a
+             * moment: judge the state once the dialog has held it for a
+             * few ticks, not the events on the way. */
+            HWND dialog = shownDialog(9);
+            if (!dialog || GetForegroundWindow() != dialog) {
+                dialog_foreground_ticks = -1;
+                if (GetTickCount64() < activation_deadline) return;
+                puts("SKIP (activation): the dialog did not keep the foreground");
+                native_sdk_windows_cancel_dialog(fixture, 9);
+                activation_step = kAwaitCancel;
+                return;
+            }
+            if (dialog_foreground_ticks < 0) {
+                dialog_foreground_ticks = timer_ticks;
+                return;
+            }
+            if (timer_ticks < dialog_foreground_ticks + 3) return;
+            require(fixture->app_active, "the app's own dialog does not deactivate the app");
+            deactivated_before_switch = deactivated_events;
+            startOtherProcess();
+            activation_deadline = GetTickCount64() + 3000;
+            activation_step = kAwaitOtherProcess;
+            return;
+        }
+        case kAwaitOtherProcess:
+            if (foregroundProcess() != other_process.dwProcessId) {
+                if (GetTickCount64() < activation_deadline) return;
+                puts("SKIP (activation): the other process did not get the foreground");
+                native_sdk_windows_cancel_dialog(fixture, 9);
+                activation_step = kAwaitCancel;
+                return;
+            }
+            activation_deadline = GetTickCount64() + 2000;
+            activation_step = kAwaitDeactivation;
+            return;
+        case kAwaitDeactivation: {
+            const DWORD owner = foregroundProcess();
+            if (owner != 0 && owner != GetCurrentProcessId() && !fixture->app_active && deactivated_events > deactivated_before_switch) {
+                native_sdk_windows_cancel_dialog(fixture, 9);
+                activation_step = kAwaitCancel;
+                return;
+            }
+            require(GetTickCount64() < activation_deadline, "another process taking the foreground from the app's dialog deactivates the app");
+            return;
+        }
+        case kAwaitCancel:
+            if (!finished(9)) return;
+            requireResult(9, kDialogCancelled, "the activation phase's dialog reports cancelled");
+            finishActivation();
+            return;
+    }
+}
+
+/* The other process: a window that takes the foreground until the test
+ * ends it. */
+int holdForeground() {
+    WNDCLASSW window_class = {};
+    window_class.lpfnWndProc = DefWindowProcW;
+    window_class.hInstance = GetModuleHandleW(nullptr);
+    window_class.lpszClassName = L"NativeSdkDialogTestForeground";
+    RegisterClassW(&window_class);
+    HWND window = CreateWindowExW(0, window_class.lpszClassName, L"Dialog Test Foreground", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                  CW_USEDEFAULT, CW_USEDEFAULT, 240, 160, nullptr, nullptr, window_class.hInstance, nullptr);
+    if (!window) return 1;
+    SetForegroundWindow(window);
+    const ULONGLONG until = GetTickCount64() + 30000;
+    MSG message;
+    while (GetTickCount64() < until) {
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        Sleep(10);
+    }
+    return 0;
+}
 
 void requireResult(uint64_t id, int outcome, const char *message) {
     require(finished(id), message);
@@ -255,6 +404,9 @@ void CALLBACK advance(HWND, UINT, UINT_PTR, DWORD) {
             cancel_sent = true;
             native_sdk_windows_cancel_dialog(fixture, 7);
             return;
+        case kPhaseActivation:
+            advanceActivation();
+            return;
         case kPhaseTeardown:
             if (teardown_thread != 0 || !shownDialog(8)) return;
             teardown_thread = dialogThread(8);
@@ -271,10 +423,12 @@ void event(void *, const WindowsEvent *incoming) {
             KillTimer(appWindow(1), kFrameTimerId);
             native_sdk_windows_start_timer(fixture, kAppTimerId, 50ull * 1000000ull, 1);
             require(SetTimer(nullptr, 0, 20, advance) != 0, "phase timer");
-            requestOpen(1, 1);
             break;
         case kTimer:
             if (incoming->timer_id == kAppTimerId) timer_ticks += 1;
+            break;
+        case kAppDeactivated:
+            deactivated_events += 1;
             break;
         case kWake: {
             char buffer[4096];
@@ -293,7 +447,8 @@ void event(void *, const WindowsEvent *incoming) {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], kHoldForegroundArg) == 0) return holdForeground();
     checkDismissalButtons();
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     require(done != nullptr, "watchdog event");

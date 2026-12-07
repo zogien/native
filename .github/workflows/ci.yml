@@ -283,6 +283,13 @@ jobs:
       # out, a long one fails the read and the write instead of reporting
       # empty text or success.
       - run: zig build test-windows-clipboard
+      # Asynchronous dialogs in the same host, each on a thread of its own:
+      # owned and parentless dialogs, cancels before and after they show,
+      # a pressed button and an accepted save dialog, a closing owner
+      # window, teardown with a dialog open, and the app staying active
+      # while its own dialog has the foreground. That last phase skips
+      # when the runner cannot give the test the foreground.
+      - run: zig build test-windows-dialogs
       # The loop, session-end and toast harnesses again for the MSVC ABI in
       # Debug, the build an MSVC app's `native dev` runs. Only that ABI
       # compiles the UCRT and MSVC STL inline functions into the host under

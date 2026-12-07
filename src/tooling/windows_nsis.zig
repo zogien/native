@@ -375,7 +375,9 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
     // The folder /D= named, else the installation's own, else the default.
     try w.writeAll("\nFunction NativeDefaultDirectory\n  ${If} $NativeCommandLineDir != \"\"\n    StrCpy $INSTDIR $NativeCommandLineDir\n    Return\n  ${EndIf}\n  ReadRegStr $0 SHCTX ");
     try writeQuoted(w, key);
-    try w.writeAll(" \"InstallLocation\"\n  ${If} $0 != \"\"\n  ${AndIf} ${FileExists} \"$0\\app\\" ++ install_config.file_name ++ "\"\n    StrCpy $INSTDIR $0\n    Return\n  ${EndIf}\n");
+    // Any image there will do: an interrupted install or removal can leave
+    // `app\` without its configuration, and it is still this app's folder.
+    try w.writeAll(" \"InstallLocation\"\n  ${If} $0 != \"\"\n  ${AndIf} ${FileExists} \"$0\\app\\*.*\"\n    StrCpy $INSTDIR $0\n    Return\n  ${EndIf}\n");
     if (machine_capable and user_capable) {
         try w.writeAll("  ${If} $NativeScope == machine\n    StrCpy $INSTDIR ");
         try writeQuoted2Raw(w, "$PROGRAMFILES64\\", script.folder_name);
@@ -406,11 +408,16 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
         \\
     );
 
-    // Whether $INSTDIR can take the app: "" on the stack, or why not.
-    try w.writeAll("\nFunction NativeCheckFolder\n  StrLen $0 $INSTDIR\n  ${If} $0 <= 3\n    Push \"$(native_folder_is_root)\"\n    Return\n  ${EndIf}\n");
-    try w.writeAll("  ExecWait '\"" ++ helper ++ "\" --installer-helper owner \"$INSTDIR\" \"");
+    // Whether $INSTDIR can take the app: "" on the stack, or why not. The
+    // folder this app's own uninstall entry names is this app's, whatever
+    // an interrupted install or removal left in it; any other folder is
+    // judged by the image in it (`--installer-helper owner`).
+    try w.writeAll("\nFunction NativeCheckFolder\n  StrLen $0 $INSTDIR\n  ${If} $0 <= 3\n    Push \"$(native_folder_is_root)\"\n    Return\n  ${EndIf}\n  ReadRegStr $0 SHCTX ");
+    try writeQuoted(w, key);
+    try w.writeAll(" \"InstallLocation\"\n  ${If} $0 != $INSTDIR\n");
+    try w.writeAll("    ExecWait '\"" ++ helper ++ "\" --installer-helper owner \"$INSTDIR\" \"");
     try writeEscaped(w, script.bundle_id);
-    try w.writeAll("\"' $0\n  ${If} $0 == 1\n    Push \"$(native_folder_holds_other)\"\n    Return\n  ${EndIf}\n");
+    try w.writeAll("\"' $0\n    ${If} $0 == 1\n      Push \"$(native_folder_holds_other)\"\n      Return\n    ${EndIf}\n  ${EndIf}\n");
     if (user_capable) try w.writeAll(
         \\  ${If} $NativeScope == user
         \\    Call NativeProbeWritable
@@ -594,28 +601,15 @@ fn writeInstallSection(w: *std.Io.Writer, script: Script, key: []const u8, sep: 
     try w.writeAll("  ${If} ${FileExists} \"$INSTDIR\\app\\*.*\"\n  ${OrIf} ${FileExists} \"$INSTDIR\\app.next\\*.*\"\n  ${OrIf} ${FileExists} \"$INSTDIR\\app.prev\\*.*\"\n    MessageBox MB_OK|MB_ICONSTOP \"$(native_remove_failed)\" /SD IDOK\n    SetErrorLevel 1\n    Abort\n  ${EndIf}\n");
     try writeTransientDeletes(w, script);
 
-    // The image, one SetOutPath per folder.
+    // The image, one SetOutPath per folder. The install configuration goes
+    // first: it marks the folder as this app's (`--installer-helper owner`),
+    // so an install that stops partway leaves a folder the next one takes.
     var current: ?[]const u8 = null;
     for (script.image) |entry| {
-        switch (entry.kind) {
-            .directory => {
-                try w.writeAll("  CreateDirectory ");
-                try writeInstallPath(w, entry.path);
-                try w.writeByte('\n');
-            },
-            .file => {
-                const parent = parentOf(entry.path);
-                if (current == null or !std.mem.eql(u8, current.?, parent)) {
-                    try w.writeAll("  SetOutPath ");
-                    try writeInstallPath(w, parent);
-                    try w.writeByte('\n');
-                    current = parent;
-                }
-                try w.writeAll("  File ");
-                try writeImagePath(w, script, entry.path, sep);
-                try w.writeByte('\n');
-            },
-        }
+        if (isInstallConfig(entry)) try writeImageEntry(w, script, entry, &current, sep);
+    }
+    for (script.image) |entry| {
+        if (!isInstallConfig(entry)) try writeImageEntry(w, script, entry, &current, sep);
     }
     try w.writeAll("  SetOutPath \"$INSTDIR\"\n  File \"/oname=");
     try writeEscaped(w, script.name);
@@ -802,6 +796,34 @@ fn writeDisplayIcon(w: *std.Io.Writer, script: Script) !void {
         try writeEscaped(w, icon);
         try w.writeByte('"');
     } else try writeLauncherPath(w, script);
+}
+
+fn isInstallConfig(entry: ImageEntry) bool {
+    return entry.kind == .file and std.mem.eql(u8, entry.path, install_config.file_name);
+}
+
+/// One image entry: a directory created empty, or a file put in its
+/// folder, switching SetOutPath only when the folder changes.
+fn writeImageEntry(w: *std.Io.Writer, script: Script, entry: ImageEntry, current: *?[]const u8, sep: u8) !void {
+    switch (entry.kind) {
+        .directory => {
+            try w.writeAll("  CreateDirectory ");
+            try writeInstallPath(w, entry.path);
+            try w.writeByte('\n');
+        },
+        .file => {
+            const parent = parentOf(entry.path);
+            if (current.* == null or !std.mem.eql(u8, current.*.?, parent)) {
+                try w.writeAll("  SetOutPath ");
+                try writeInstallPath(w, parent);
+                try w.writeByte('\n');
+                current.* = parent;
+            }
+            try w.writeAll("  File ");
+            try writeImagePath(w, script, entry.path, sep);
+            try w.writeByte('\n');
+        },
+    }
 }
 
 /// `"$INSTDIR\app\<relative>"` with backslashes.
@@ -1419,6 +1441,32 @@ test "the installed layout and registry entries are the ones the updater reads" 
     try expectLine(text, "Delete \"$INSTDIR\\notes.exe\"");
     try expectLine(text, "Delete \"$INSTDIR\\uninstall.exe\"");
     try expectLine(text, "RMDir \"$INSTDIR\"");
+}
+
+test "an install that stops partway leaves a folder the next install takes" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    // The configuration that marks the folder as this app's is the first
+    // file of the image, ahead of every file that sorts before it.
+    const image_dir = "C:\\build\\zig-out\\package\\notes-1.2.3-windows-ReleaseFast\\";
+    const install = std.mem.indexOf(u8, text, "Section \"-Install\"").?;
+    const config = std.mem.indexOfPos(u8, text, install, "  File \"" ++ image_dir ++ "native-install.json\"").?;
+    for ([_][]const u8{ "README.txt", "app-icon.ico", "bin\\WebView2Loader.dll", "bin\\notes.exe", "native-launcher.exe", "resources\\assets\\fonts\\mono.ttf" }) |file| {
+        const line = try std.mem.concat(std.testing.allocator, u8, &.{ "  File \"", image_dir, file, "\"" });
+        defer std.testing.allocator.free(line);
+        try std.testing.expect(config < std.mem.indexOfPos(u8, text, install, line).?);
+    }
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "  File \"" ++ image_dir ++ "native-install.json\""));
+    // The folder this app's own uninstall entry names is this app's, so an
+    // interrupted upgrade or removal does not lock it; any other folder
+    // still goes to the owner check.
+    const check = std.mem.indexOf(u8, text, "Function NativeCheckFolder").?;
+    const read = std.mem.indexOfPos(u8, text, check, "ReadRegStr $0 SHCTX " ++ test_key ++ " \"InstallLocation\"").?;
+    const skip = std.mem.indexOfPos(u8, text, read, "${If} $0 != $INSTDIR").?;
+    const owner = std.mem.indexOfPos(u8, text, skip, "--installer-helper owner").?;
+    try std.testing.expect(owner < std.mem.indexOfPos(u8, text, check, "FunctionEnd").?);
+    // The installed folder is offered again while any image is left in it.
+    try expectLine(text, "${AndIf} ${FileExists} \"$0\\app\\*.*\"");
 }
 
 test "a per-machine installer elevates, installs under Program Files and refuses a per-user copy" {

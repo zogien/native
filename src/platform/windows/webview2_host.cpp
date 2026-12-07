@@ -1070,6 +1070,8 @@ struct Host {
     HWND tray_window = nullptr;
     int external_link_action = 0;
     bool app_active = false;
+    /* Follows the foreground across the app's own threads (setAppActive). */
+    HWINEVENTHOOK foreground_hook = nullptr;
     bool notification_icon_added = false;
     /* Desktop notifications are toasts; the notification icon above
      * belongs to the tray alone. */
@@ -6981,6 +6983,53 @@ static Host *hostFromWindow(HWND hwnd) {
     return reinterpret_cast<Host *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 }
 
+/* App activation is the foreground belonging to this process, on any of
+ * its threads. WM_ACTIVATEAPP alone cannot tell: Windows sends it per
+ * thread, and the app's dialogs run on threads of their own. Opening one
+ * deactivates the windows' thread while the app keeps the foreground, and
+ * a switch between that dialog and another app never reaches this thread
+ * at all. The foreground hook follows those switches. One host runs per
+ * process; the hook's callback carries no context of its own. */
+static Host *g_activation_host = nullptr;
+
+static bool threadInThisProcess(DWORD thread_id) {
+    if (thread_id == 0) return false;
+    HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, thread_id);
+    if (!thread) return false;
+    const DWORD process_id = GetProcessIdOfThread(thread);
+    CloseHandle(thread);
+    return process_id == GetCurrentProcessId();
+}
+
+/* Reports a change of app activation. The event names no window, so it
+ * goes out through `preferred` when that is one of the app's windows,
+ * else through the first open one. */
+static void setAppActive(Host *host, bool active, HWND preferred) {
+    if (!host || host->app_active == active) return;
+    host->app_active = active;
+    Window *target = nullptr;
+    for (auto &entry : host->windows) {
+        if (!entry.second.hwnd) continue;
+        if (entry.second.hwnd == preferred) {
+            target = &entry.second;
+            break;
+        }
+        if (!target) target = &entry.second;
+    }
+    if (target) emit(host, *target, active ? kAppActivated : kAppDeactivated);
+}
+
+static void CALLBACK foregroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    /* The current foreground, not the event's window: the hook reports
+     * after the fact, and a later switch may already have happened. No
+     * foreground at all is a moment between two windows, not a switch. */
+    HWND foreground = GetForegroundWindow();
+    if (!foreground) return;
+    DWORD process_id = 0;
+    GetWindowThreadProcessId(foreground, &process_id);
+    setAppActive(g_activation_host, process_id == GetCurrentProcessId(), nullptr);
+}
+
 /* The user's app color preference: AppsUseLightTheme == 0 means dark.
  * Read through advapi32 dynamically (the credential store does the same)
  * so no extra import library is needed; a missing value (very old
@@ -7758,18 +7807,9 @@ static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wparam, LPARA
             }
             break;
         case WM_ACTIVATEAPP:
-            if (host) {
-                bool active = wparam != FALSE;
-                if (host->app_active != active) {
-                    host->app_active = active;
-                    for (auto &entry : host->windows) {
-                        if (entry.second.hwnd == hwnd) {
-                            emit(host, entry.second, active ? kAppActivated : kAppDeactivated);
-                            break;
-                        }
-                    }
-                }
-            }
+            /* lParam names the thread being activated; one of this
+             * process's own (a dialog's) keeps the app active. */
+            if (host) setAppActive(host, wparam != FALSE || threadInThisProcess(static_cast<DWORD>(lparam)), hwnd);
             break;
         case WM_DROPFILES:
             if (host) {
@@ -8626,6 +8666,9 @@ Host *native_sdk_windows_create(const char *app_name, size_t app_name_len, const
         std::lock_guard<std::mutex> lock(host->dialog_queue->mutex);
         host->dialog_queue->loop_window = loop_window;
     }
+    /* Delivered on this thread's loop (setAppActive). */
+    g_activation_host = host;
+    host->foreground_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, foregroundChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
     /* One hardware Direct2D/DirectWrite resource domain for every canvas
      * child. Creation also requires the in-memory font and constrained
      * fallback seams: without them packet text cannot match engine layout,
@@ -8695,6 +8738,9 @@ void native_sdk_windows_destroy(Host *host) {
      * messages must not emit. */
     host->callback = nullptr;
     host->bridge_callback = nullptr;
+    if (host->foreground_hook) UnhookWinEvent(host->foreground_hook);
+    host->foreground_hook = nullptr;
+    if (g_activation_host == host) g_activation_host = nullptr;
     for (size_t index = 0; index < kMaxAppTimers; ++index) {
         AppTimer &slot = host->app_timers[index];
         if (slot.in_use && slot.hwnd) KillTimer(slot.hwnd, kAppTimerIdBase + index);
