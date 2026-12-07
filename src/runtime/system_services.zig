@@ -489,7 +489,7 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
                         .critical
                     else
                         .info;
-                    return .{ .message = .{
+                    const options: platform.MessageDialogOptions = .{
                         .style = style,
                         .title = title,
                         .message = message,
@@ -497,11 +497,13 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
                         .primary_button = primary,
                         .secondary_button = secondary,
                         .tertiary_button = tertiary,
-                        .cancel_role = if (json.fieldValue(payload, "cancelRole") != null) role: {
-                            const name = jsonStringField(payload, "cancelRole", storage) orelse return error.InvalidDialogOptions;
+                        .cancel_role = if (json.fieldValue(payload, "cancelRole")) |value| role: {
+                            const name = json.parseStringValue(value, storage) catch return error.InvalidDialogOptions;
                             break :role std.meta.stringToEnum(platform.MessageDialogResult, name) orelse return error.InvalidDialogOptions;
                         } else null,
-                    } };
+                    };
+                    try validation.validateMessageCancelRole(options);
+                    return .{ .message = options };
                 },
             }
         }

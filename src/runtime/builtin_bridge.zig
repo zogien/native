@@ -160,7 +160,8 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
         /// asynchronous dialogs, the blocking dialog's answer.
         fn startDialogBridgeCommand(self: *Runtime, kind: platform.DialogKind, request: bridge.Request, message: platform.BridgeMessage, result_buffer: []u8, response_buffer: []u8) ?[]const u8 {
             var storage = json.StringStorage.init(result_buffer);
-            const options = SystemServiceMethods.dialogOptionsFromJson(kind, request.payload, &storage) catch |err| return Self.writeDialogBridgeError(self, request.id, err, response_buffer);
+            const options = SystemServiceMethods.dialogOptionsFromJson(kind, request.payload, &storage) catch
+                return bridge.writeErrorResponse(response_buffer, request.id, .invalid_params, "cancelRole must name a labelled secondary or tertiary button");
             if (!self.options.platform.services.supportsAsyncDialogs()) return Self.answerDialogBridgeCommand(self, kind, request.id, options, result_buffer, response_buffer);
             const slot =Self.reserveDialogBridgeResponse(self, message) catch |err| return Self.writeDialogBridgeError(self, request.id, err, response_buffer);
             var tag: [1 + bridge.max_id_bytes]u8 = undefined;
