@@ -50,6 +50,40 @@ def check_before_generation(root):
         manifest.unlink()
 
 
+def legacy_resource_directories_merge(root):
+    config = {
+        "id": "dev.qa.demo", "name": "demo", "version": "1.0.0",
+        "resources": [{"path": "one", "target": "data"}, {"path": "two", "target": "data"}],
+    }
+    for manifest, source in [
+        ("app.json", json.dumps(config)),
+        ("app.zon", '.{ .id = "dev.qa.demo", .name = "demo", .version = "1.0.0", '
+         '.resources = .{.{ .path = "one", .target = "data" }, .{ .path = "two", .target = "data" }} }'),
+    ]:
+        project = root / manifest.split(".")[1]
+        project.mkdir()
+        (project / manifest).write_text(source)
+        (project / "assets").mkdir()
+        native(project, "check", "--strict")
+        native(project, "validate", manifest)
+        for directory, filename in [("one", "a.txt"), ("two", "b.txt")]:
+            (project / directory).mkdir()
+            (project / directory / filename).write_text(directory)
+        native(project, "check", "--strict")
+        native(project, "validate", manifest)
+        package = ["package", "--target", "macos", "--binary", "/bin/echo", "--signing", "adhoc"]
+        native(project, *package, "--output", "Legacy.app")
+        bundle = project / "Legacy.app"
+        data = bundle / "Contents/Resources/data"
+        assert (data / "a.txt").read_text() == "one"
+        assert (data / "b.txt").read_text() == "two"
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", bundle], check=True)
+
+        (project / "two/A.TXT").write_text("collision")
+        native(project, *package, "--output", "Conflict.app", error="duplicate resource destination 'data/A.TXT'")
+        print(f"{manifest}: merged both files, verified signature and rejected colliding file")
+
+
 def macos_warns_only_for_selected_external_bin(root):
     entitlements = root / "input.plist"
     entitlements.write_bytes(plistlib.dumps({"dev.test.packaging": True}))
@@ -143,6 +177,7 @@ def main(installer):
         root = Path(temp)
         for name in ["assets", "mac", "x64", "arm64", "linux"]:
             (root / name).mkdir()
+        legacy_resource_directories_merge(root)
         check_before_generation(root)
         (root / "app.json").write_text(json.dumps(MANIFEST))
         for path, data in [("x64/rg.exe", "x64"), ("arm64/rg.exe", "arm64"), ("linux/rg", "linux"),

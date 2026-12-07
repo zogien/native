@@ -1966,7 +1966,6 @@ fn copyPackageFiles(allocator: std.mem.Allocator, io: std.Io, package_dir: std.I
     const meta = options.metadata;
     if (meta.external_bin.len == 0 and meta.resources.len == 0) return;
     const macos = options.target == .macos;
-    const windows = options.target == .windows;
     const project = try std.Io.Dir.cwd().openDir(io, options.project_dir, .{});
     defer project.close(io);
     try manifest_tool.checkPackageFiles(io, project, meta, target, .package);
@@ -1991,15 +1990,19 @@ fn copyPackageFiles(allocator: std.mem.Allocator, io: std.Io, package_dir: std.I
     }
     const resources = try package_dir.openDir(io, if (macos) "Contents/Resources" else "resources", .{ .follow_symlinks = false });
     defer resources.close(io);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var paths: ResourcePaths = .{ .arena = arena.allocator(), .platform = target.platform };
     for (meta.resources) |resource| {
         if (!target.matches(resource.platforms)) continue;
         // runSigning writes its plan after the payload has been assembled.
         if (macos and std.ascii.eqlIgnoreCase(resource.target[0 .. std.mem.indexOfScalar(u8, resource.target, '/') orelse resource.target.len], "signing-plan.txt"))
             return error.PackageNameConflict;
-        const parent = try openResourceParent(io, resources, std.fs.path.dirnamePosix(resource.target) orelse "");
+        const parent = try openResourceParent(io, resources, std.fs.path.dirnamePosix(resource.target) orelse "", &paths);
         defer parent.close(io);
-        const name = std.fs.path.basenamePosix(resource.target);
-        if ((try project.statFile(io, resource.path, .{})).kind == .directory) {
+        const kind = (try project.statFile(io, resource.path, .{})).kind;
+        const name = try paths.claim(resource.target, kind);
+        if (kind == .directory) {
             const src = try project.realPathFileAlloc(io, resource.path, allocator);
             defer allocator.free(src);
             const dest_dir = try openResourceDirectory(io, parent, name);
@@ -2012,7 +2015,7 @@ fn copyPackageFiles(allocator: std.mem.Allocator, io: std.Io, package_dir: std.I
                 return error.ResourceContainsDestination;
             const source = try project.openDir(io, resource.path, .{ .iterate = true });
             defer source.close(io);
-            try copyResourceDirectory(io, source, dest_dir, windows);
+            try copyResourceDirectory(io, source, dest_dir, resource.target, &paths);
         } else {
             try copyNewFile(project, resource.path, parent, name, io);
         }
@@ -2026,6 +2029,31 @@ fn copyNewFile(source: std.Io.Dir, path: []const u8, destination: std.Io.Dir, na
     };
 }
 
+/// Track actual output entries using the target's case rules even when staging on
+/// another filesystem. Shared directories keep the spelling of their first entry.
+const ResourcePaths = struct {
+    arena: std.mem.Allocator,
+    platform: manifest_tool.DesktopTarget,
+    entries: std.StringHashMapUnmanaged(Entry) = .empty,
+
+    const Entry = struct { name: []const u8, kind: std.Io.File.Kind };
+
+    fn claim(self: *ResourcePaths, path: []const u8, kind: std.Io.File.Kind) ![]const u8 {
+        const name = std.fs.path.basenamePosix(path);
+        // On Linux exact-name conflicts are already caught by the exclusive copy.
+        if (self.platform == .linux) return name;
+        const key = try std.ascii.allocLowerString(self.arena, path);
+        const slot = try self.entries.getOrPut(self.arena, key);
+        if (slot.found_existing) {
+            if (kind == .directory and slot.value_ptr.kind == .directory) return slot.value_ptr.name;
+            std.debug.print("error: duplicate resource destination '{s}'\n", .{path});
+            return error.PathAlreadyExists;
+        }
+        slot.value_ptr.* = .{ .name = name, .kind = kind };
+        return name;
+    }
+};
+
 fn openResourceDirectory(io: std.Io, parent: std.Io.Dir, name: []const u8) !std.Io.Dir {
     parent.createDir(io, name, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
@@ -2034,30 +2062,32 @@ fn openResourceDirectory(io: std.Io, parent: std.Io.Dir, name: []const u8) !std.
     return parent.openDir(io, name, .{ .follow_symlinks = false });
 }
 
-fn openResourceParent(io: std.Io, resources: std.Io.Dir, path: []const u8) !std.Io.Dir {
+fn openResourceParent(io: std.Io, resources: std.Io.Dir, path: []const u8, paths: *ResourcePaths) !std.Io.Dir {
     var dir = try resources.openDir(io, ".", .{});
     errdefer dir.close(io);
-    var components = std.mem.tokenizeScalar(u8, path, '/');
+    var components = std.fs.path.ComponentIterator(.posix, u8).init(path);
     while (components.next()) |component| {
-        const next = try openResourceDirectory(io, dir, component);
+        const next = try openResourceDirectory(io, dir, try paths.claim(component.path, .directory));
         dir.close(io);
         dir = next;
     }
     return dir;
 }
 
-fn copyResourceDirectory(io: std.Io, source: std.Io.Dir, target: std.Io.Dir, windows: bool) !void {
+fn copyResourceDirectory(io: std.Io, source: std.Io.Dir, target: std.Io.Dir, target_path: []const u8, paths: *ResourcePaths) !void {
     var entries = source.iterate();
     while (try entries.next(io)) |entry| {
-        try manifest_tool.validatePackageComponent(entry.name, windows);
+        try manifest_tool.validatePackageComponent(entry.name, paths.platform == .windows);
+        const path = if (paths.platform == .linux) entry.name else try std.mem.join(paths.arena, "/", &.{ target_path, entry.name });
+        const name = try paths.claim(path, entry.kind);
         switch (entry.kind) {
-            .file => try copyNewFile(source, entry.name, target, entry.name, io),
+            .file => try copyNewFile(source, entry.name, target, name, io),
             .directory => {
                 const from = try source.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false });
                 defer from.close(io);
-                const to = try openResourceDirectory(io, target, entry.name);
+                const to = try openResourceDirectory(io, target, name);
                 defer to.close(io);
-                try copyResourceDirectory(io, from, to, windows);
+                try copyResourceDirectory(io, from, to, path, paths);
             },
             else => return error.UnsupportedResourceEntry,
         }
@@ -5503,6 +5533,36 @@ test "external programs and resources use the target desktop layout" {
         var buf: [16]u8 = undefined;
         try std.testing.expectEqualStrings("fixture", try dir.readFile(io, if (mac) "Contents/Resources/look/up/nested/data" else "resources/look/up/nested/data", &buf));
         try std.testing.expectEqualStrings("fixture", try dir.readFile(io, if (mac) "Contents/Resources/file" else "resources/file", &buf));
+    }
+}
+
+test "Windows resource file collisions use the selected architecture and target casing" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "first", .data = "original" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second", .data = "conflict" });
+    const options: PackageOptions = .{
+        .target = .windows,
+        .metadata = .{ .id = "dev.test", .name = "demo", .version = "1.0.0", .resources = &.{
+            .{ .path = "first", .target = "Data/Name", .platforms = &.{"windows"} },
+            .{ .path = "second", .target = "data/name", .platforms = &.{"windows-x86_64"} },
+        } },
+        .project_dir = root,
+        .output_path = root,
+    };
+    for ([_]manifest_tool.PackageArch{ .aarch64, .x86_64 }) |arch| {
+        const out = try tmp.dir.createDirPathOpen(io, @tagName(arch), .{});
+        defer out.close(io);
+        try out.createDirPath(io, "resources");
+        try out.createDirPath(io, "bin");
+        const result = copyPackageFiles(gpa, io, out, options, .{ .platform = .windows, .arch = arch });
+        if (arch == .x86_64) try std.testing.expectError(error.PathAlreadyExists, result) else try result;
+        var buffer: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("original", try out.readFile(io, "resources/Data/Name", &buffer));
     }
 }
 

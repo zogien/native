@@ -2254,14 +2254,10 @@ pub fn checkPackageFiles(io: std.Io, project: std.Io.Dir, metadata: Metadata, se
         try checkPackageSource(io, project, bin.path, false, mode);
         if (target == .macos) if (bin.entitlements) |path| try checkPackageSource(io, project, path, false, .package);
     }
-    for (metadata.resources, 0..) |resource, index| {
+    // Resources may be generated directories whose contents merge at the same target.
+    // Packaging checks their concrete destination names as it copies the selected files.
+    for (metadata.resources) |resource| {
         if (!selection.matches(resource.platforms)) continue;
-        for (metadata.resources[0..index]) |other| {
-            if (selection.matches(other.platforms) and samePackageName(resource.target, other.target, target)) {
-                std.debug.print("error: duplicate resource destination '{s}'\n", .{resource.target});
-                return error.PackageNameConflict;
-            }
-        }
         var components = std.mem.splitScalar(u8, resource.target, '/');
         while (components.next()) |component| try validatePackageComponent(component, target == .windows);
         try checkPackageSource(io, project, resource.path, true, mode);
@@ -4588,7 +4584,7 @@ test "JSON and ZON validate desktop file declarations before sources are generat
         , .diagnostic = "PackageNameConflict" },
         .{ .fields =
         \\"resources":[{"path":"a","target":"data","platforms":["linux"]},{"path":"b","target":"data","platforms":["linux-x86_64"]}]
-        , .diagnostic = "PackageNameConflict" },
+        },
         .{ .fields =
         \\"external_bin":[{"path":"tool","name":"a/b"}]
         , .diagnostic = "InvalidPackageName" },
