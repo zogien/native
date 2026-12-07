@@ -51,7 +51,7 @@ The request returns a `DialogRequestId` at once. `on_result` runs exactly once, 
   </tbody>
 </table>
 
-`.cancelled` means the dialog closed without an answer: the user cancelled or dismissed it (a message dialog closed with Escape included), the app cancelled it, or its window closed. `.failed` means the platform could not show it.
+`.cancelled` means the dialog closed without an answer: the user cancelled or dismissed it, the app cancelled it, or its window closed. `.failed` means the platform could not show it.
 
 - **Parent window.** The second argument names the owning window. `null` picks the focused window, then the first visible one, and shows the dialog without a parent when no window is visible. To show a dialog without any parent, call `runtime.requestDialog(.{ .options = .{ .open = options }, .detached = true }, completion)`.
 - **One at a time per window.** A window shows one dialog at a time, and so do dialogs without a parent; later requests wait and open in order. At most 8 requests can be pending at once (`error.DialogQueueFull`).
@@ -235,6 +235,11 @@ Returns an optional path string.
       <td><code>[]const u8</code></td>
       <td><code>""</code></td>
     </tr>
+    <tr>
+      <td><code>cancel_role</code></td>
+      <td><code>?MessageDialogResult</code></td>
+      <td><code>null</code></td>
+    </tr>
   </tbody>
 </table>
 
@@ -243,6 +248,16 @@ GTK uses `title` as the heading, or `message` when the title is empty. When a ti
 `MessageDialogStyle` accepts `info`, `warning` and `critical`. GTK displays all three styles alike.
 
 `MessageDialogResult` returns `primary`, `secondary` or `tertiary` according to the role of the button the user clicked. For example, when only `primary_button` and `tertiary_button` have labels, clicking the latter returns `tertiary`.
+
+Set `cancel_role` to `.secondary` or `.tertiary` and give that button a nonempty label. Escape selects it on macOS, Windows and GTK. Closing the dialog on Windows or GTK also selects it. A Zig request reports `.selected` with that button, a blocking call returns the button, and JavaScript resolves to its name. Return still activates the primary button. A primary cancel role or a missing label produces `error.InvalidDialogOptions` in Zig or `invalid_params` in JavaScript.
+
+When you omit the role, Escape follows each host's existing button shortcuts and dismissal behavior:
+
+- **macOS** uses AppKit's shortcuts. A button titled `Cancel` can receive Escape automatically. A label such as `取消` can leave Escape unbound.
+- **Windows** reports a TaskDialog dismissal as `.cancelled` (JavaScript `"dismissed"`). The blocking Zig API returns the second visible button, or the primary button when it is the only one. The legacy MessageBox fallback uses system captions and its existing button mapping.
+- **GTK** reports dismissal as `.cancelled` (JavaScript `"dismissed"`). The blocking Zig API returns `.primary`.
+
+Cancelling a pending request with `runtime.cancelDialog` or closing its parent window still reports `.cancelled`.
 
 On Windows, a message dialog that the end of the session cancels (logoff, shutdown, or a Restart Manager close) fails with `error.SessionEnding` instead of returning a button, so no button stands in for an answer the user never gave. See the [close policy](/docs/windows#close-policy) notes on session end.
 
@@ -279,6 +294,7 @@ const result = await window.zero.invoke("native-sdk.dialog.showMessage", {
   informativeText: "This action cannot be undone.",
   primaryButton: "Delete",
   secondaryButton: "Cancel",
+  cancelRole: "secondary",
 });
 ```
 
