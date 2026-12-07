@@ -121,7 +121,7 @@ Linux creates an install tree with:
 - `share/applications/<name>.desktop`
 - icons under `share/icons/hicolor/...`
 
-Windows packaging is early support and creates a directory-based distributable layout.
+Windows packaging creates a directory-based distributable layout. For a smaller package, compile the executable with `native build -Doptimize=ReleaseSmall` and label it with `native package --optimize ReleaseSmall`.
 
 Shortcut commands:
 
