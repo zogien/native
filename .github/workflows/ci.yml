@@ -125,8 +125,6 @@ jobs:
       # codesign --verify --strict (macOS runners are the only tier with
       # codesign; the step skips loudly anywhere else).
       - run: zig build test-package-signing
-      - name: Verify target-specific package files and macOS signing warnings
-        run: python3 tests/package-files/probe.py
       # Shared hosted macOS runners are far noisier than a dev box (the second
       # CI run measured a 576 ms automation-ready against the 500 ms local
       # ceiling), so widen the smoke budgets here instead of weakening the

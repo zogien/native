@@ -4648,6 +4648,13 @@ pub fn build(b: *std.Build) void {
     package_signing_check.step.dependOn(&package_signing_run.step);
     const package_signing_step = b.step("test-package-signing", "Verify an ad-hoc signed macOS package passes codesign --verify --strict");
     package_signing_step.dependOn(&package_signing_check.step);
+    if (b.graph.host.result.os.tag == .macos) {
+        const package_files = b.addSystemCommand(&.{"python3"});
+        package_files.addFileArg(b.path("tests/package-files/probe.py"));
+        package_files.addArg("--cli");
+        package_files.addArtifactArg(host_cli_exe);
+        package_signing_step.dependOn(&package_files.step);
+    }
 
     const package_windows_run = b.addRunArtifact(host_cli_exe);
     package_windows_run.addArgs(&.{ "package-windows", "--output", b.fmt("zig-out/package/native-sdk-{s}-windows-Debug", .{package_version}), "--manifest", "app.zon", "--assets", "assets" });

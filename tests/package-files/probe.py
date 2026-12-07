@@ -9,7 +9,6 @@ import subprocess
 import tempfile
 from zipfile import ZipFile
 
-CLI = Path(__file__).resolve().parents[2] / "zig-out/bin/native"
 MANIFEST = {
     "id": "dev.test.search", "name": "search", "version": "1.0.0",
     "platforms": ["macos", "windows", "linux"],
@@ -138,10 +137,7 @@ def linux_packages(root):
         print(f"{arch} Linux staged files verified")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--installer", action="store_true", help="requires makensis and 7zz on PATH")
-    args = parser.parse_args()
+def main(installer):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         for name in ["assets", "mac", "x64", "arm64", "linux"]:
@@ -153,8 +149,13 @@ def main():
             (root / path).write_text(data)
         macos_warns_only_for_selected_external_bin(root)
         linux_packages(root)
-        windows_packages(root, args.installer)
+        windows_packages(root, installer)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cli", type=Path, default=Path(__file__).resolve().parents[2] / "zig-out/bin/native")
+    parser.add_argument("--installer", action="store_true", help="requires makensis and 7zz on PATH")
+    args = parser.parse_args()
+    CLI = args.cli.resolve()
+    main(args.installer)
