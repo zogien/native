@@ -58,6 +58,10 @@ Use `codesign --verify --strict` to check the signature. If verification fails, 
   </thead>
   <tbody>
     <tr>
+      <td><code>--no-sign</code></td>
+      <td>Skip code signing for this package. On macOS, this accepts <code>--signing none</code> and conflicts with ad-hoc or identity signing, <code>--identity</code>, and <code>--notarize</code>.</td>
+    </tr>
+    <tr>
       <td><code>--signing</code></td>
       <td>Signing mode: <code>none</code>, <code>adhoc</code>, or <code>identity</code></td>
     </tr>

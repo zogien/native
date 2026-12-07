@@ -475,7 +475,7 @@ Both scopes use the same update archive. An app installed for all users updates 
 
 #### Signing
 
-`sign_command` signs everything the installer puts on the computer. Before building the update archive or installer, packaging runs the command once on the app, its service executable when present, the launcher, and each declared `external_bin` at its installed `bin\<filename>` path. Then makensis runs it on the installer and its embedded uninstaller (`!finalize` and `!uninstfinalize`). A command that fails stops packaging.
+`sign_command` signs everything the installer puts on the computer. Before building the update archive or installer, packaging runs the command once on the app, its service executable when present, the launcher, and each declared `external_bin` at its installed `bin\<filename>` path. Then makensis runs it on the installer and its embedded uninstaller (`!finalize` and `!uninstfinalize`). A command that fails stops packaging. Pass `--no-sign` to skip these signing steps for one package.
 
 The command is split into words at spaces; double quotes keep a word's spaces together. `%1` is replaced by the file's path. It runs without a shell, in the manifest's folder, so it may not contain `$`, `'`, backticks or `%` other than `%1`; to read a secret from the environment or run several steps, point it at a script. Any signer works: `signtool`, `osslsigncode` on Linux and macOS, or a cloud signing tool.
 

@@ -84,6 +84,7 @@ pub const PackageOptions = struct {
     web_layer_setting: ?manifest_tool.WebViewLayerSetting = null,
     cef_dir: []const u8 = web_engine_tool.default_cef_dir,
     signing: SigningConfig = .{},
+    no_sign: bool = false,
     archive: bool = false,
     /// Submit the final macOS distribution artifact to Apple's notary service,
     /// then staple and validate its ticket. Requires identity signing and a
@@ -182,6 +183,7 @@ pub const PackageStats = struct {
     /// the proof behind the report's "signed, verified" line. A package
     /// whose signing or verification fails never produces stats at all.
     signing_verified: bool = false,
+    signing_skipped: bool = false,
     notarized: bool = false,
     asset_count: usize = 0,
     web_engine: WebEngine = .system,
@@ -268,6 +270,22 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
         return err;
     };
     try validateWebEngineTarget(options.target, options.web_engine);
+    if (options.no_sign and options.target == .macos) {
+        const conflict: ?[]const u8 = if (options.signing.mode == .adhoc)
+            "--signing adhoc"
+        else if (options.signing.mode == .identity)
+            "--signing identity"
+        else if (options.signing.identity != null)
+            "--identity"
+        else if (options.notarize)
+            "--notarize"
+        else
+            null;
+        if (conflict) |flag| {
+            std.debug.print("error: --no-sign conflicts with {s}\n", .{flag});
+            return error.ConflictingSigningOptions;
+        }
+    }
     if (options.notarize) {
         if (options.target != .macos) {
             std.debug.print("error: notarization is supported only for macOS packages\n", .{});
@@ -353,6 +371,7 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
         if (options.target != .windows) return error.UnsupportedInstallerTarget;
         stats.installer_path = try windows_image.?.build(allocator, io, .setup);
     }
+    stats.signing_skipped = options.no_sign and options.target != .android;
     return stats;
 }
 
@@ -416,6 +435,7 @@ fn prepareWindowsImage(allocator: std.mem.Allocator, io: std.Io, options: Packag
         .executable = executable,
         .arch = arch,
         .output_path = "",
+        .no_sign = options.no_sign,
         .scope = options.install_scope,
         .project_dir = options.project_dir,
         .makensis = makensis orelse "makensis",
@@ -523,7 +543,9 @@ pub fn printDiagnostic(stats: PackageStats) void {
     if (stats.web_layer) |layer| {
         std.debug.print("  web layer: {s} ({s})\n", .{ webLayerEngineName(layer, stats.target, stats.web_engine), layer.sourceText() });
     }
-    if (stats.signing_verified) {
+    if (stats.signing_skipped) {
+        std.debug.print("  signing: skipped (--no-sign)\n", .{});
+    } else if (stats.signing_verified) {
         std.debug.print("  signing: {s} (signed, verified)\n", .{@tagName(stats.signing_mode)});
     }
     if (stats.notarized) {
@@ -4376,6 +4398,28 @@ test "a codesign failure fails packaging instead of shipping unsigned" {
         .assets_dir = root ++ "/assets",
         .signing = .{ .mode = .identity, .identity = "native-sdk-no-such-identity" },
     }));
+}
+
+test "macOS --no-sign accepts unsigned mode and rejects signing and notarization" {
+    const root = ".zig-cache/test-package-no-sign";
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
+    var options: PackageOptions = .{
+        .target = .macos,
+        .metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.2.3" },
+        .output_path = root ++ "/Demo.app",
+        .no_sign = true,
+    };
+    for ([_]SigningConfig{ .{ .mode = .adhoc }, .{ .mode = .identity }, .{ .identity = "Demo" } }) |signing| {
+        options.signing = signing;
+        try std.testing.expectError(error.ConflictingSigningOptions, createPackage(std.testing.allocator, std.testing.io, options));
+    }
+    options.signing = .{ .mode = .none };
+    options.notarize = true;
+    try std.testing.expectError(error.ConflictingSigningOptions, createPackage(std.testing.allocator, std.testing.io, options));
+    options.notarize = false;
+    const stats = try createPackage(std.testing.allocator, std.testing.io, options);
+    try std.testing.expect(stats.signing_skipped);
+    try std.testing.expect(!stats.signing_verified);
 }
 
 test "identity signing without an identity is a loud failure, not a silent unsigned bundle" {
