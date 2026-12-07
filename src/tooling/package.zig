@@ -5,6 +5,7 @@ const assets_tool = @import("assets.zig");
 const buildgraph = @import("buildgraph.zig");
 const cef = @import("cef.zig");
 const codesign = @import("codesign.zig");
+const dmg_layout = @import("dmg_layout.zig");
 const diagnostics = @import("diagnostics");
 const ios_tool = @import("ios.zig");
 const linux_appimage = @import("linux_appimage.zig");
@@ -2918,12 +2919,6 @@ fn writeZipArchive(allocator: std.mem.Allocator, io: std.Io, source: []const u8,
     try atomic.replace(io);
 }
 
-/// Build the familiar macOS drag-to-Applications image without introducing a
-/// package-time dependency. A writable image is populated first so Finder can
-/// persist its icon-view presentation, then converted to the compressed UDZO
-/// artifact users download. If Finder automation is unavailable (for example
-/// in a headless build worker), the Applications link and background still
-/// ship and only the saved window arrangement is omitted.
 fn createMacosDmg(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions, archive_path: []const u8) !bool {
     const dmg = options.metadata.dmg;
     const volume_name = dmg.volume_name orelse options.metadata.displayName();
@@ -2976,19 +2971,36 @@ fn createMacosDmg(allocator: std.mem.Allocator, io: std.Io, options: PackageOpti
     defer allocator.free(background_name);
     try stageDmgBackground(allocator, io, options, source_dir, source_path, background_name, retina_background_source);
 
-    // Finder persists portable window presentation in the volume's
-    // `.DS_Store` on HFS+. With hdiutil's current APFS default, the same
-    // successful AppleScript can leave no metadata in the image at all.
     if (!runArchiveCommand(io, &.{ "hdiutil", "create", "-quiet", "-volname", volume_name, "-srcfolder", source_path, "-ov", "-format", "UDRW", "-fs", "HFS+", rw_image_path }, null)) return false;
     if (!runArchiveCommand(io, &.{ "hdiutil", "attach", "-quiet", rw_image_path, "-mountpoint", mount_path, "-nobrowse", "-noverify", "-noautoopen" }, null)) return false;
     attached = true;
 
-    const finder_script = try dmgFinderScriptAlloc(allocator, dmg, mount_path, app_name, background_name);
-    defer allocator.free(finder_script);
-    if (!runArchiveCommand(io, &.{ "osascript", "-e", finder_script }, null)) {
-        std.debug.print("warning: Finder could not save the DMG window layout; the image still includes its configured items and background\n", .{});
-    } else if (!try waitForDmgFinderMetadata(allocator, io, mount_path)) {
-        std.debug.print("warning: Finder returned success but did not persist the DMG window layout; the image still includes its configured items and background\n", .{});
+    {
+        var root = try cwd.openDir(io, mount_path, .{});
+        defer root.close(io);
+        dmg_layout.write(allocator, io, root, dmg, app_name, background_name) catch |err| {
+            std.debug.print("error: could not write the DMG window layout to .DS_Store: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        // On a fresh HFS+ mount fseventsd initializes asynchronously. If
+        // cleanup wins that race, the daemon creates its log during detach.
+        // Hosts with volume logging disabled never create the UUID.
+        for (0..40) |_| {
+            root.access(io, ".fseventsd/fseventsd-uuid", .{}) catch |err| switch (err) {
+                error.FileNotFound => {
+                    try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+                    continue;
+                },
+                else => break,
+            };
+            break;
+        }
+        for ([_][]const u8{ ".fseventsd", ".Trashes" }) |name| {
+            root.deleteTree(io, name) catch |err| {
+                std.debug.print("error: could not remove {s} from the DMG: {s}\n", .{ name, @errorName(err) });
+                return err;
+            };
+        }
     }
 
     if (!runArchiveCommand(io, &.{ "hdiutil", "detach", "-quiet", mount_path }, null)) {
@@ -3280,117 +3292,6 @@ fn drawDmgArrowShape(pixels: []u8, width: usize, height: usize, segments: []cons
     }
 }
 
-fn dmgFinderScriptAlloc(allocator: std.mem.Allocator, dmg: manifest_tool.DmgMetadata, mount_path: []const u8, app_name: []const u8, background_name: []const u8) ![]u8 {
-    const escaped_mount = try appleScriptStringAlloc(allocator, mount_path);
-    defer allocator.free(escaped_mount);
-    const background_path = try std.fs.path.join(allocator, &.{ mount_path, ".background", background_name });
-    defer allocator.free(background_path);
-    const escaped_background_path = try appleScriptStringAlloc(allocator, background_path);
-    defer allocator.free(escaped_background_path);
-    const position_lines = try dmgFinderPositionLinesAlloc(allocator, dmg, app_name);
-    defer allocator.free(position_lines);
-    const right = 100 + @as(u32, dmg.window_width);
-    // `bounds` includes Finder's title bar; the manifest dimensions describe
-    // the usable icon/background canvas so artwork stays exactly W×H.
-    const bottom = 100 + @as(u32, dmg.window_height) + 36;
-    const inset_right = right - 10;
-    const inset_bottom = bottom - 10;
-    // Capture the window opened from our mount path immediately. Asking
-    // Finder for the container window by disk name can select an older,
-    // read-only copy of the same app DMG that the developer still has mounted.
-    return std.fmt.allocPrint(allocator,
-        \\tell application "Finder"
-        \\  set dmgFolder to POSIX file "{s}" as alias
-        \\  open dmgFolder
-        \\  set dmgWindow to front window
-        \\  delay 1
-        \\  set current view of dmgWindow to icon view
-        \\  set toolbar visible of dmgWindow to false
-        \\  set statusbar visible of dmgWindow to false
-        \\  set pathbar visible of dmgWindow to false
-        \\  set the bounds of dmgWindow to {{100, 100, {d}, {d}}}
-        \\  set theViewOptions to the icon view options of dmgWindow
-        \\  set arrangement of theViewOptions to not arranged
-        \\  set icon size of theViewOptions to {d}
-        \\  set text size of theViewOptions to 13
-        \\  set label position of theViewOptions to bottom
-        \\  set background picture of theViewOptions to (POSIX file "{s}" as alias)
-        \\{s}  close dmgWindow
-        \\  open dmgFolder
-        \\  set dmgWindow to front window
-        \\  delay 1
-        \\  set statusbar visible of dmgWindow to false
-        \\  set the bounds of dmgWindow to {{100, 100, {d}, {d}}}
-        \\  delay 1
-        \\  set the bounds of dmgWindow to {{100, 100, {d}, {d}}}
-        \\  update dmgFolder without registering applications
-        \\  delay 1
-        \\  close dmgWindow
-        \\  delay 2
-        \\end tell
-    , .{ escaped_mount, right, bottom, dmg.icon_size, escaped_background_path, position_lines, inset_right, inset_bottom, right, bottom });
-}
-
-fn waitForDmgFinderMetadata(allocator: std.mem.Allocator, io: std.Io, mount_path: []const u8) !bool {
-    const ds_store_path = try std.fs.path.join(allocator, &.{ mount_path, ".DS_Store" });
-    defer allocator.free(ds_store_path);
-    const cwd = std.Io.Dir.cwd();
-    for (0..50) |_| {
-        const stat = cwd.statFile(io, ds_store_path, .{}) catch {
-            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch return false;
-            continue;
-        };
-        if (stat.size > 0) return true;
-        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch return false;
-    }
-    return false;
-}
-
-fn dmgFinderPositionLinesAlloc(allocator: std.mem.Allocator, dmg: manifest_tool.DmgMetadata, app_name: []const u8) ![]u8 {
-    var lines: std.ArrayList(u8) = .empty;
-    defer lines.deinit(allocator);
-
-    if (dmg.items.len == 0) {
-        try appendDmgFinderPositionLine(allocator, &lines, app_name, dmg.app_position);
-        if (dmg.applications_link) try appendDmgFinderPositionLine(allocator, &lines, "Applications", dmg.applications_position);
-        return lines.toOwnedSlice(allocator);
-    }
-
-    for (dmg.items) |item| {
-        const name = switch (item.kind) {
-            .app => app_name,
-            .applications => "Applications",
-            .file, .link => manifest_tool.dmgItemDestinationName(item) orelse return error.InvalidDmgItem,
-        };
-        try appendDmgFinderPositionLine(allocator, &lines, name, item.position);
-    }
-    return lines.toOwnedSlice(allocator);
-}
-
-fn appendDmgFinderPositionLine(allocator: std.mem.Allocator, lines: *std.ArrayList(u8), name: []const u8, position: manifest_tool.DmgPosition) !void {
-    const escaped_name = try appleScriptStringAlloc(allocator, name);
-    defer allocator.free(escaped_name);
-    const line = try std.fmt.allocPrint(allocator, "  set position of item \"{s}\" of dmgFolder to {{{d}, {d}}}\n", .{ escaped_name, position.x, position.y });
-    defer allocator.free(line);
-    try lines.appendSlice(allocator, line);
-}
-
-fn appleScriptStringAlloc(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
-    var escaped: std.ArrayList(u8) = .empty;
-    defer escaped.deinit(allocator);
-    for (value) |byte| {
-        switch (byte) {
-            '\\', '"' => {
-                try escaped.append(allocator, '\\');
-                try escaped.append(allocator, byte);
-            },
-            '\n', '\r' => try escaped.append(allocator, ' '),
-            else => try escaped.append(allocator, byte),
-        }
-    }
-    return escaped.toOwnedSlice(allocator);
-}
-
 fn absolutePathAlloc(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
     if (std.fs.path.isAbsolute(path)) return allocator.dupe(u8, path);
     const cwd = try std.process.currentPathAlloc(io, allocator);
@@ -3595,50 +3496,6 @@ test "DMG arrow unions translucent joins and antialiases rounded edges" {
     const antialiased_edge = (7 * 20 + 6) * 4;
     try std.testing.expect(pixels[antialiased_edge] > pixels[joined]);
     try std.testing.expect(pixels[antialiased_edge] < 255);
-}
-
-test "DMG Finder script carries custom layout and escapes paths and names" {
-    const script = try dmgFinderScriptAlloc(std.testing.allocator, .{
-        .window_width = 720,
-        .window_height = 440,
-        .icon_size = 144,
-        .app_position = .{ .x = 180, .y = 210 },
-        .applications_position = .{ .x = 540, .y = 210 },
-    }, "/Volumes/Demo \"Installer\"", "Demo \"App\".app", "background.jpeg");
-    defer std.testing.allocator.free(script);
-    try std.testing.expect(std.mem.indexOf(u8, script, "POSIX file \"/Volumes/Demo \\\"Installer\\\"\" as alias") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "set the bounds of dmgWindow to {100, 100, 820, 576}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "set the bounds of dmgWindow to {100, 100, 810, 566}") != null);
-    try std.testing.expect(std.mem.count(u8, script, "set the bounds of dmgWindow to {100, 100, 820, 576}") == 2);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, script, "set dmgWindow to front window"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, script, "close dmgWindow"));
-    try std.testing.expect(std.mem.indexOf(u8, script, "delay 2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "set pathbar visible of dmgWindow to false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "set icon size of theViewOptions to 144") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "/Volumes/Demo \\\"Installer\\\"/.background/background.jpeg") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "item \"Demo \\\"App\\\".app\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "item \"Applications\"") != null);
-}
-
-test "DMG Finder script omits the Applications item when its link is disabled" {
-    const script = try dmgFinderScriptAlloc(std.testing.allocator, .{ .applications_link = false }, "Demo", "Demo.app", "background.png");
-    defer std.testing.allocator.free(script);
-    try std.testing.expect(std.mem.indexOf(u8, script, "item \"Applications\"") == null);
-}
-
-test "DMG Finder script positions the explicit visible item list" {
-    const items = [_]manifest_tool.DmgItemMetadata{
-        .{ .kind = .app, .position = .{ .x = 150, .y = 170 } },
-        .{ .kind = .applications, .position = .{ .x = 510, .y = 170 } },
-        .{ .kind = .file, .path = "docs/README.pdf", .name = "Read \"Me\".pdf", .position = .{ .x = 260, .y = 330 } },
-        .{ .kind = .link, .path = "/Library/QuickLook", .name = "QuickLook", .position = .{ .x = 400, .y = 330 } },
-    };
-    const script = try dmgFinderScriptAlloc(std.testing.allocator, .{ .items = &items }, "/Volumes/Demo", "Demo.app", "background.tiff");
-    defer std.testing.allocator.free(script);
-    try std.testing.expect(std.mem.indexOf(u8, script, "item \"Demo.app\" of dmgFolder to {150, 170}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "item \"Applications\" of dmgFolder to {510, 170}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "item \"Read \\\"Me\\\".pdf\" of dmgFolder to {260, 330}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, script, "item \"QuickLook\" of dmgFolder to {400, 330}") != null);
 }
 
 test "DMG background discovers an adjacent retina source" {
