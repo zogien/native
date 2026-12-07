@@ -209,6 +209,8 @@ Use builtin bridge commands only after enabling a policy for the exact commands 
 
 Default to `.web_engine = "system"` for small apps and native footprint. Use `.web_engine = "chromium"` plus `.cef` when the app needs a pinned Chromium platform or rendering consistency. Chromium apps must install/package the matching CEF layout.
 
+Use `minimum_os_version.macos` to raise the deployment target above the engine default (11.0 for system, 12.0 for Chromium). `native validate` reports the effective version used for compilation and packaging.
+
 ### Package an app
 
 Zero-config apps package WITHOUT ejecting — `native package` works directly on the zero-config build (`native eject` is only for owning the build files, never a packaging prerequisite):

@@ -256,6 +256,24 @@ A fuller manifest for an app that also [embeds web content](/docs/frontend) and 
   </tbody>
 </table>
 
+## Minimum OS version by platform
+
+Set `minimum_os_version.macos` to raise the deployment target for your app. Use `major.minor` or `major.minor.patch`.
+
+```json
+"minimum_os_version": { "macos": "13.0" }
+```
+
+In `app.zon`, write `.minimum_os_version = .{ .macos = "13.0" }`. The SDK rejects a declaration below the engine's floor. With the field omitted, the engine determines the deployment target. This value overrides any macOS version in `-Dtarget` and applies to the executable, host Objective-C code, bundle metadata and icon catalog. Run `native validate` or `native doctor` to see the effective version and its source.
+
+- **macOS** requires 11.0 with the system engine or 12.0 with Chromium.
+- **Windows** requires Windows 10. Apps using the system web engine also require WebView2. Set `installer.webview2_min_version` to control the required runtime version.
+- **Linux** compatibility depends on the build machine's glibc and, for system WebView apps, GTK 4 and WebKitGTK 6.0. Build on the oldest distribution you support.
+- **iOS** requires iOS 15.
+- **Android** requires Android 11 (API 30).
+
+Only the macOS deployment target is configurable in this field.
+
 ## `webview_layer`
 
 Under the default `auto`, the build infers whether to ship the embedded web layer from what the app declares: `"webview"` in `.capabilities`, a `.frontend` block, a `.shell` webview view, or a web engine resolved to Chromium (from `.web_engine` or the `-Dweb-engine`/`--web-engine` flags) each count as web intent, and an app with none of them builds native-only. `include` forces the layer into a build that declares nothing yet; `exclude` promises a native-only app. The `-Dweb-layer` build option overrides the manifest setting for one build.
