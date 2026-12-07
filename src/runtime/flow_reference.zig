@@ -306,6 +306,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     try dispatchEvent(self, app, .{ .lifecycle = .deactivate });
                     emitAppLifecycleEvent(self, "app:deactivate") catch |err| log(self, "app.deactivate.emit_failed", @errorName(err), &.{});
                 },
+                .app_reopened => |event| try dispatchEvent(self, app, .{ .app_reopened = event }),
                 .appearance_changed => |appearance| {
                     self.appearance = appearance;
                     // Appearance flips re-resolve theme typography (and a
@@ -591,7 +592,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 .effects_wake => {},
                 .audio => {},
                 .video => {},
-                .files_dropped, .webview_process_gone => {},
+                .files_dropped, .webview_process_gone, .app_reopened => {},
                 .gpu_surface_frame => {},
                 .gpu_surface_resized => {},
                 .gpu_surface_input => {},

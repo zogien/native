@@ -143,6 +143,7 @@ const EventTag = enum(u8) {
     notification_command = 28,
     widget_context_menu_action = 29,
     webview_process_gone = 30,
+    app_reopened = 31,
 };
 
 // The bit assignments below are hand-written wire layout: they are
@@ -214,6 +215,10 @@ pub fn encodeEvent(event: platform.Event, buffer: []u8) JournalError![]const u8 
         .app_start => try cursor.writeEnum(EventTag.app_start),
         .app_activated => try cursor.writeEnum(EventTag.app_activated),
         .app_deactivated => try cursor.writeEnum(EventTag.app_deactivated),
+        .app_reopened => |reopen| {
+            try cursor.writeEnum(EventTag.app_reopened);
+            try cursor.writeBool(reopen.has_visible_windows);
+        },
         .frame_requested => try cursor.writeEnum(EventTag.frame_requested),
         .app_shutdown => try cursor.writeEnum(EventTag.app_shutdown),
         .wake => try cursor.writeEnum(EventTag.wake),
@@ -453,6 +458,7 @@ pub fn decodeEvent(bytes: []const u8, storage: *EventDecodeStorage) JournalError
         .app_start => .app_start,
         .app_activated => .app_activated,
         .app_deactivated => .app_deactivated,
+        .app_reopened => .{ .app_reopened = .{ .has_visible_windows = try cursor.readBool() } },
         .frame_requested => .frame_requested,
         .app_shutdown => .app_shutdown,
         .wake => .wake,

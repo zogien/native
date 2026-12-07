@@ -245,6 +245,7 @@ pub const clipboardWriteResult = types.clipboardWriteResult;
 pub const ColorScheme = types.ColorScheme;
 pub const WindowColorScheme = types.WindowColorScheme;
 pub const Appearance = types.Appearance;
+pub const AppReopenEvent = types.AppReopenEvent;
 pub const Event = types.Event;
 pub const splitDropPaths = types.splitDropPaths;
 pub const EventHandler = types.EventHandler;

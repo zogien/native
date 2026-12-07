@@ -60,6 +60,7 @@ const AppKitEventKind = enum(c_int) {
     notification_activation = 24,
     webview_process_gone = 25,
     update_check_failed = 26,
+    app_reopened = 27,
 };
 
 const AppKitEvent = extern struct {
@@ -171,6 +172,7 @@ const AppKitEvent = extern struct {
     update_error: [*]const u8,
     update_error_len: usize,
     update_user_initiated: c_int,
+    has_visible_windows: c_int,
 };
 
 const AppKitCallback = *const fn (context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) void;
@@ -1072,6 +1074,7 @@ fn appkitCallback(context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) 
         .frame => state.emit(.frame_requested),
         .shutdown => state.emit(.app_shutdown),
         .app_activated => state.emit(.app_activated),
+        .app_reopened => state.emit(.{ .app_reopened = .{ .has_visible_windows = event.has_visible_windows != 0 } }),
         .app_deactivated => state.emit(.app_deactivated),
         .appearance_changed => state.emit(.{ .appearance_changed = .{
             .color_scheme = appKitColorScheme(event.color_scheme),

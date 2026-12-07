@@ -323,6 +323,7 @@ pub const FrameDiagnostics = struct {
 pub const Event = union(enum) {
     lifecycle: LifecycleEvent,
     appearance_changed: Appearance,
+    app_reopened: platform.AppReopenEvent,
     command: CommandEvent,
     shortcut: ShortcutEvent,
     timer: TimerEvent,
@@ -365,6 +366,7 @@ pub const Event = union(enum) {
         return switch (self) {
             .lifecycle => |event_value| @tagName(event_value),
             .appearance_changed => "appearance_changed",
+            .app_reopened => "app_reopened",
             .command => |event_value| event_value.name,
             .shortcut => "shortcut",
             .timer => "timer",

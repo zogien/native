@@ -109,6 +109,7 @@ const EventTag = enum(u8) {
     notification_command = 28,
     widget_context_menu_action = 29,
     webview_process_gone = 30,
+    app_reopened = 31,
 };
 
 /// File magic: first eight bytes of every session journal.
@@ -214,6 +215,7 @@ fn formatLayoutDescription(comptime epoch: u32) []const u8 {
             // rides the wire but its type is fixed; describing the full
             // Surface is the conservative direction (a false re-record
             // is cheap, a silent misread is not).
+            "app_reopened=" ++ layout_fingerprint.describe(platform.AppReopenEvent) ++ "\n" ++
             "appearance_changed=" ++ layout_fingerprint.describe(platform.Appearance) ++ "\n" ++
             "surface_resized=" ++ layout_fingerprint.describe(platform.Surface) ++ "\n" ++
             "window_frame_changed=" ++ layout_fingerprint.describe(platform.WindowState) ++ "\n" ++
@@ -667,6 +669,10 @@ fn roundTripEvent(event: platform.Event) !platform.Event {
 }
 
 test "event codec round-trips every payload variant" {
+    for ([_]bool{ false, true }) |visible| {
+        const decoded = try roundTripEvent(.{ .app_reopened = .{ .has_visible_windows = visible } });
+        try testing.expectEqual(visible, decoded.app_reopened.has_visible_windows);
+    }
     {
         const decoded = try roundTripEvent(.app_start);
         try testing.expect(decoded == .app_start);

@@ -1023,8 +1023,12 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 // and answer NO (handled); otherwise keep AppKit's default behavior.
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
-    if (flag) return YES;
-    return ![self.host reopenPolicyHiddenWindows];
+    BOOL handled = !flag && [self.host reopenPolicyHiddenWindows];
+    [self.host emitEvent:(native_sdk_appkit_event_t){
+        .kind = NATIVE_SDK_APPKIT_EVENT_APP_REOPENED,
+        .has_visible_windows = flag,
+    }];
+    return !handled;
 }
 
 @end
