@@ -7283,6 +7283,8 @@ static GObject *native_sdk_new_alert_dialog(const native_sdk_gtk_message_dialog_
     const char *visible[4] = { NULL };
     for (int i = 0; i < buttons->count; i++) visible[i] = labels[buttons->roles[i]];
     gtk_alert_dialog_set_buttons(dialog, visible);
+    const int cancel_index = native_sdk_dialog_cancel_index(*buttons, opts->cancel_role);
+    if (cancel_index >= 0) gtk_alert_dialog_set_cancel_button(dialog, cancel_index);
     free(title);
     free(message);
     free(informative);

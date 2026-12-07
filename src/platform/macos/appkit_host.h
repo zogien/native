@@ -804,6 +804,7 @@ typedef struct {
     size_t secondary_button_len;
     const char *tertiary_button;
     size_t tertiary_button_len;
+    int cancel_role; /* 0 = unspecified, 1 = secondary, 2 = tertiary */
 } native_sdk_appkit_message_dialog_opts_t;
 
 typedef void (*native_sdk_appkit_tray_callback_t)(void *context, uint32_t status_item_id, uint32_t item_id);

@@ -113,12 +113,41 @@ void requestOpen(uint64_t id, uint64_t parent_window_id) {
     require(native_sdk_windows_request_dialog(fixture, &request) == 1, "open dialog requested");
 }
 
+void checkDismissalButtons() {
+    struct Case {
+        bool secondary, tertiary;
+        int cancel_role, sync_task, message_box_cancel, message_box_no;
+    };
+    const Case cases[] = {
+        {false, false, 0, 0, 1, 0}, // MB_OK returns IDOK on Escape
+        {true, false, 0, 1, 1, 0},
+        {false, true, 0, 2, 1, 0}, // preserve the legacy MessageBoxW mapping
+        {true, true, 0, 1, 2, 1},
+        {true, false, 1, 1, 1, 0},
+        {false, true, 2, 2, 2, 0},
+        {true, true, 1, 1, 1, 2},
+        {true, true, 2, 2, 2, 1},
+    };
+    for (const auto &c : cases) {
+        DialogRequest spec;
+        if (c.secondary) spec.secondary_button = "Second";
+        if (c.tertiary) spec.tertiary_button = "Third";
+        spec.cancel_role = c.cancel_role;
+        require(taskDialogButton(spec, IDCANCEL, true) == c.sync_task, "synchronous task dialog dismissal");
+        require(taskDialogButton(spec, IDCANCEL, false) == (c.cancel_role ? c.cancel_role : -1), "asynchronous task dialog dismissal");
+        require(messageBoxButton(spec, IDCANCEL) == c.message_box_cancel, "message box Cancel");
+        require(messageBoxButton(spec, IDNO) == c.message_box_no, "message box No");
+        require(messageBoxButton(spec, IDOK) == 0 && messageBoxButton(spec, IDYES) == 0, "message box default button");
+    }
+}
+
 void requestMessage(uint64_t id, uint64_t parent_window_id) {
     WindowsMessageDialogOpts message = {};
     message.title = "Dialog Test";
     message.title_len = strlen(message.title);
     message.message = "Pick the second button";
     message.message_len = strlen(message.message);
+    message.cancel_role = NATIVE_SDK_DIALOG_TERTIARY;
     message.primary_button = "First";
     message.primary_button_len = strlen(message.primary_button);
     message.secondary_button = "Second";
@@ -420,6 +449,7 @@ void event(void *, const WindowsEvent *incoming) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], kHoldForegroundArg) == 0) return holdForeground();
+    checkDismissalButtons();
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     require(done != nullptr, "watchdog event");
     std::thread watchdog([done] {

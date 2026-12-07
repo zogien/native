@@ -17,6 +17,7 @@ pub const ErrorCode = enum {
     handler_failed,
     payload_too_large,
     internal_error,
+    invalid_params,
 
     pub fn jsonName(self: ErrorCode) []const u8 {
         return @tagName(self);

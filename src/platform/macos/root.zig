@@ -386,6 +386,7 @@ const AppKitMessageDialogOpts = extern struct {
     secondary_button_len: usize,
     tertiary_button: [*]const u8,
     tertiary_button_len: usize,
+    cancel_role: c_int,
 };
 
 const AppKitDialogRequest = extern struct {
@@ -3081,6 +3082,7 @@ fn appKitMessageDialogOpts(options: platform_mod.MessageDialogOptions) AppKitMes
         .secondary_button_len = options.secondary_button.len,
         .tertiary_button = options.tertiary_button.ptr,
         .tertiary_button_len = options.tertiary_button.len,
+        .cancel_role = if (options.cancel_role) |role| @intFromEnum(role) else 0,
     };
 }
 

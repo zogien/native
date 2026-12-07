@@ -115,6 +115,15 @@ pub fn validateMessageDialogOptions(options: platform.MessageDialogOptions) !voi
     try validateDialogString(options.primary_button, platform.max_dialog_button_bytes, false);
     try validateDialogString(options.secondary_button, platform.max_dialog_button_bytes, true);
     try validateDialogString(options.tertiary_button, platform.max_dialog_button_bytes, true);
+    try validateMessageCancelRole(options);
+}
+
+pub fn validateMessageCancelRole(options: platform.MessageDialogOptions) !void {
+    switch (options.cancel_role orelse return) {
+        .primary => return error.InvalidDialogOptions,
+        .secondary => if (options.secondary_button.len == 0) return error.InvalidDialogOptions,
+        .tertiary => if (options.tertiary_button.len == 0) return error.InvalidDialogOptions,
+    }
 }
 
 fn validateDialogFilters(filters: []const platform.FileFilter) !void {

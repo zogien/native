@@ -244,10 +244,13 @@ const result = await window.zero.invoke("native-sdk.dialog.showMessage", {
   message: "Delete this item?",
   primaryButton: "Delete",
   secondaryButton: "Cancel",
+  cancelRole: "secondary",
 });
 ```
 
 Each promise resolves when its dialog closes; the app keeps running meanwhile. `openFile` gives an array of paths and `saveFile` a path, or `null` when cancelled; `showMessage` gives `"primary"`, `"secondary"`, `"tertiary"`, or `"dismissed"` when closed without a button.
+
+Set `cancelRole` to a labelled `"secondary"` or `"tertiary"` button to have Escape and dialog dismissal resolve to that role across desktop hosts. Zig uses `cancel_role`.
 
 From Zig, use `runtime.requestOpenDialog`, `requestSaveDialog` or `requestMessageDialog` with a `DialogCompletion`: the answer arrives in `on_result` on a later dispatch. The older `runtime.showOpenDialog` family blocks the event dispatch until the dialog closes; do not use it in new code.
 

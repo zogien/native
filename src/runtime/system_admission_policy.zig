@@ -114,6 +114,7 @@ pub fn message(policy: ?Policy, options: platform.MessageDialogOptions) !void {
     const kinds = [_]Field{ .dialog_title, .dialog_message, .dialog_message, .required_button, .optional_button, .optional_button };
     for (values, kinds, 0..) |value, kind, i| put(&bytes, 32 + i * 4, field(compiled, kind, value));
     try plan(compiled, &bytes).admit();
+    try reference.validateMessageCancelRole(options);
 }
 pub fn notification(policy: ?Policy, options: platform.NotificationOptions) !void {
     const compiled = policy orelse return reference.validateNotificationOptions(options);
