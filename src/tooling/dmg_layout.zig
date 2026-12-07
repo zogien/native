@@ -10,32 +10,14 @@ pub fn write(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, dmg: ma
     defer scratch.deinit();
     const arena = scratch.allocator();
     const picture = try alias.background(arena, root, background);
-    const bytes = try encode(arena, dmg, app, picture, displayHeight());
+    const bytes = try encode(arena, dmg, app, picture);
     try root.writeFile(io, .{ .sub_path = ".DS_Store", .data = bytes });
 }
 
-// Finder serializes the complete window frame in bottom-up screen points.
-// Ask CoreGraphics for the primary display when available. A worker without
-// a display can still save the frame with a 100-point margin in Finder's
-// native coordinates. Loading the framework here keeps cross-built CLIs
-// independent of a macOS SDK on their build host.
-fn displayHeight() ?u32 {
-    if (@import("builtin").os.tag != .macos) return null;
-    var cg = std.DynLib.open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics") catch return null;
-    defer cg.close();
-    const Rect = extern struct { x: f64, y: f64, width: f64, height: f64 };
-    const primary = cg.lookup(*const fn () callconv(.c) u32, "CGMainDisplayID") orelse return null;
-    const bounds = cg.lookup(*const fn (u32) callconv(.c) Rect, "CGDisplayBounds") orelse return null;
-    const id = primary();
-    if (id == 0) return null;
-    const h = bounds(id).height;
-    return if (h > 0) @intFromFloat(h) else null;
-}
-
-fn encode(arena: std.mem.Allocator, dmg: manifest.DmgMetadata, app: []const u8, picture: []const u8, display_height: ?u32) ![]const u8 {
+fn encode(arena: std.mem.Allocator, dmg: manifest.DmgMetadata, app: []const u8, picture: []const u8) ![]const u8 {
     const frame_height = @as(u32, dmg.window_height) + 36;
-    const bottom = if (display_height) |h| h -| (100 + frame_height) else 100;
-    const bounds = try std.fmt.allocPrint(arena, "{{{{100, {d}}}, {{{d}, {d}}}}}", .{ bottom, dmg.window_width, frame_height });
+    // Finder constrains this bottom-up frame to the opening desktop.
+    const bounds = try std.fmt.allocPrint(arena, "{{{{100, 100000}}, {{{d}, {d}}}}}", .{ dmg.window_width, frame_height });
     const window = try plist.dictionary(arena, &.{
         .{ .key = "WindowBounds", .value = .{ .string = bounds } },
         .{ .key = "ViewStyle", .value = .{ .string = "icnv" } },

@@ -112,14 +112,14 @@ pub fn check(comptime encode: anytype, dmg: manifest.DmgMetadata, app: []const u
     const arena = scratch.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".DS_Store", .data = try encode(arena, dmg, app, picture, 1080) });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".DS_Store", .data = try encode(arena, dmg, app, picture) });
     const bytes = try tmp.dir.readFileAlloc(std.testing.io, ".DS_Store", arena, .unlimited);
     const saved = try Readback.read(arena, bytes);
     try std.testing.expectEqual(positions.len + 4, saved.records.items.len);
     try std.testing.expectEqualStrings("icnv", try saved.find(".", "icvl"));
     try std.testing.expectEqual(1, uint(try saved.find(".", "vSrn"), 0));
     const window = try Dictionary.init(try saved.find(".", "bwsp"));
-    try window.expect("WindowBounds", .{ .string = try std.fmt.allocPrint(arena, "{{{{100, {d}}}, {{{d}, {d}}}}}", .{ 944 - dmg.window_height, dmg.window_width, dmg.window_height + 36 }) });
+    try window.expect("WindowBounds", .{ .string = try std.fmt.allocPrint(arena, "{{{{100, 100000}}, {{{d}, {d}}}}}", .{ dmg.window_width, @as(u32, dmg.window_height) + 36 }) });
     for ([_][]const u8{ "ShowToolbar", "ShowStatusBar", "ShowPathbar", "ShowSidebar" }) |key| try window.expect(key, .{ .boolean = false });
     const view = try Dictionary.init(try saved.find(".", "icvp"));
     try view.expect("backgroundImageAlias", .{ .data = picture });
