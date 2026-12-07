@@ -2,6 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const default_version = "144.0.6+g5f7e671+chromium-144.0.7559.59";
+// The pinned CEF 144 framework declares LC_BUILD_VERSION minos 12.0.
+pub const macos_minimum_version = "12.0";
 pub const default_prepared_download_url = "https://github.com/vercel-labs/native/releases/download";
 pub const default_official_download_url = "https://cef-builds.spotifycdn.com";
 pub const default_download_url = default_prepared_download_url;

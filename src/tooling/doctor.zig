@@ -254,12 +254,12 @@ fn addTsEditorPackageCheck(buffers: *ReportBuffers, allocator: std.mem.Allocator
 }
 
 fn addManifestCheck(buffers: *ReportBuffers, allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
-    const path = options.manifest_path orelse return;
-    const result = manifest_tool.validateFile(allocator, io, path) catch |err| {
+    const path = options.manifest_path orelse manifest_tool.defaultPath(io) orelse return;
+    const result = manifest_tool.validateFileWithEngine(allocator, io, path, options.web_engine_override) catch |err| {
         return buffers.add("manifest", .missing, "manifest {s} could not be read: {s}", .{ path, @errorName(err) });
     };
-    if (result.ok) {
-        try buffers.add("manifest", .available, "{s}: {s}", .{ path, result.message });
+    if (result.macos_minimum) |minimum| {
+        try buffers.add("manifest", .available, "{s}: {s}, minimum macOS: {f} ({s})", .{ path, result.message, minimum, minimum.source });
     } else {
         try buffers.add("manifest", .missing, "{s}: {s}", .{ path, result.message });
     }
