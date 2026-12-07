@@ -106,7 +106,15 @@ pub fn prepareImage(allocator: std.mem.Allocator, io: std.Io, options: Options) 
         artifact.access(io, relative, .{}) catch continue;
         try targets.append(arena, relative);
     }
+    const target: manifest_tool.PackageFileTarget = .{
+        .platform = .windows,
+        .arch = switch (options.arch) {
+            .x86_64 => .x86_64,
+            .aarch64 => .aarch64,
+        },
+    };
     for (options.metadata.external_bin) |bin| {
+        if (!target.matches(bin.platforms)) continue;
         try targets.append(arena, try std.fs.path.join(arena, &.{ "bin", bin.destination() }));
     }
     for (targets.items) |relative| {

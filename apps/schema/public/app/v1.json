@@ -87,6 +87,7 @@
         "additionalProperties": false,
         "required": ["path"],
         "properties": {
+          "platforms": { "$ref": "#/$defs/packageFilePlatforms" },
           "path": { "type": "string", "minLength": 1, "pattern": "^(?!/)[^:\\\\\\u0000]+$", "description": "Source executable relative to the manifest." },
           "name": { "type": "string", "minLength": 1, "pattern": "^(?!\\.{1,2}$)[^/:\\\\\\u0000-\\u001f]+$", "description": "Installed filename. Defaults to the source basename." },
           "entitlements": { "type": "string", "minLength": 1, "pattern": "^(?!/)[^:\\\\\\u0000]+$", "description": "macOS entitlements plist relative to the manifest." }
@@ -101,6 +102,7 @@
         "additionalProperties": false,
         "required": ["path", "target"],
         "properties": {
+          "platforms": { "$ref": "#/$defs/packageFilePlatforms" },
           "path": { "type": "string", "minLength": 1, "pattern": "^(?!/)[^:\\\\\\u0000]+$", "description": "Source file or directory relative to the manifest." },
           "target": { "type": "string", "minLength": 1, "pattern": "^(?!\\.{1,2}(?:/|$))[^/:\\\\\\u0000-\\u001f]+(?:/(?!\\.{1,2}(?:/|$))[^/:\\\\\\u0000-\\u001f]+)*$", "description": "Destination path within the packaged resource directory." }
         }
@@ -110,6 +112,12 @@
     "installer": { "$ref": "#/$defs/installer" }
   },
   "$defs": {
+    "packageFilePlatforms": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Desktop targets that include this entry. Omit to include it on every target. Each platform must be enabled in the top-level platforms list when declared.",
+      "items": { "enum": ["macos", "windows", "linux", "windows-x86_64", "windows-aarch64", "linux-x86_64", "linux-aarch64"] }
+    },
     "stringArray": {
       "type": "array",
       "uniqueItems": true,

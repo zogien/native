@@ -62,6 +62,7 @@ pub const RawManifest = struct {
 };
 
 pub const ExternalBin = struct {
+    platforms: ?[]const []const u8 = null,
     path: []const u8,
     name: ?[]const u8 = null,
     entitlements: ?[]const u8 = null,
@@ -72,6 +73,7 @@ pub const ExternalBin = struct {
 };
 
 pub const Resource = struct {
+    platforms: ?[]const []const u8 = null,
     path: []const u8,
     target: []const u8,
 };
