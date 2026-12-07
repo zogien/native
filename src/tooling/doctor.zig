@@ -254,7 +254,7 @@ fn addTsEditorPackageCheck(buffers: *ReportBuffers, allocator: std.mem.Allocator
 }
 
 fn addManifestCheck(buffers: *ReportBuffers, allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
-    const path = options.manifest_path orelse manifest_tool.defaultPath(io) orelse return;
+    const path = options.manifest_path orelse return;
     const result = manifest_tool.validateFileWithEngine(allocator, io, path, options.web_engine_override) catch |err| {
         return buffers.add("manifest", .missing, "manifest {s} could not be read: {s}", .{ path, @errorName(err) });
     };

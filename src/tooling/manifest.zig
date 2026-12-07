@@ -1886,17 +1886,18 @@ fn parseShortcutModifiers(values: []const []const u8) !app_manifest.ShortcutModi
     return modifiers;
 }
 
+/// The declared macOS minimum rides on the `macos` entry only. It never
+/// adds an entry: the list is the set of platforms the app targets (empty
+/// means all of them), and other checks, such as shortcut collisions,
+/// depend on exactly that set.
 fn parsePlatformSettings(allocator: std.mem.Allocator, values: []const []const u8, minimum: ?[]const u8) ![]const app_manifest.PlatformSettings {
+    if (values.len == 0) return &.{};
     var platforms: std.ArrayList(app_manifest.PlatformSettings) = .empty;
     errdefer platforms.deinit(allocator);
-    var has_macos = false;
     for (values) |value| {
         const platform = parsePlatform(value);
-        if (platform == .macos) has_macos = true;
         try platforms.append(allocator, .{ .platform = platform, .min_os_version = if (platform == .macos) minimum else null });
     }
-    if (!has_macos and minimum != null)
-        try platforms.append(allocator, .{ .platform = .macos, .min_os_version = minimum });
     return platforms.toOwnedSlice(allocator);
 }
 
@@ -4541,6 +4542,46 @@ test "JSON and ZON minimum OS declarations report the effective deployment targe
                 try std.testing.expectEqualStrings(source, minimum.source);
             } else {
                 try std.testing.expect(std.mem.indexOf(u8, result.message, case.expected) != null);
+            }
+        }
+    }
+}
+
+test "a macOS minimum declaration leaves the targeted platforms and their checks unchanged" {
+    const Case = struct { platforms: ?[]const u8, other_modifier: []const u8, valid: bool };
+    // `primary` resolves to Control on Windows and Linux and to Command on
+    // macOS, so each pair collides only when that platform is targeted.
+    const cases = [_]Case{
+        .{ .platforms = null, .other_modifier = "control", .valid = false },
+        .{ .platforms = "windows", .other_modifier = "command", .valid = true },
+        .{ .platforms = "macos", .other_modifier = "control", .valid = true },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]bool{ true, false }) |json| {
+        const name = if (json) "app.json" else "app.zon";
+        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
+        defer std.testing.allocator.free(path);
+        for (cases) |case| {
+            for ([_]bool{ false, true }) |declared| {
+                var buffer: [512]u8 = undefined;
+                var writer = std.Io.Writer.fixed(&buffer);
+                if (json) {
+                    try writer.writeAll("{\"id\":\"com.example.app\",\"name\":\"demo\",\"version\":\"1.0.0\"");
+                    if (case.platforms) |platform| try writer.print(",\"platforms\":[\"{s}\"]", .{platform});
+                    try writer.print(",\"shortcuts\":[{{\"id\":\"save\",\"key\":\"s\",\"modifiers\":[\"primary\"]}},{{\"id\":\"other\",\"key\":\"s\",\"modifiers\":[\"{s}\"]}}]", .{case.other_modifier});
+                    if (declared) try writer.writeAll(",\"minimum_os_version\":{\"macos\":\"13.0\"}");
+                    try writer.writeByte('}');
+                } else {
+                    try writer.writeAll(".{ .id = \"com.example.app\", .name = \"demo\", .version = \"1.0.0\"");
+                    if (case.platforms) |platform| try writer.print(", .platforms = .{{\"{s}\"}}", .{platform});
+                    try writer.print(", .shortcuts = .{{ .{{ .id = \"save\", .key = \"s\", .modifiers = .{{\"primary\"}} }}, .{{ .id = \"other\", .key = \"s\", .modifiers = .{{\"{s}\"}} }} }}", .{case.other_modifier});
+                    if (declared) try writer.writeAll(", .minimum_os_version = .{ .macos = \"13.0\" }");
+                    try writer.writeAll(" }");
+                }
+                try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = writer.buffered() });
+                const result = try validateFile(std.testing.allocator, std.testing.io, path);
+                try std.testing.expectEqual(case.valid, result.ok);
             }
         }
     }
