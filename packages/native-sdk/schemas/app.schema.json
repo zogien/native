@@ -19,6 +19,13 @@
       "uniqueItems": true,
       "items": { "enum": ["macos", "linux", "windows", "ios", "android", "web"] }
     },
+    "minimum_os_version": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "macos": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*))?$", "description": "Minimum macOS deployment target. Defaults to 11.0 for system and 12.0 for Chromium. May only be raised." }
+      }
+    },
     "permissions": { "$ref": "#/$defs/stringArray" },
     "capabilities": {
       "type": "array",

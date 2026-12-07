@@ -216,7 +216,7 @@ Set `DEVELOPER_DIR` to select a specific Xcode installation, for example `/Appli
 - `Contents/Resources/assets/` -- the app's asset tree, mirrored at its app-relative path so runtime asset paths resolve inside the bundle
 - `Contents/Resources/dist/` -- frontend assets (if configured; replaces the `assets/` mirror)
 
-macOS app bundles declare `LSMinimumSystemVersion` as `11.0`. File associations and URL schemes are emitted as `CFBundleDocumentTypes` and `CFBundleURLTypes` entries in `Contents/Info.plist`.
+macOS app bundles set `LSMinimumSystemVersion` to the effective macOS deployment target from the manifest and web engine. File associations and URL schemes are emitted as `CFBundleDocumentTypes` and `CFBundleURLTypes` entries in `Contents/Info.plist`.
 
 See [Code Signing](/docs/packaging/signing) for signing, notarization, and DMG creation.
 

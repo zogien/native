@@ -1,6 +1,7 @@
 const std = @import("std");
 const junction = @import("junction.zig");
 const ts_core = @import("ts_core.zig");
+const macos_version = @import("macos_version.zig");
 
 /// The SDK's default app icon, rendered from vector source by
 /// `zig build generate-icon` (tools/generate_app_icon.zig). Embedded so
@@ -1397,7 +1398,6 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\;
         \\
         \\pub fn build(b: *std.Build) void {
-        \\    const target = nativeSdkTarget(b);
         \\    // -Doptimize is registered by hand (not the std helper) so the
         \\    // graph can tell "unset" from "explicit": run/dev default to
         \\    // Debug for the edit loop, while `zig build package` wraps its own
@@ -1419,6 +1419,9 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    const package_target = b.option(PackageTarget, "package-target", "Package target: macos, windows, linux") orelse .macos;
         \\    const native_sdk_path = b.option([]const u8, "native-sdk-path", "Path to the Native SDK framework checkout") orelse default_native_sdk_path;
         \\    const package_optimize_name = @tagName(package_optimize);
+        \\    const app_config = appManifestBuildConfig(b);
+        \\    const web_engine = web_engine_override orelse app_config.web_engine;
+        \\    const target = nativeSdkTarget(b, app_config.minimum_os_version, web_engine == .chromium);
         \\    const selected_platform: PlatformOption = switch (platform_option) {
         \\        .auto => if (target.result.os.tag == .macos) .macos else if (target.result.os.tag == .linux) .linux else if (target.result.os.tag == .windows) .windows else .@"null",
         \\        else => platform_option,
@@ -1432,8 +1435,6 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    if (selected_platform == .windows and target.result.os.tag != .windows) {
         \\        @panic("-Dplatform=windows requires a Windows target");
         \\    }
-        \\    const app_config = appManifestBuildConfig(b);
-        \\    const web_engine = web_engine_override orelse app_config.web_engine;
         \\    const cef_dir = cef_dir_override orelse defaultCefDir(selected_platform, app_config.cef_dir);
         \\    const cef_auto_install = cef_auto_install_override orelse app_config.cef_auto_install;
         \\    if (web_engine == .chromium and selected_platform != .macos) {
@@ -1670,7 +1671,8 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    };
         \\}
         \\
-        \\fn nativeSdkTarget(b: *std.Build) std.Build.ResolvedTarget {
+        \\fn nativeSdkTarget(b: *std.Build, minimum_os_version: MinimumOsVersion, chromium: bool) std.Build.ResolvedTarget {
+        \\    const minimum = macosMinimum(minimum_os_version, chromium);
         \\    const target = b.standardTargetOptions(.{});
         \\    if (target.result.os.tag != .macos) return target;
         \\
@@ -1680,10 +1682,13 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\
         \\    var query = target.query;
         \\    query.os_tag = .macos;
-        \\    query.os_version_min = .{ .semver = .{ .major = 11, .minor = 0, .patch = 0 } };
+        \\    query.os_version_min = .{ .semver = minimum };
         \\    return b.resolveTargetQuery(query);
         \\}
         \\
+    );
+    try appendMacosMinimum(&out, allocator);
+    try out.appendSlice(allocator,
         \\fn macosSdkPath(b: *std.Build) ?[]const u8 {
         \\    if (b.graph.environ_map.get("SDKROOT")) |sdkroot| {
         \\        if (sdkroot.len > 0) return sdkroot;
@@ -1809,7 +1814,8 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\fn linkPlatform(b: *std.Build, target: std.Build.ResolvedTarget, app_mod: *std.Build.Module, exe: *std.Build.Step.Compile, platform: PlatformOption, web_engine: WebEngineOption, web_layer: bool, native_sdk_path: []const u8, cef_dir: []const u8, cef_auto_install: bool) void {
         \\    if (platform == .macos) {
         \\        const objc_sdk_include = if (b.sysroot) |sysroot| b.fmt("-I{s}/usr/include", .{sysroot}) else "";
-        \\        const objc_flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC", "-mmacosx-version-min=11.0", "-isysroot", sysroot, objc_sdk_include } else &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC", "-mmacosx-version-min=11.0" };
+        \\        const deployment_flag = macosDeploymentFlag(b, target);
+        \\        const objc_flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC", deployment_flag, "-isysroot", sysroot, objc_sdk_include } else &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC", deployment_flag };
         \\        app_mod.addCSourceFile(.{ .file = nativeSdkPath(b, native_sdk_path, "src/platform/macos/update/controller.m"), .flags = objc_flags });
         \\        switch (web_engine) {
         \\            .system => {
@@ -1829,7 +1835,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\                // bundled libc++/libc headers). A plain -I shadows libc++'s <string.h>/<math.h>
         \\                // wrappers in ObjC++ and surfaces SDK nullability gaps as a diagnostic flood.
         \\                const sdk_include = if (b.sysroot) |sysroot| b.fmt("-isystem{s}/usr/include", .{sysroot}) else "";
-        \\                const flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC++", "-std=c++17", "-stdlib=libc++", "-mmacosx-version-min=11.0", "-isysroot", sysroot, sdk_include, include_arg, define_arg } else &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC++", "-std=c++17", "-stdlib=libc++", "-mmacosx-version-min=11.0", include_arg, define_arg };
+        \\                const flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC++", "-std=c++17", "-stdlib=libc++", deployment_flag, "-isysroot", sysroot, sdk_include, include_arg, define_arg } else &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC++", "-std=c++17", "-stdlib=libc++", deployment_flag, include_arg, define_arg };
         \\                app_mod.addCSourceFile(.{ .file = nativeSdkPath(b, native_sdk_path, "src/platform/macos/cef_host.mm"), .flags = flags });
         \\                app_mod.addObjectFile(b.path(b.fmt("{s}/libcef_dll_wrapper/libcef_dll_wrapper.a", .{cef_dir})));
         \\                app_mod.addFrameworkPath(b.path(b.fmt("{s}/Release", .{cef_dir})));
@@ -2088,6 +2094,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\/// layer kept — over-inclusion is a size cost, wrong exclusion is a
         \\/// broken app.
         \\const AppManifestBuildConfig = struct {
+        \\    minimum_os_version: MinimumOsVersion = .{},
         \\    web_engine: WebEngineOption = .system,
         \\    cef_dir: []const u8 = "third_party/cef/macos",
         \\    cef_auto_install: bool = false,
@@ -2112,6 +2119,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    capabilities: []const []const u8 = &.{},
         \\    permissions: []const []const u8 = &.{},
         \\    dock_visible: bool = true,
+        \\    minimum_os_version: MinimumOsVersion = .{},
         \\    web_engine: []const u8 = "system",
         \\    webview_layer: []const u8 = "auto",
         \\    cef: struct {
@@ -2147,6 +2155,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    @setEvalBranchQuota(4000);
         \\    const raw = std.json.parseFromSliceLeaky(InferenceManifest, b.allocator, source, .{ .ignore_unknown_fields = true }) catch return fallback;
         \\    var config: AppManifestBuildConfig = .{
+        \\        .minimum_os_version = raw.minimum_os_version,
         \\        .web_engine = parseWebEngine(raw.web_engine) orelse .system,
         \\        .cef_dir = raw.cef.dir,
         \\        .cef_auto_install = raw.cef.auto_install,
@@ -4227,6 +4236,36 @@ test "template strings are non-empty" {
     try std.testing.expect(runnerZig().len > 0);
 }
 
+test "frontend build.zig stays standalone and resolves the macOS minimum with the SDK's floors" {
+    const names = try TemplateNames.init(std.testing.allocator, "app");
+    defer names.deinit(std.testing.allocator);
+    const build_zig = try buildZig(std.testing.allocator, names, "E:/sdk", .vite);
+    defer std.testing.allocator.free(build_zig);
+
+    // No package dependency: the SDK is reached through -Dnative-sdk-path.
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "@import(\"native_sdk\")") == null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "const default_native_sdk_path =\"E:/sdk\";") != null);
+
+    var expected: [128]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, try std.fmt.bufPrint(&expected, "const sdk_macos_floor = \"{s}\";", .{macos_version.sdk_floor})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, try std.fmt.bufPrint(&expected, "const chromium_macos_floor = \"{s}\";", .{macos_version.chromium_floor})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, macos_version.message(error.BelowChromiumFloor)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "@sdk_floor@") == null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "@invalid@") == null);
+
+    // Every deployment setting follows the resolved target.
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "nativeSdkTarget(b, app_config.minimum_os_version, web_engine == .chromium)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "query.os_version_min = .{ .semver = minimum };") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "-mmacosx-version-min=11.0") == null);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, build_zig, ", deployment_flag"));
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, ".minimum_os_version = raw.minimum_os_version,") != null);
+
+    // The generated build.zig.zon keeps no dependencies.
+    const build_zon = try buildZon(std.testing.allocator, names);
+    defer std.testing.allocator.free(build_zon);
+    try std.testing.expect(std.mem.indexOf(u8, build_zon, ".dependencies = .{},") != null);
+}
+
 test "template names are sanitized for generated metadata" {
     const names = try TemplateNames.init(std.testing.allocator, "My Cool_App!");
     defer names.deinit(std.testing.allocator);
@@ -4961,6 +5000,83 @@ test "nativeDependencyPath survives every allocation-failure point of the `.` fa
     defer std.testing.allocator.free(destination_real);
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, expectSameDirDependencyDot, .{ io, destination, destination_real });
+}
+
+/// The frontend template's build.zig reaches the SDK only through
+/// `-Dnative-sdk-path`, never as a build.zig.zon dependency (a path
+/// dependency must be relative, and on Windows an app on another volume
+/// than the SDK has none). So it carries its own copy of the macOS
+/// minimum rules in `macos_version.resolve`, with the SDK's floors and
+/// messages as of generation; `native validate` and packaging apply the
+/// same rules with the SDK's current values.
+fn appendMacosMinimum(out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    const template =
+        \\
+        \\/// `minimum_os_version` in app.json. Only `macos` is configurable;
+        \\/// `native validate` explains the other keys.
+        \\const MinimumOsVersion = struct {
+        \\    macos: ?[]const u8 = null,
+        \\    windows: ?[]const u8 = null,
+        \\    linux: ?[]const u8 = null,
+        \\    ios: ?[]const u8 = null,
+        \\    android: ?[]const u8 = null,
+        \\};
+        \\
+        \\/// The Native SDK's macOS floors when this app was created: the
+        \\/// system engine's, and the Chromium engine's (its CEF framework).
+        \\const sdk_macos_floor = @sdk_floor@;
+        \\const chromium_macos_floor = @chromium_floor@;
+        \\
+        \\/// The macOS deployment target: the declared `minimum_os_version.macos`,
+        \\/// or the engine's floor. A declaration below the floor is an error.
+        \\fn macosMinimum(settings: MinimumOsVersion, chromium: bool) std.SemanticVersion {
+        \\    if (settings.windows != null) @panic(@windows@);
+        \\    if (settings.linux != null) @panic(@linux@);
+        \\    if (settings.ios != null) @panic(@ios@);
+        \\    if (settings.android != null) @panic(@android@);
+        \\    const floor = if (chromium) chromium_macos_floor else sdk_macos_floor;
+        \\    const text = settings.macos orelse floor;
+        \\    const version = std.Target.Query.parseVersion(text) catch @panic(@invalid@);
+        \\    var parts = std.mem.splitScalar(u8, text, '.');
+        \\    while (parts.next()) |part| {
+        \\        if (part.len == 0 or (part.len > 1 and part[0] == '0')) @panic(@invalid@);
+        \\        for (part) |c| if (!std.ascii.isDigit(c)) @panic(@invalid@);
+        \\    }
+        \\    if (version.major > 65535 or version.minor > 255 or version.patch > 255) @panic(@invalid@);
+        \\    if (version.order(std.Target.Query.parseVersion(floor) catch unreachable) == .lt)
+        \\        @panic(if (chromium) @below_chromium@ else @below_sdk@);
+        \\    return version;
+        \\}
+        \\
+        \\fn macosDeploymentFlag(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
+        \\    return b.fmt("-mmacosx-version-min={f}", .{target.result.os.version_range.semver.min});
+        \\}
+        \\
+        \\
+    ;
+    const Replacement = struct { token: []const u8, value: []const u8 };
+    const replacements = [_]Replacement{
+        .{ .token = "@sdk_floor@", .value = macos_version.sdk_floor },
+        .{ .token = "@chromium_floor@", .value = macos_version.chromium_floor },
+        .{ .token = "@windows@", .value = macos_version.message(error.WindowsMinimum) },
+        .{ .token = "@linux@", .value = macos_version.message(error.LinuxMinimum) },
+        .{ .token = "@ios@", .value = macos_version.message(error.IosMinimum) },
+        .{ .token = "@android@", .value = macos_version.message(error.AndroidMinimum) },
+        .{ .token = "@invalid@", .value = macos_version.message(error.InvalidVersion) },
+        .{ .token = "@below_sdk@", .value = macos_version.message(error.BelowSdkFloor) },
+        .{ .token = "@below_chromium@", .value = macos_version.message(error.BelowChromiumFloor) },
+    };
+    var generated: []u8 = try allocator.dupe(u8, template);
+    defer allocator.free(generated);
+    for (replacements) |replacement| {
+        var quoted: std.ArrayList(u8) = .empty;
+        defer quoted.deinit(allocator);
+        try appendZigString(&quoted, allocator, replacement.value);
+        const next = try std.mem.replaceOwned(u8, allocator, generated, replacement.token, quoted.items);
+        allocator.free(generated);
+        generated = next;
+    }
+    try out.appendSlice(allocator, generated);
 }
 
 fn appendZigString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: []const u8) !void {
