@@ -1,4 +1,9 @@
 const std = @import("std");
+const entitlement_keys = @import("entitlement_keys.zig");
+
+test {
+    _ = entitlement_keys;
+}
 
 /// The outcome of one signing-pipeline tool run. `message` is always
 /// allocated (the tool's own stdout+stderr for failures — codesign says
@@ -194,6 +199,48 @@ fn notarizationAccepted(allocator: std.mem.Allocator, output: []const u8) bool {
 fn failedStep(allocator: std.mem.Allocator, step: []const u8, result: SignResult) !SignResult {
     defer allocator.free(result.message);
     return .{ .ok = false, .message = try std.fmt.allocPrint(allocator, "{s} failed:\n{s}", .{ step, result.message }) };
+}
+
+// For display, codesign defaults to a single architecture. Re-signing
+// replaces every slice, so report the union of the original keys once.
+pub fn warnIfDroppingEntitlements(allocator: std.mem.Allocator, io: std.Io, target: CodesignArgs) void {
+    if (target.entitlements != null) return;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    const archs = displayOutput(temp, io, &.{ "/usr/bin/lipo", "-archs", target.app_path }) orelse return;
+    var slices = std.mem.tokenizeAny(u8, archs, " \t\r\n");
+    var keys: std.StringArrayHashMapUnmanaged(void) = .empty;
+    while (slices.next()) |arch| {
+        const xml = displayOutput(temp, io, &.{ "codesign", "-d", "--architecture", arch, "--entitlements", "-", "--xml", target.app_path }) orelse continue;
+        const names = entitlement_keys.parse(temp, xml) catch continue;
+        for (names) |name| keys.put(temp, name, {}) catch return;
+    }
+    const lost = droppedEntitlements(target.entitlements, keys.keys()) orelse return;
+    const list = std.mem.join(temp, ", ", lost) catch return;
+    std.debug.print("warning: re-signing external_bin '{s}' will drop entitlements: {s}. To keep them, add \"entitlements\": \"<plist path>\" to this external_bin entry.\n", .{ std.fs.path.basename(target.app_path), list });
+}
+
+fn droppedEntitlements(declared: ?[]const u8, original: []const []const u8) ?[]const []const u8 {
+    return if (declared == null and original.len != 0) original else null;
+}
+
+/// Keep stdout separate: codesign describes the file on stderr even on success.
+fn displayOutput(arena: std.mem.Allocator, io: std.Io, argv: []const []const u8) ?[]const u8 {
+    const result = std.process.run(arena, io, .{
+        .argv = argv,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    }) catch return null;
+    return if (result.term == .exited and result.term.exited == 0) result.stdout else null;
+}
+
+test "warn only for undeclared entitlements with original keys" {
+    const keys = &[_][]const u8{"com.apple.security.cs.allow-jit"};
+    try std.testing.expectEqualStrings(keys[0], droppedEntitlements(null, keys).?[0]);
+    try std.testing.expect(droppedEntitlements(null, &.{}) == null);
+    try std.testing.expect(droppedEntitlements("tool.plist", keys) == null);
+    try std.testing.expect(droppedEntitlements("tool.plist", &.{}) == null);
 }
 
 pub fn runSign(allocator: std.mem.Allocator, io: std.Io, args: CodesignArgs) !SignResult {

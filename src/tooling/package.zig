@@ -2328,6 +2328,10 @@ fn runSigning(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options
         std.debug.print("error: xattr -cr failed for {s}\n", .{options.output_path});
         return error.SigningFailed;
     }
+    // macosSigningPlan places the external binaries first, in manifest order.
+    for (plan[0..options.metadata.external_bin.len]) |target| {
+        codesign.warnIfDroppingEntitlements(allocator, io, target);
+    }
     for (plan) |target| {
         const result = try codesign.runSign(allocator, io, target);
         defer allocator.free(result.message);
