@@ -68,6 +68,8 @@ try embedded.stop();
 
 ## How it works
 
+On macOS the SDK app delegates also report `app_reopened`. An embedder that owns the app delegate can forward the original `hasVisibleWindows` argument in `.{ .app_reopened = .{ .has_visible_windows = visible } }` via `runtime.dispatchPlatformEvent`.
+
 `EmbeddedApp` wraps a `Runtime` and an `App`. Each method dispatches a platform event via `runtime.dispatchPlatformEvent`, giving you full control over the event loop while still using Native SDK's runtime, bridge, and window management.
 
 ## Mobile examples

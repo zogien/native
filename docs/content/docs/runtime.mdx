@@ -151,6 +151,8 @@ The runtime dispatches `LifecycleEvent` values through your `event_fn`:
 - **`frame`** -- a frame has been requested (for animations or state updates)
 - **`stop`** -- the app is shutting down
 
+On macOS, each Dock or Finder reopen delivers `Event.app_reopened` to `event_fn`. Its `has_visible_windows` flag describes visibility before the reopen. The callback runs after the host re-shows any policy-hidden windows. TypeScript cores can receive the same flag through `reopenMsg`.
+
 Native file drops dispatch `Event.files_dropped` to `event_fn`; `UiApp` maps them through `Options.on_drop`, and TypeScript cores export `dropMsg(drop: FileDropEvent)` (see [Native UI: File drops](/docs/native-ui#file-drops)). Apps with WebView content also receive `app:activate`, `app:deactivate`, and `drop:files` on each trusted `window.zero` instance:
 
 ```ts
