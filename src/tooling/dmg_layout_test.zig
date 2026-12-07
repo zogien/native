@@ -124,6 +124,9 @@ pub fn check(comptime encode: anytype, dmg: manifest.DmgMetadata, app: []const u
     const view = try Dictionary.init(try saved.find(".", "icvp"));
     try view.expect("backgroundImageAlias", .{ .data = picture });
     try view.expect("backgroundType", .{ .integer = 2 });
+    for ([_][]const u8{ "backgroundColorRed", "backgroundColorGreen", "backgroundColorBlue" }) |key| {
+        try view.expect(key, .{ .real = 1 });
+    }
     try view.expect("iconSize", .{ .real = @floatFromInt(dmg.icon_size) });
     try view.expect("textSize", .{ .real = 13 });
     try view.expect("labelOnBottom", .{ .boolean = true });

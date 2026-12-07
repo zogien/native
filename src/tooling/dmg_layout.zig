@@ -50,6 +50,10 @@ fn encode(arena: std.mem.Allocator, dmg: manifest.DmgMetadata, app: []const u8, 
     const view = try plist.dictionary(arena, &.{
         .{ .key = "viewOptionsVersion", .value = .{ .integer = 1 } },
         .{ .key = "backgroundType", .value = .{ .integer = 2 } },
+        // Finder validates all three color components even for a picture background.
+        .{ .key = "backgroundColorRed", .value = .{ .real = 1 } },
+        .{ .key = "backgroundColorGreen", .value = .{ .real = 1 } },
+        .{ .key = "backgroundColorBlue", .value = .{ .real = 1 } },
         .{ .key = "backgroundImageAlias", .value = .{ .data = picture } },
         .{ .key = "arrangeBy", .value = .{ .string = "none" } },
         .{ .key = "iconSize", .value = .{ .real = @floatFromInt(dmg.icon_size) } },
