@@ -47,9 +47,6 @@ const SigningMode = enum {
     identity,
 };
 
-pub const MacosVersionSettings = @import("src/tooling/macos_version.zig").Settings;
-pub const nativeSdkTarget = @import("build/app.zig").nativeSdkTarget;
-pub const macosDeploymentFlag = @import("build/app.zig").macosDeploymentFlag;
 pub const AppOptions = @import("build/app.zig").AppOptions;
 pub const addApp = @import("build/app.zig").addApp;
 pub const AppArtifacts = @import("build/app.zig").AppArtifacts;

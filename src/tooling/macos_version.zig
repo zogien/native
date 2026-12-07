@@ -2,6 +2,7 @@ const std = @import("std");
 const cef = @import("cef.zig");
 
 pub const sdk_floor = "11.0";
+pub const chromium_floor = cef.macos_minimum_version;
 
 pub const Settings = struct {
     macos: ?[]const u8 = null,
@@ -25,7 +26,7 @@ pub fn message(err: Error) []const u8 {
     return switch (err) {
         error.InvalidVersion => "minimum_os_version.macos must be a numeric major.minor or major.minor.patch version representable in Mach-O",
         error.BelowSdkFloor => "the SDK requires macOS " ++ sdk_floor ++ " or later",
-        error.BelowChromiumFloor => "the Chromium engine requires macOS " ++ cef.macos_minimum_version ++ " or later",
+        error.BelowChromiumFloor => "the Chromium engine requires macOS " ++ chromium_floor ++ " or later",
         error.WindowsMinimum => "minimum_os_version.windows is unsupported. Use installer.webview2_min_version for the WebView2 runtime",
         error.LinuxMinimum => "minimum_os_version.linux is unsupported. Build on the oldest target Linux distribution",
         error.IosMinimum => "minimum_os_version.ios is not supported yet",
@@ -45,7 +46,7 @@ pub const Resolved = struct {
 };
 
 pub fn resolve(declared: ?[]const u8, chromium: bool) Error!Resolved {
-    const floor = if (chromium) cef.macos_minimum_version else sdk_floor;
+    const floor = if (chromium) chromium_floor else sdk_floor;
     const text = declared orelse floor;
     const version = std.Target.Query.parseVersion(text) catch return error.InvalidVersion;
     var parts = std.mem.splitScalar(u8, text, '.');

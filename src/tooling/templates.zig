@@ -1,6 +1,7 @@
 const std = @import("std");
 const junction = @import("junction.zig");
 const ts_core = @import("ts_core.zig");
+const macos_version = @import("macos_version.zig");
 
 /// The SDK's default app icon, rendered from vector source by
 /// `zig build generate-icon` (tools/generate_app_icon.zig). Embedded so
@@ -126,19 +127,15 @@ pub fn writeDefaultApp(allocator: std.mem.Allocator, io: std.Io, destination: []
         return writeNativeApp(allocator, io, app_dir, names, dependency_path);
     }
 
-    const framework_real = try cwd.realPathFileAlloc(io, options.framework_path, allocator);
-    defer allocator.free(framework_real);
-    const dependency_path = try nativeDependencyPath(allocator, io, destination, framework_real);
-    defer allocator.free(dependency_path);
-    const build_zig = try buildZig(allocator, names, dependency_path, options.frontend);
+    const build_zig = try buildZig(allocator, names, framework_path, options.frontend);
     defer allocator.free(build_zig);
-    const build_zon = try nativeBuildZon(allocator, names, dependency_path, true);
+    const build_zon = try buildZon(allocator, names);
     defer allocator.free(build_zon);
     const main_zig = try mainZig(allocator, names, options.frontend);
     defer allocator.free(main_zig);
     const app_json = try appJson(allocator, names, options.frontend);
     defer allocator.free(app_json);
-    const readme_md = try readme(allocator, names, dependency_path, options.frontend);
+    const readme_md = try readme(allocator, names, framework_path, options.frontend);
     defer allocator.free(readme_md);
     const ci_yaml = try frontendCiYaml(allocator, names);
     defer allocator.free(ci_yaml);
@@ -220,7 +217,7 @@ fn writeTsAppSlim(allocator: std.mem.Allocator, io: std.Io, app_dir: std.Io.Dir,
 fn writeTsApp(allocator: std.mem.Allocator, io: std.Io, app_dir: std.Io.Dir, names: TemplateNames, framework_path: []const u8, destination: []const u8, sdk_source: []const u8) !void {
     const build_zig = try nativeBuildZig(allocator, names);
     defer allocator.free(build_zig);
-    const build_zon = try nativeBuildZon(allocator, names, framework_path, false);
+    const build_zon = try nativeBuildZon(allocator, names, framework_path);
     defer allocator.free(build_zon);
     const app_json = try nativeAppJson(allocator, names);
     defer allocator.free(app_json);
@@ -559,7 +556,7 @@ fn writeNativeApp(allocator: std.mem.Allocator, io: std.Io, app_dir: std.Io.Dir,
 
     const build_zig = try nativeBuildZig(allocator, names);
     defer allocator.free(build_zig);
-    const build_zon = try nativeBuildZon(allocator, names, framework_path, false);
+    const build_zon = try nativeBuildZon(allocator, names, framework_path);
     defer allocator.free(build_zon);
     const main_zig = try nativeMainZig(allocator, names);
     defer allocator.free(main_zig);
@@ -605,7 +602,7 @@ fn nativeBuildZig(allocator: std.mem.Allocator, names: TemplateNames) ![]const u
     return out.toOwnedSlice(allocator);
 }
 
-fn nativeBuildZon(allocator: std.mem.Allocator, names: TemplateNames, framework_path: []const u8, frontend: bool) ![]const u8 {
+fn nativeBuildZon(allocator: std.mem.Allocator, names: TemplateNames, framework_path: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator,
@@ -630,11 +627,7 @@ fn nativeBuildZon(allocator: std.mem.Allocator, names: TemplateNames, framework_
     try appendZigString(&out, allocator, framework_path);
     try out.appendSlice(allocator,
         \\ } },
-        \\    .paths = .{ "build.zig", "build.zig.zon", "src", "assets",
-    );
-    if (frontend) try out.appendSlice(allocator, " \"frontend\",");
-    try out.appendSlice(allocator,
-        \\ "app.json", "README.md" },
+        \\    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "app.json", "README.md" },
         \\}
         \\
     );
@@ -1314,9 +1307,8 @@ fn frontendCiYaml(allocator: std.mem.Allocator, names: TemplateNames) ![]const u
         \\      - name: Fetch native-sdk
         \\        run: |
         \\          if [ ! -f "$NATIVE_SDK_PATH/build.zig" ]; then
-        \\            git clone --depth 1 https://github.com/zogien/native.git "$NATIVE_SDK_PATH"
+        \\            git clone --depth 1 https://github.com/vercel-labs/native.git "$NATIVE_SDK_PATH"
         \\          fi
-        \\          zig fetch --save=native_sdk "$NATIVE_SDK_PATH"
         \\      - run: zig build test -Dplatform=null -Dnative-sdk-path="$NATIVE_SDK_PATH"
         \\
     );
@@ -1364,7 +1356,6 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
 
     try out.appendSlice(allocator,
         \\const std = @import("std");
-        \\const sdk_build = @import("native_sdk");
         \\
         \\const PlatformOption = enum {
         \\    auto,
@@ -1430,7 +1421,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    const package_optimize_name = @tagName(package_optimize);
         \\    const app_config = appManifestBuildConfig(b);
         \\    const web_engine = web_engine_override orelse app_config.web_engine;
-        \\    const target = sdk_build.nativeSdkTarget(b, app_config.minimum_os_version, web_engine == .chromium);
+        \\    const target = nativeSdkTarget(b, app_config.minimum_os_version, web_engine == .chromium);
         \\    const selected_platform: PlatformOption = switch (platform_option) {
         \\        .auto => if (target.result.os.tag == .macos) .macos else if (target.result.os.tag == .linux) .linux else if (target.result.os.tag == .windows) .windows else .@"null",
         \\        else => platform_option,
@@ -1680,6 +1671,42 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    };
         \\}
         \\
+        \\fn nativeSdkTarget(b: *std.Build, minimum_os_version: MinimumOsVersion, chromium: bool) std.Build.ResolvedTarget {
+        \\    const minimum = macosMinimum(minimum_os_version, chromium);
+        \\    const target = b.standardTargetOptions(.{});
+        \\    if (target.result.os.tag != .macos) return target;
+        \\
+        \\    if (b.sysroot == null) {
+        \\        b.sysroot = macosSdkPath(b) orelse b.sysroot;
+        \\    }
+        \\
+        \\    var query = target.query;
+        \\    query.os_tag = .macos;
+        \\    query.os_version_min = .{ .semver = minimum };
+        \\    return b.resolveTargetQuery(query);
+        \\}
+        \\
+    );
+    try appendMacosMinimum(&out, allocator);
+    try out.appendSlice(allocator,
+        \\fn macosSdkPath(b: *std.Build) ?[]const u8 {
+        \\    if (b.graph.environ_map.get("SDKROOT")) |sdkroot| {
+        \\        if (sdkroot.len > 0) return sdkroot;
+        \\    }
+        \\
+        \\    const result = std.process.run(b.allocator, b.graph.io, .{
+        \\        .argv = &.{ "xcrun", "--sdk", "macosx", "--show-sdk-path" },
+        \\        .stdout_limit = .limited(4096),
+        \\        .stderr_limit = .limited(4096),
+        \\    }) catch return null;
+        \\    defer b.allocator.free(result.stderr);
+        \\    if (result.term != .exited or result.term.exited != 0) {
+        \\        b.allocator.free(result.stdout);
+        \\        return null;
+        \\    }
+        \\    return std.mem.trimEnd(u8, result.stdout, "\r\n");
+        \\}
+        \\
         \\fn localModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, path: []const u8) *std.Build.Module {
         \\    return b.createModule(.{
         \\        .root_source_file = b.path(path),
@@ -1787,7 +1814,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\fn linkPlatform(b: *std.Build, target: std.Build.ResolvedTarget, app_mod: *std.Build.Module, exe: *std.Build.Step.Compile, platform: PlatformOption, web_engine: WebEngineOption, web_layer: bool, native_sdk_path: []const u8, cef_dir: []const u8, cef_auto_install: bool) void {
         \\    if (platform == .macos) {
         \\        const objc_sdk_include = if (b.sysroot) |sysroot| b.fmt("-I{s}/usr/include", .{sysroot}) else "";
-        \\        const deployment_flag = sdk_build.macosDeploymentFlag(b, target);
+        \\        const deployment_flag = macosDeploymentFlag(b, target);
         \\        const objc_flags: []const []const u8 = if (b.sysroot) |sysroot| &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC", deployment_flag, "-isysroot", sysroot, objc_sdk_include } else &.{ "-fobjc-arc", "-fno-sanitize=builtin", "-ObjC", deployment_flag };
         \\        app_mod.addCSourceFile(.{ .file = nativeSdkPath(b, native_sdk_path, "src/platform/macos/update/controller.m"), .flags = objc_flags });
         \\        switch (web_engine) {
@@ -2067,7 +2094,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\/// layer kept — over-inclusion is a size cost, wrong exclusion is a
         \\/// broken app.
         \\const AppManifestBuildConfig = struct {
-        \\    minimum_os_version: sdk_build.MacosVersionSettings = .{},
+        \\    minimum_os_version: MinimumOsVersion = .{},
         \\    web_engine: WebEngineOption = .system,
         \\    cef_dir: []const u8 = "third_party/cef/macos",
         \\    cef_auto_install: bool = false,
@@ -2092,7 +2119,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    capabilities: []const []const u8 = &.{},
         \\    permissions: []const []const u8 = &.{},
         \\    dock_visible: bool = true,
-        \\    minimum_os_version: sdk_build.MacosVersionSettings = .{},
+        \\    minimum_os_version: MinimumOsVersion = .{},
         \\    web_engine: []const u8 = "system",
         \\    webview_layer: []const u8 = "auto",
         \\    cef: struct {
@@ -2252,6 +2279,33 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    if (std.mem.eql(u8, value, "include")) return .include;
         \\    if (std.mem.eql(u8, value, "exclude")) return .exclude;
         \\    return null;
+        \\}
+        \\
+    );
+    return out.toOwnedSlice(allocator);
+}
+
+fn buildZon(allocator: std.mem.Allocator, names: TemplateNames) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator,
+        \\.{
+        \\    .name = .
+    );
+    try out.appendSlice(allocator, names.module_name);
+    try out.appendSlice(allocator,
+        \\,
+        \\    .fingerprint = 0x
+    );
+    var fingerprint_buffer: [16]u8 = undefined;
+    const fingerprint = try std.fmt.bufPrint(&fingerprint_buffer, "{x}", .{fingerprintForName(names.module_name)});
+    try out.appendSlice(allocator, fingerprint);
+    try out.appendSlice(allocator,
+        \\,
+        \\    .version = "0.1.0",
+        \\    .minimum_zig_version = "0.16.0",
+        \\    .dependencies = .{},
+        \\    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "frontend", "app.json", "README.md" },
         \\}
         \\
     );
@@ -4106,7 +4160,7 @@ fn readme(allocator: std.mem.Allocator, names: TemplateNames, framework_path: []
         \\
         \\```
         \\
-        \\If you move the SDK, update `.dependencies.native_sdk.path` in `build.zig.zon` and pass `-Dnative-sdk-path=/path/to/native-sdk`.
+        \\Override it with `-Dnative-sdk-path=/path/to/native-sdk` if you move this app.
         \\
         \\## Commands
         \\
@@ -4180,6 +4234,36 @@ test "template strings are non-empty" {
     try std.testing.expect(build_zig.len > 0);
     try std.testing.expect(main_zig.len > 0);
     try std.testing.expect(runnerZig().len > 0);
+}
+
+test "frontend build.zig stays standalone and resolves the macOS minimum with the SDK's floors" {
+    const names = try TemplateNames.init(std.testing.allocator, "app");
+    defer names.deinit(std.testing.allocator);
+    const build_zig = try buildZig(std.testing.allocator, names, "E:/sdk", .vite);
+    defer std.testing.allocator.free(build_zig);
+
+    // No package dependency: the SDK is reached through -Dnative-sdk-path.
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "@import(\"native_sdk\")") == null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "const default_native_sdk_path =\"E:/sdk\";") != null);
+
+    var expected: [128]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, try std.fmt.bufPrint(&expected, "const sdk_macos_floor = \"{s}\";", .{macos_version.sdk_floor})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, try std.fmt.bufPrint(&expected, "const chromium_macos_floor = \"{s}\";", .{macos_version.chromium_floor})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, macos_version.message(error.BelowChromiumFloor)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "@sdk_floor@") == null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "@invalid@") == null);
+
+    // Every deployment setting follows the resolved target.
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "nativeSdkTarget(b, app_config.minimum_os_version, web_engine == .chromium)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "query.os_version_min = .{ .semver = minimum };") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "-mmacosx-version-min=11.0") == null);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, build_zig, ", deployment_flag"));
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, ".minimum_os_version = raw.minimum_os_version,") != null);
+
+    // The generated build.zig.zon keeps no dependencies.
+    const build_zon = try buildZon(std.testing.allocator, names);
+    defer std.testing.allocator.free(build_zon);
+    try std.testing.expect(std.mem.indexOf(u8, build_zon, ".dependencies = .{},") != null);
 }
 
 test "template names are sanitized for generated metadata" {
@@ -4916,6 +5000,83 @@ test "nativeDependencyPath survives every allocation-failure point of the `.` fa
     defer std.testing.allocator.free(destination_real);
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, expectSameDirDependencyDot, .{ io, destination, destination_real });
+}
+
+/// The frontend template's build.zig reaches the SDK only through
+/// `-Dnative-sdk-path`, never as a build.zig.zon dependency (a path
+/// dependency must be relative, and on Windows an app on another volume
+/// than the SDK has none). So it carries its own copy of the macOS
+/// minimum rules in `macos_version.resolve`, with the SDK's floors and
+/// messages as of generation; `native validate` and packaging apply the
+/// same rules with the SDK's current values.
+fn appendMacosMinimum(out: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+    const template =
+        \\
+        \\/// `minimum_os_version` in app.json. Only `macos` is configurable;
+        \\/// `native validate` explains the other keys.
+        \\const MinimumOsVersion = struct {
+        \\    macos: ?[]const u8 = null,
+        \\    windows: ?[]const u8 = null,
+        \\    linux: ?[]const u8 = null,
+        \\    ios: ?[]const u8 = null,
+        \\    android: ?[]const u8 = null,
+        \\};
+        \\
+        \\/// The Native SDK's macOS floors when this app was created: the
+        \\/// system engine's, and the Chromium engine's (its CEF framework).
+        \\const sdk_macos_floor = @sdk_floor@;
+        \\const chromium_macos_floor = @chromium_floor@;
+        \\
+        \\/// The macOS deployment target: the declared `minimum_os_version.macos`,
+        \\/// or the engine's floor. A declaration below the floor is an error.
+        \\fn macosMinimum(settings: MinimumOsVersion, chromium: bool) std.SemanticVersion {
+        \\    if (settings.windows != null) @panic(@windows@);
+        \\    if (settings.linux != null) @panic(@linux@);
+        \\    if (settings.ios != null) @panic(@ios@);
+        \\    if (settings.android != null) @panic(@android@);
+        \\    const floor = if (chromium) chromium_macos_floor else sdk_macos_floor;
+        \\    const text = settings.macos orelse floor;
+        \\    const version = std.Target.Query.parseVersion(text) catch @panic(@invalid@);
+        \\    var parts = std.mem.splitScalar(u8, text, '.');
+        \\    while (parts.next()) |part| {
+        \\        if (part.len == 0 or (part.len > 1 and part[0] == '0')) @panic(@invalid@);
+        \\        for (part) |c| if (!std.ascii.isDigit(c)) @panic(@invalid@);
+        \\    }
+        \\    if (version.major > 65535 or version.minor > 255 or version.patch > 255) @panic(@invalid@);
+        \\    if (version.order(std.Target.Query.parseVersion(floor) catch unreachable) == .lt)
+        \\        @panic(if (chromium) @below_chromium@ else @below_sdk@);
+        \\    return version;
+        \\}
+        \\
+        \\fn macosDeploymentFlag(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
+        \\    return b.fmt("-mmacosx-version-min={f}", .{target.result.os.version_range.semver.min});
+        \\}
+        \\
+        \\
+    ;
+    const Replacement = struct { token: []const u8, value: []const u8 };
+    const replacements = [_]Replacement{
+        .{ .token = "@sdk_floor@", .value = macos_version.sdk_floor },
+        .{ .token = "@chromium_floor@", .value = macos_version.chromium_floor },
+        .{ .token = "@windows@", .value = macos_version.message(error.WindowsMinimum) },
+        .{ .token = "@linux@", .value = macos_version.message(error.LinuxMinimum) },
+        .{ .token = "@ios@", .value = macos_version.message(error.IosMinimum) },
+        .{ .token = "@android@", .value = macos_version.message(error.AndroidMinimum) },
+        .{ .token = "@invalid@", .value = macos_version.message(error.InvalidVersion) },
+        .{ .token = "@below_sdk@", .value = macos_version.message(error.BelowSdkFloor) },
+        .{ .token = "@below_chromium@", .value = macos_version.message(error.BelowChromiumFloor) },
+    };
+    var generated: []u8 = try allocator.dupe(u8, template);
+    defer allocator.free(generated);
+    for (replacements) |replacement| {
+        var quoted: std.ArrayList(u8) = .empty;
+        defer quoted.deinit(allocator);
+        try appendZigString(&quoted, allocator, replacement.value);
+        const next = try std.mem.replaceOwned(u8, allocator, generated, replacement.token, quoted.items);
+        allocator.free(generated);
+        generated = next;
+    }
+    try out.appendSlice(allocator, generated);
 }
 
 fn appendZigString(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: []const u8) !void {

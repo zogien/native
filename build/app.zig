@@ -2429,7 +2429,7 @@ fn addMacosInfoPlist(b: *std.Build, app_mod: *std.Build.Module, target: std.Buil
     app_mod.addCSourceFile(.{ .file = generated, .flags = &.{} });
 }
 
-pub fn nativeSdkTarget(b: *std.Build, settings: macos_version.Settings, chromium: bool) std.Build.ResolvedTarget {
+fn nativeSdkTarget(b: *std.Build, settings: macos_version.Settings, chromium: bool) std.Build.ResolvedTarget {
     const declared = settings.declaration() catch |err| @panic(macos_version.message(err));
     const minimum = macos_version.resolve(declared, chromium) catch |err| @panic(macos_version.message(err));
     const target = b.standardTargetOptions(.{});
@@ -2759,7 +2759,7 @@ fn externalModule(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.R
 // (standardOptimizeOption's default), but ReleaseSafe compiles the same
 // check, so the flag holds for every mode. The Windows hosts meet the same
 // class of problem in the UCRT headers (windowsHostCxxFlags).
-pub fn macosDeploymentFlag(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
+fn macosDeploymentFlag(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
     return b.fmt("-mmacosx-version-min={f}", .{target.result.os.version_range.semver.min});
 }
 
