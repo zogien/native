@@ -13,6 +13,7 @@ const web_engine_tool = @import("web_engine.zig");
 const windows_installer = @import("windows_installer.zig");
 const windows_nsis = @import("windows_nsis.zig");
 const xcodeproj_tool = @import("xcodeproj.zig");
+const zip_writer = @import("zip_writer.zig");
 
 /// The SDK's default app icon (kept in sync by `zig build generate-icon`):
 /// what a bundle ships when app.zon configures no usable icon at all, so
@@ -2814,7 +2815,13 @@ fn createArchive(allocator: std.mem.Allocator, io: std.Io, options: PackageOptio
 
     const ok = switch (options.target) {
         .macos => try createMacosDmg(allocator, io, options, archive_command_path),
-        .windows => runArchiveCommand(io, &.{ "zip", "-r", archive_command_path, "." }, options.output_path),
+        .windows => blk: {
+            writeZipArchive(allocator, io, options.output_path, archive_command_path) catch |err| {
+                std.debug.print("error: could not write the ZIP: {s}\n", .{@errorName(err)});
+                break :blk false;
+            };
+            break :blk true;
+        },
         .linux => runArchiveCommand(io, &.{ "tar", "czf", archive_command_path, "-C", options.output_path, "." }, null),
         .ios, .android => unreachable,
     };
@@ -2824,6 +2831,25 @@ fn createArchive(allocator: std.mem.Allocator, io: std.Io, options: PackageOptio
         return error.ArchiveCreationFailed;
     }
     return archive_path;
+}
+
+/// The Windows distribution archive: the package directory as a ZIP, with
+/// its empty directories. The SDK writes it itself, because Windows has no
+/// `zip` command. An archive already at the path is replaced, never added to.
+fn writeZipArchive(allocator: std.mem.Allocator, io: std.Io, source: []const u8, archive_path: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = try zip_writer.collectDirectory(arena, io, source);
+    var zip: std.Io.Writer.Allocating = .init(arena);
+    try zip_writer.write(arena, &zip.writer, entries);
+    var atomic = try std.Io.Dir.cwd().createFileAtomic(io, archive_path, .{ .make_path = true, .replace = true });
+    defer atomic.deinit(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var writer = atomic.file.writer(io, &buffer);
+    try writer.interface.writeAll(zip.written());
+    try writer.interface.flush();
+    try atomic.replace(io);
 }
 
 /// Build the familiar macOS drag-to-Applications image without introducing a
@@ -3415,6 +3441,46 @@ test "desktop archive names include the packaged architecture when available" {
         defer std.testing.allocator.free(path);
         try std.testing.expectEqualStrings(expected, path);
     }
+}
+
+test "the Windows archive is the package directory as a ZIP, empty directories included" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-package-windows-archive";
+    cwd.deleteTree(io, root) catch {};
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/demo/bin");
+    try cwd.createDirPath(io, root ++ "/demo/resources/empty");
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/demo/bin/demo.exe", .data = "MZ" });
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/demo/stale.txt", .data = "old" });
+    const options: PackageOptions = .{
+        .target = .windows,
+        .metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.2.3" },
+        .output_path = root ++ "/demo",
+        .optimize = "ReleaseFast",
+    };
+    // Packaging again replaces the archive instead of adding to it.
+    allocator.free((try createArchive(allocator, io, options, .x86_64)).?);
+    try cwd.deleteFile(io, root ++ "/demo/stale.txt");
+    const archive_path = (try createArchive(allocator, io, options, .x86_64)).?;
+    defer allocator.free(archive_path);
+    try std.testing.expectEqualStrings(root ++ "/demo-1.2.3-windows-x86_64-ReleaseFast.zip", archive_path);
+
+    try cwd.createDirPath(io, root ++ "/extracted");
+    var extracted = try cwd.openDir(io, root ++ "/extracted", .{});
+    defer extracted.close(io);
+    var file = try cwd.openFile(io, archive_path, .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    try std.zip.extract(extracted, &reader, .{});
+    const executable = try extracted.readFileAlloc(io, "bin/demo.exe", allocator, .unlimited);
+    defer allocator.free(executable);
+    try std.testing.expectEqualStrings("MZ", executable);
+    var empty = try extracted.openDir(io, "resources/empty", .{});
+    empty.close(io);
+    try std.testing.expectError(error.FileNotFound, extracted.access(io, "stale.txt", .{}));
 }
 
 test "default DMG background follows the configured window and draws the install arrow" {

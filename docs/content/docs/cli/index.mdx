@@ -157,7 +157,7 @@ Package the app for distribution. The manifest is picked up at `app.json` (falli
   <dt><code>--notary-profile</code></dt>
   <dd>Name of a <code>notarytool</code> Keychain profile created with <code>xcrun notarytool store-credentials</code>.</dd>
   <dt><code>--archive</code></dt>
-  <dd>Create a distributable archive. On macOS this is a styled DMG with the app, an Applications alias, a generated or custom background, and the Finder layout declared by the app manifest.</dd>
+  <dd>Create a distributable archive. On macOS this is a styled DMG with the app, an Applications alias, a generated or custom background, and the Finder layout declared by the app manifest. On Windows it is a ZIP of the package directory, written without an external <code>zip</code> tool, and on Linux a <code>.tar.gz</code>.</dd>
   <dt><code>--installer</code></dt>
   <dd>Windows: also build the NSIS installer the manifest's <code>installer</code> object describes (see <a href="/docs/packaging#installer">Installer</a>). Needs NSIS 3.08 or later.</dd>
   <dt><code>--install-scope</code></dt>

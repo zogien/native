@@ -1,14 +1,15 @@
-//! A small ZIP writer for install images and update archives: deflate
-//! (or store, when deflate does not help), UTF-8 names with forward
-//! slashes, and a fixed timestamp so the same tree always produces the
-//! same bytes. No ZIP64: an archive stays below 4 GiB and 65535 entries.
-//! `std.zip` reads what this writes.
+//! A small ZIP writer for install images, update archives and Windows
+//! distribution archives: deflate (or store, when deflate does not help),
+//! UTF-8 names with forward slashes, and a fixed timestamp so the same tree
+//! always produces the same bytes. No ZIP64: an archive stays below 4 GiB
+//! and 65535 entries. `std.zip` reads what this writes.
 
 const std = @import("std");
 const flate = std.compress.flate;
 
 pub const Entry = struct {
-    /// Forward-slash path inside the archive, without a leading slash.
+    /// Forward-slash path inside the archive, without a leading slash. A
+    /// name ending in `/` is a directory entry and carries no data.
     name: []const u8,
     data: []const u8,
 };
@@ -21,6 +22,9 @@ const dos_date: u16 = (0 << 9) | (1 << 5) | 1;
 const version: u16 = 20;
 /// General purpose flag bit 11: names are UTF-8.
 const utf8_flag: u16 = 0x0800;
+/// MS-DOS directory attribute, in the low byte of the external attributes
+/// (the version made by says MS-DOS).
+const dos_directory_attribute: u32 = 0x10;
 
 const Written = struct {
     name: []const u8,
@@ -29,6 +33,7 @@ const Written = struct {
     compressed_size: u32,
     uncompressed_size: u32,
     offset: u32,
+    external_attributes: u32,
 };
 
 pub fn write(allocator: std.mem.Allocator, out: *std.Io.Writer, entries: []const Entry) Error!void {
@@ -41,6 +46,8 @@ pub fn write(allocator: std.mem.Allocator, out: *std.Io.Writer, entries: []const
     var offset: u64 = 0;
     for (entries, 0..) |entry, index| {
         try validateName(entry.name);
+        const directory = isDirectory(entry.name);
+        if (directory and entry.data.len != 0) return error.InvalidZipEntryName;
         if (entry.data.len > std.math.maxInt(u32)) return error.ZipTooLarge;
         var compressed: std.Io.Writer.Allocating = try .initCapacity(allocator, @max(64, entry.data.len / 2));
         defer compressed.deinit();
@@ -57,6 +64,7 @@ pub fn write(allocator: std.mem.Allocator, out: *std.Io.Writer, entries: []const
             .compressed_size = @intCast(body.len),
             .uncompressed_size = @intCast(entry.data.len),
             .offset = @intCast(offset),
+            .external_attributes = if (directory) dos_directory_attribute else 0,
         };
         const record = written[index];
         try out.writeAll(&std.zip.local_file_header_sig);
@@ -94,7 +102,7 @@ pub fn write(allocator: std.mem.Allocator, out: *std.Io.Writer, entries: []const
         try out.writeInt(u16, 0, .little);
         try out.writeInt(u16, 0, .little);
         try out.writeInt(u16, 0, .little);
-        try out.writeInt(u32, 0, .little);
+        try out.writeInt(u32, record.external_attributes, .little);
         try out.writeInt(u32, record.offset, .little);
         try out.writeAll(record.name);
         central_size += 46 + record.name.len;
@@ -112,8 +120,10 @@ pub fn write(allocator: std.mem.Allocator, out: *std.Io.Writer, entries: []const
 
 /// Collects every file under `root` (a directory path relative to the
 /// working directory) as archive entries named by their forward-slash
-/// path below it, sorted so the archive is reproducible. The caller frees
-/// the names and data with `freeEntries`.
+/// path below it, sorted so the archive is reproducible. An empty
+/// directory gets a directory entry of its own, so extracting the archive
+/// recreates it; other directories are implied by their contents. The
+/// caller frees the names and data with `freeEntries`.
 pub fn collectDirectory(allocator: std.mem.Allocator, io: std.Io, root: []const u8) ![]Entry {
     var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
@@ -122,14 +132,38 @@ pub fn collectDirectory(allocator: std.mem.Allocator, io: std.Io, root: []const 
     var entries: std.ArrayList(Entry) = .empty;
     errdefer freeEntries(allocator, entries.items);
     errdefer entries.deinit(allocator);
+    // Each directory, and whether a file or directory was found in it.
+    var directories: std.StringArrayHashMapUnmanaged(bool) = .empty;
+    defer {
+        for (directories.keys()) |name| allocator.free(name);
+        directories.deinit(allocator);
+    }
     while (try walker.next(io)) |item| {
-        if (item.kind != .file) continue;
+        if (item.kind != .file and item.kind != .directory) continue;
         const name = try allocator.dupe(u8, item.path);
-        errdefer allocator.free(name);
         std.mem.replaceScalar(u8, name, '\\', '/');
+        // The walk yields a directory before anything inside it.
+        if (std.fs.path.dirnamePosix(name)) |parent| {
+            if (directories.getPtr(parent)) |occupied| occupied.* = true;
+        }
+        if (item.kind == .directory) {
+            directories.put(allocator, name, false) catch |err| {
+                allocator.free(name);
+                return err;
+            };
+            continue;
+        }
+        errdefer allocator.free(name);
         const data = try dir.readFileAlloc(io, item.path, allocator, .unlimited);
         errdefer allocator.free(data);
         try entries.append(allocator, .{ .name = name, .data = data });
+    }
+    var occupancy = directories.iterator();
+    while (occupancy.next()) |directory| {
+        if (directory.value_ptr.*) continue;
+        const name = try std.fmt.allocPrint(allocator, "{s}/", .{directory.key_ptr.*});
+        errdefer allocator.free(name);
+        try entries.append(allocator, .{ .name = name, .data = &.{} });
     }
     std.mem.sort(Entry, entries.items, {}, lessThan);
     return entries.toOwnedSlice(allocator);
@@ -146,10 +180,15 @@ fn lessThan(_: void, a: Entry, b: Entry) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
+fn isDirectory(name: []const u8) bool {
+    return name.len != 0 and name[name.len - 1] == '/';
+}
+
 fn validateName(name: []const u8) error{InvalidZipEntryName}!void {
     if (name.len == 0 or name.len > std.math.maxInt(u16)) return error.InvalidZipEntryName;
     if (name[0] == '/' or std.mem.indexOfScalar(u8, name, '\\') != null) return error.InvalidZipEntryName;
-    var parts = std.mem.splitScalar(u8, name, '/');
+    const path = if (isDirectory(name)) name[0 .. name.len - 1] else name;
+    var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidZipEntryName;
     }
@@ -205,7 +244,66 @@ test "entry names stay inside the archive" {
     const allocator = std.testing.allocator;
     var archive: std.Io.Writer.Allocating = .init(allocator);
     defer archive.deinit();
-    for ([_][]const u8{ "", "/abs.txt", "../up.txt", "a/../b.txt", "a\\b.txt", "a//b.txt" }) |name| {
-        try std.testing.expectError(error.InvalidZipEntryName, write(allocator, &archive.writer, &.{.{ .name = name, .data = "x" }}));
+    for ([_][]const u8{ "", "/abs.txt", "../up.txt", "a/../b.txt", "a\\b.txt", "a//b.txt", "/", "a//", "../" }) |name| {
+        try std.testing.expectError(error.InvalidZipEntryName, write(allocator, &archive.writer, &.{.{ .name = name, .data = "" }}));
     }
+    // A directory entry carries no data.
+    try std.testing.expectError(error.InvalidZipEntryName, write(allocator, &archive.writer, &.{.{ .name = "dir/", .data = "x" }}));
+}
+
+test "directory entries extract as empty directories" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const entries = [_]Entry{
+        .{ .name = "a/b/", .data = "" },
+        .{ .name = "a/file.txt", .data = "x" },
+        .{ .name = "empty/", .data = "" },
+    };
+    var archive: std.Io.Writer.Allocating = .init(allocator);
+    defer archive.deinit();
+    try write(allocator, &archive.writer, &entries);
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.zip", .data = archive.written() });
+
+    try tmp.dir.createDirPath(io, "out");
+    var out = try tmp.dir.openDir(io, "out", .{});
+    defer out.close(io);
+    var file = try tmp.dir.openFile(io, "image.zip", .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    try std.zip.extract(out, &reader, .{});
+    for ([_][]const u8{ "a/b", "empty" }) |path| {
+        var dir = try out.openDir(io, path, .{});
+        dir.close(io);
+    }
+    const bytes = try out.readFileAlloc(io, "a/file.txt", allocator, .unlimited);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings("x", bytes);
+}
+
+test "a collected tree names its files and only its empty directories" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-zip-collect-directory";
+    cwd.deleteTree(io, root) catch {};
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/bin");
+    try cwd.createDirPath(io, root ++ "/resources/assets");
+    try cwd.createDirPath(io, root ++ "/resources/empty");
+    try cwd.createDirPath(io, root ++ "/resources/outer/inner");
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/bin/demo.exe", .data = "MZ" });
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/resources/assets/icon.png", .data = "png" });
+
+    const entries = try collectDirectory(allocator, io, root);
+    defer {
+        freeEntries(allocator, entries);
+        allocator.free(entries);
+    }
+    const expected = [_][]const u8{ "bin/demo.exe", "resources/assets/icon.png", "resources/empty/", "resources/outer/inner/" };
+    try std.testing.expectEqual(expected.len, entries.len);
+    for (expected, entries) |name, entry| try std.testing.expectEqualStrings(name, entry.name);
 }
