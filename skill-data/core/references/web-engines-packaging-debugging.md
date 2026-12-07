@@ -111,6 +111,8 @@ native package --target macos --signing identity --identity "Developer ID Applic
 native package --target macos --signing identity --identity "Developer ID Application: Your Name" --archive --notarize --notary-profile "my-app-release"
 ```
 
+Pass `--no-sign` to skip macOS code signing or the Windows installer signing command for one invocation.
+
 Identity signing enables the hardened runtime and requires a secure timestamp. `--notarize` uses a `notarytool` Keychain profile, submits the final DMG when `--archive` is present, and staples and validates the accepted tickets. For Chromium apps, verify the CEF framework and resources are included and signed before notarization.
 
 ## Linux and Windows packages
@@ -121,7 +123,7 @@ Linux creates an install tree with:
 - `share/applications/<name>.desktop`
 - icons under `share/icons/hicolor/...`
 
-Windows packaging is early support and creates a directory-based distributable layout.
+Windows packaging creates a directory-based distributable layout. For a smaller package, compile the executable with `native build -Doptimize=ReleaseSmall` and label it with `native package --optimize ReleaseSmall`.
 
 Shortcut commands:
 

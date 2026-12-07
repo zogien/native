@@ -56,6 +56,11 @@ pub const Options = struct {
     /// The package ships the WebView2 layer, so the installer makes sure
     /// the runtime is there (unless the manifest says `skip`).
     webview2_layer: bool = false,
+    no_sign: bool = false,
+
+    fn signCommand(self: Options) ?[]const u8 {
+        return if (self.no_sign) null else self.metadata.installer.sign_command;
+    }
 };
 
 /// The installer's file name: `<name>-<version>-windows-<arch>-setup.exe`.
@@ -87,7 +92,7 @@ pub fn prepareImage(allocator: std.mem.Allocator, io: std.Io, options: Options) 
     try artifact.writeFile(io, .{ .sub_path = install_config.file_name, .data = config_writer.written() });
     try artifact.writeFile(io, .{ .sub_path = launcher_file_in_image, .data = options.arch.launcher() });
 
-    const command = options.metadata.installer.sign_command orelse return;
+    const command = options.signCommand() orelse return;
     const words = windows_nsis.parseSignCommand(arena, command) catch {
         std.debug.print("error: {s}\n", .{manifest_tool.installer_settings_message});
         return error.InvalidSignCommand;
@@ -234,7 +239,7 @@ pub fn nsisScript(arena: std.mem.Allocator, io: std.Io, options: Options) !windo
         .desktop_shortcut = installer.desktop_shortcut,
         .run_after_finish = installer.run_after_finish,
         .webview2 = webview2,
-        .sign_command = if (installer.sign_command) |command| try windows_nsis.parseSignCommand(arena, command) else null,
+        .sign_command = if (options.signCommand()) |command| try windows_nsis.parseSignCommand(arena, command) else null,
     };
 }
 
@@ -431,11 +436,13 @@ test "the installer follows the manifest's installer object, and --install-scope
         .project_dir = root ++ "/project",
         .webview2_layer = true,
     };
-    try prepareImage(allocator, io, blk: {
-        var unsigned = options;
-        unsigned.metadata.installer.sign_command = null;
-        break :blk unsigned;
-    });
+    options.no_sign = true;
+    try prepareImage(allocator, io, options);
+    var unsigned_script: std.Io.Writer.Allocating = .init(arena);
+    try windows_nsis.write(&unsigned_script.writer, try nsisScript(arena, io, options));
+    try std.testing.expect(std.mem.indexOf(u8, unsigned_script.written(), "!finalize") == null);
+    try std.testing.expect(std.mem.indexOf(u8, unsigned_script.written(), "!uninstfinalize") == null);
+    options.no_sign = false;
     const script = try nsisScript(arena, io, options);
     try std.testing.expectEqual(windows_nsis.InstallMode.both, script.install_mode);
     try std.testing.expectEqualStrings("Acme Notes", script.folder_name);
@@ -500,7 +507,10 @@ test "sign_command receives each staged executable once and a sidecar signing fa
         .external_bin = &.{ .{ .path = "vendor/search.exe", .name = "search tool.exe" }, .{ .path = "vendor/helper.exe" } },
         .installer = .{ .sign_command = if (windows) "cmd.exe /d /c sign.cmd %1" else "sh sign.sh %1" },
     };
-    const options: Options = .{ .artifact_dir = root ++ "/artifact", .project_dir = root, .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/unused" };
+    var options: Options = .{ .artifact_dir = root ++ "/artifact", .project_dir = root, .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/unused", .no_sign = true };
+    try prepareImage(allocator, io, options);
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, root ++ "/signed.txt", .{}));
+    options.no_sign = false;
     try prepareImage(allocator, io, options);
     const log = try cwd.readFileAlloc(io, root ++ "/signed.txt", allocator, .unlimited);
     defer allocator.free(log);
