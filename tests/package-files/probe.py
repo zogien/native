@@ -73,8 +73,9 @@ def macos_warns_only_for_selected_external_bin(root):
 
     # Use a universal app and a thin tool to exercise the package-time lipo check.
     app = root / "universal"
-    subprocess.run(["clang", "-arch", "x86_64", "-arch", "arm64", "-x", "c", "-", "-o", app],
-                   input=b"int main(void) { return 0; }", check=True)
+    source = root / "app.c"
+    source.write_text("int main(void) { return 0; }\n")
+    subprocess.run(["clang", "-arch", "x86_64", "-arch", "arm64", source, "-o", app], check=True)
     subprocess.run(["lipo", app, "-thin", "arm64", "-output", root / "mac/rg"], check=True)
     native(root, "package", "--target", "macos", "--binary", app, "--output", "wrong-arch.app",
            error="external_bin 'mac/rg' is missing app architecture x86_64")
