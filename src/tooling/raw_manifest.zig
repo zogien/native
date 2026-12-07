@@ -11,7 +11,7 @@ pub const RawManifest = struct {
     description: ?[]const u8 = null,
     version: []const u8,
     icons: []const []const u8 = &.{},
-    platforms: []const []const u8 = &.{},
+    platforms: ?[]const []const u8 = null,
     permissions: []const []const u8 = &.{},
     capabilities: []const []const u8 = &.{},
     /// Whether the app launches with a Dock/app-switcher presence on
