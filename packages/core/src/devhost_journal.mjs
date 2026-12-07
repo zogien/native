@@ -8,7 +8,8 @@ import fs from "node:fs";
 // Effect-kind tags, including window execution facts, also identify the format.
 // Complete widget menu invocations identify their pending-request owner.
 // Renderer exits include a per-view identity, optional signed code and monotonic timestamp.
-export const journalFormatFingerprint = 0xe6f7a59721a97012n;
+// App reopen events carry the original window visibility flag.
+export const journalFormatFingerprint = 0x3b306d6f64eb95d4n;
 export const automationProtocolFingerprint = 0x51f7889bbe3305e7n;
 
 const requestKeyBase = 0x5453525100000000n;

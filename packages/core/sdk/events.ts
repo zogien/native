@@ -542,6 +542,11 @@ export interface FileDropEvent {
 /// arm `appearanceMsg` names).
 export type ColorScheme = "light" | "dark";
 
+/// The macOS reopen arm carries AppKit's visibility flag from before restoration.
+export interface ReopenEvent {
+  readonly hasVisibleWindows: boolean;
+}
+
 /// The appearance arm's payload shape, whole: what the system appearance
 /// channel delivers into the arm `appearanceMsg` names. The arm itself
 /// stays an inline union member carrying exactly these fields plus `kind`.

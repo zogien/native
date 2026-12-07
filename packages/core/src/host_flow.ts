@@ -11,13 +11,13 @@ export function hostFlowPolicy(input: Uint8Array): Uint8Array {
   const head = w.getUint32(20, true), delivered = w.getUint32(24, true);
   for (let at = 6; at < 8; at++) if (input[at] !== 0) throw new Error("invalid host flow reserved field");
   for (let at = 28; at < 64; at++) if (input[at] !== 0) throw new Error("invalid host flow reserved field");
-  if (stage === 0 && (kind > 29 || a > 1 || b !== 0 || count > 4096 || used > 4194304 || head !== 0 || delivered !== 0)) throw new Error("invalid host enqueue facts");
+  if (stage === 0 && (kind > 31 || a > 1 || b !== 0 || count > 4096 || used > 4194304 || head !== 0 || delivered !== 0)) throw new Error("invalid host enqueue facts");
   if (stage === 1 && (kind !== 0 || a !== 0 || b !== 0 || count > 4096 || used !== 0 || cost !== 0 || delivered !== 0)) throw new Error("invalid host take facts");
   if ((stage === 2 || stage === 4 || stage === 9) && (kind !== 0 || a > 1 || b > 1 || count !== 0 || used !== 0 || cost !== 0 || head !== 0 || delivered !== 0 || stage === 2 && b !== 0)) throw new Error("invalid host state facts");
   if (stage === 3 && (kind !== 0 || a !== 0 || b !== 0 || count > 4096 || delivered > 4096 || used !== 0 || cost !== 0 || head !== 0)) throw new Error("invalid host turn facts");
   if ((stage === 5 || stage === 7 || stage === 8) && (a !== 0 || b !== 0 || count !== 0 || used !== 0 || cost !== 0 || head !== 0 || delivered !== 0 || stage === 8 && kind !== 0)) throw new Error("invalid host program facts");
-  if ((stage === 10 || stage === 11) && (kind > 29 || a > 1 || b > 1 || count !== 0 || used !== 0 || cost !== 0 || head !== 0 || delivered !== 0 || stage === 11 && b !== 0)) throw new Error("invalid host journal facts");
-  if (stage === 6 && (count !== 0 || used !== 0 || cost !== 0 || head !== 0 || delivered !== 0 || b > 1 || kind !== 0 && kind !== 3 && kind !== 7 && kind !== 9 && a > 1 || kind === 0 && a > 29 || (kind === 3 || kind === 9) && a > 29 || kind === 7 && (a < 1 || a > 4) || kind !== 0 && kind !== 1 && kind !== 4 && b !== 0)) throw new Error("invalid host gate facts");
+  if ((stage === 10 || stage === 11) && (kind > 31 || a > 1 || b > 1 || count !== 0 || used !== 0 || cost !== 0 || head !== 0 || delivered !== 0 || stage === 11 && b !== 0)) throw new Error("invalid host journal facts");
+  if (stage === 6 && (count !== 0 || used !== 0 || cost !== 0 || head !== 0 || delivered !== 0 || b > 1 || kind !== 0 && kind !== 3 && kind !== 7 && kind !== 9 && a > 1 || kind === 0 && a > 31 || (kind === 3 || kind === 9) && a > 31 || kind === 7 && (a < 1 || a > 4) || kind !== 0 && kind !== 1 && kind !== 4 && b !== 0)) throw new Error("invalid host gate facts");
   if (stage === 0) {
     out[0] = kind === 4 && count !== 0 && a !== 0 ? 1 : count === 4096 || cost > 4194304 - used ? 2 : 3;
     v.setUint32(8, Math.max(0, 4194304 - used - cost), true);
@@ -58,6 +58,7 @@ export function hostFlowPolicy(input: Uint8Array): Uint8Array {
       case 27: out.set([61]); break;
       case 28: out.set([62]); break;
       case 29: out.set([71]); break;
+      case 31: out.set([72]); break;
       default: throw new Error("unknown host event");
     }
   } else if (stage === 6) {
@@ -77,7 +78,7 @@ export function hostFlowPolicy(input: Uint8Array): Uint8Array {
       default: throw new Error("unknown host flow gate");
     }
   } else if (stage === 7) {
-    if (kind > 27) throw new Error("unknown app event");
+    if (kind > 28) throw new Error("unknown app event");
     out[0] = 4; out[1] = 5;
     if (kind === 2) { out[2] = 1; out[3] = 2; }
     else if (kind === 3 || kind === 17 || kind === 20) out[2] = 2;

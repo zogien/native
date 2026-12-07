@@ -12,6 +12,7 @@ function nscjEventTag(name: string): number {
     case "app_start": return 1;
     case "app_activated": return 2;
     case "app_deactivated": return 3;
+    case "app_reopened": return 31;
     case "appearance_changed": return 4;
     case "frame_requested": return 5;
     case "app_shutdown": return 6;
@@ -47,6 +48,7 @@ function nscjEventName(tag: number): string {
     case 1: return "app_start";
     case 2: return "app_activated";
     case 3: return "app_deactivated";
+    case 31: return "app_reopened";
     case 4: return "appearance_changed";
     case 5: return "frame_requested";
     case 6: return "app_shutdown";
@@ -106,6 +108,7 @@ function nscjSchema(record: number, name: string): NscJournalField[] {
     case "app_start": return nscjFields([]);
     case "app_activated": return nscjFields([]);
     case "app_deactivated": return nscjFields([]);
+    case "app_reopened": return nscjFields([["has_visible_windows", "bool", ""]]);
     case "frame_requested": return nscjFields([]);
     case "app_shutdown": return nscjFields([]);
     case "wake": return nscjFields([]);

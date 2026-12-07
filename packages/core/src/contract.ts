@@ -19,7 +19,7 @@
 // emitted surface, so re-runs are byte-identical and a core edit moves
 // them.
 
-import { ts, hasExportModifier, exportListBindings, sdkCoreModulePath, type TypedAst } from "./typed_ast.ts";
+import { ts, exportedInitializer, hasExportModifier, exportListBindings, sdkCoreModulePath, type TypedAst } from "./typed_ast.ts";
 import { TypeTable, type ZType, type ZField, type UnionArm } from "./types.ts";
 import type { IntInference } from "./infer.ts";
 import type { CheckResult } from "./checker.ts";
@@ -378,33 +378,6 @@ class ContractEmitter {
     return null;
   }
 
-  /// The entry module's exported const under `name` (modifier or export
-  /// list), unwrapped past as/satisfies/parens.
-  private entryExportedConst(name: string): ts.Expression | null {
-    for (const stmt of this.entryFile.statements) {
-      if (!ts.isVariableStatement(stmt)) continue;
-      for (const decl of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(decl.name) || decl.name.text !== name || !decl.initializer) continue;
-        if (!hasExportModifier(stmt) && !this.isListExported(decl, this.entryFile)) continue;
-        let init = decl.initializer;
-        while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) {
-          init = init.expression;
-        }
-        return init;
-      }
-    }
-    for (const b of exportListBindings(this.tast, this.entryFile)) {
-      if (b.exportedName !== name || !b.target || !ts.isVariableDeclaration(b.target)) continue;
-      if (!b.target.initializer) continue;
-      let init = b.target.initializer;
-      while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) {
-        init = init.expression;
-      }
-      return init;
-    }
-    return null;
-  }
-
   /// The spec's effectful pair shape on update/initialModel — the
   /// presence fact the sidecar restates as *_returns_cmd.
   private returnsCmdPair(decl: ts.FunctionDeclaration | null): boolean {
@@ -476,7 +449,7 @@ class ContractEmitter {
   /// `export const envMsgs = [{ env, msg }] as const` — the entries, in
   /// declaration order (shape teaching is the checker/emitter's NS1033).
   private envMsgEntries(): { env: string; msg: string }[] {
-    const init = this.entryExportedConst("envMsgs");
+    const init = exportedInitializer(this.tast, this.entryFile, "envMsgs");
     if (!init || !ts.isArrayLiteralExpression(init)) return [];
     const entries: { env: string; msg: string }[] = [];
     for (const el of init.elements) {
@@ -498,7 +471,7 @@ class ContractEmitter {
   /// An exported string-literal channel const (`appearanceMsg`,
   /// `chromeMsg`), as its JSON value fragment; "null" when absent.
   private channelConstJson(name: string): string {
-    const init = this.entryExportedConst(name);
+    const init = exportedInitializer(this.tast, this.entryFile, name);
     if (init && ts.isStringLiteral(init)) return js(init.text);
     return "null";
   }
@@ -625,6 +598,7 @@ class ContractEmitter {
       .map((e) => `{"env": ${js(e.env)}, "msg": ${js(e.msg)}}`)
       .join(", ");
     const appearance = this.channelConstJson("appearanceMsg");
+    const reopen = this.channelConstJson("reopenMsg");
     const chrome = this.channelConstJson("chromeMsg");
 
     // Entry-shape flags, from the declared return annotations — the
@@ -715,6 +689,7 @@ class ContractEmitter {
       `    "pinch_msg": ${boolJson(hasPinch)},\n` +
       (hasProcessGone ? '    "webview_process_gone_msg": true,\n' : "") +
       `    "drop_msg": ${boolJson(hasDrop)},\n` +
+      (reopen !== "null" ? `    "reopen_msg": ${reopen},\n` : "") +
       `    "appearance_msg": ${appearance},\n` +
       `    "chrome_msg": ${chrome},\n` +
       `    "env_msgs": [${envMsgs}]\n` +

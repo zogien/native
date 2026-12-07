@@ -152,7 +152,7 @@ class CoreMapper {
     return object([{ name: "prefix", value: prefix }, { name: "exports", value: this.strings(this.get(v, "exports", "abi"), "abi.exports") }, { name: "snapshot_format", value: this.integer(this.get(v, "snapshot_format", "abi"), "abi.snapshot_format") }]);
   }
   channels(v: JsonNode, abi: JsonNode): JsonNode {
-    this.members(v, "channels", ["command_msg", "command_bytes", "frame_msg", "key_msg", "pinch_msg", "drop_msg", "webview_process_gone_msg", "appearance_msg", "chrome_msg", "env_msgs"]);
+    this.members(v, "channels", ["command_msg", "command_bytes", "frame_msg", "key_msg", "pinch_msg", "drop_msg", "webview_process_gone_msg", "appearance_msg", "reopen_msg", "chrome_msg", "env_msgs"]);
     const env = array(this.list(this.get(v, "env_msgs", "channels"), "channels.env_msgs").map((item, i) => {
       const p = `channels.env_msgs[${i}]`; this.members(item, p, ["env", "msg"]);
       return object(["env", "msg"].map(name => { const value = this.get(item, name, p); this.text(value, p + "." + name); return { name, value }; }));
@@ -167,8 +167,9 @@ class CoreMapper {
     if (processGone === null && this.get(abi, "exports", "abi").items.some(f => this.text(f, "abi.exports") === "webview_process_gone_msg"))
       fields.push({ name: "webview_process_gone_msg", value: scalar("true") });
     else if (processGone !== null) fields.push({ name: "webview_process_gone_msg", value: this.bool(processGone, "channels.webview_process_gone_msg") });
-    for (const name of ["appearance_msg", "chrome_msg"]) {
-      const value = this.get(v, name, "channels");
+    for (const name of ["appearance_msg", "reopen_msg", "chrome_msg"]) {
+      const value = name === "reopen_msg" ? this.maybe(v, name) : this.get(v, name, "channels");
+      if (value === null) continue;
       if (value.literal !== "null") {
         if (value.literal.startsWith('"')) this.text(value, "channels." + name);
         else this.fail("channels." + name, `expected null or a message arm name string, found ${this.kind(value)}`);

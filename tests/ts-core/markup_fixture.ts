@@ -83,11 +83,12 @@ export type Msg =
   | { readonly kind: "draft_edit"; readonly edit: TextInputEvent }
   | { readonly kind: "canvas_resized"; readonly width: number }
   | { readonly kind: "zoomed"; readonly factor: number; readonly windowId: number; readonly fromBoard: boolean }
+  | { readonly kind: "reopened"; readonly hasVisibleWindows: boolean }
   | { readonly kind: "appearance_changed"; readonly colorScheme: ColorScheme; readonly reduceMotion: boolean; readonly highContrast: boolean }
   | { readonly kind: "chrome_changed"; readonly insets: ChromeInsets; readonly buttons: ChromeButtons; readonly tabsProjected: boolean }
   | { readonly kind: "banner_set"; readonly value: Uint8Array }
   // Compile-cost guard for the default TypeScript path. Together with the
-  // 15 functional arms above these make a 160-arm Msg, crossing the former
+  // 16 functional arms above these make a 161-arm Msg, crossing the former
   // Zig comptime-quota cliff while the real checker -> contract -> corewire ->
   // TsUiApp channel pipeline compiles with no app-side quota.
   | { readonly kind: "quota_probe_000_with_realistic_message_name" }
@@ -300,6 +301,7 @@ export function webViewProcessGoneMsg(event: WebViewProcessGoneEvent): Msg | nul
   return { kind: "banner_set", value: asciiBytes("renderer exited") };
 }
 
+export const reopenMsg = "reopened";
 export const appearanceMsg = "appearance_changed";
 export const chromeMsg = "chrome_changed";
 export const envMsgs = [{ env: "TS_BOARD_BANNER", msg: "banner_set" }] as const;
@@ -406,6 +408,8 @@ export function update(model: Model, msg: Msg): [Model, Cmd<Msg>] {
       return [{ ...model, canvasWidth: msg.width }, Cmd.none];
     case "zoomed":
       return [{ ...model, zoom: model.zoom * msg.factor, zoomWindowId: msg.windowId, zoomFromBoard: msg.fromBoard }, Cmd.none];
+    case "reopened":
+      return [{ ...model, banner: msg.hasVisibleWindows ? asciiBytes("Already visible") : asciiBytes("Welcome back") }, Cmd.none];
     case "appearance_changed":
       return [{ ...model, dark: msg.colorScheme === "dark" }, Cmd.none];
     case "chrome_changed":

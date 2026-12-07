@@ -855,6 +855,8 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             /// messages so the model can own color scheme, contrast, and
             /// reduce-motion state (and `tokens_fn` can derive from it).
             on_appearance: ?*const fn (appearance: platform.Appearance) ?MsgT = null,
+            /// macOS reopen, after policy-hidden windows have been shown.
+            on_reopen: ?*const fn (event: platform.AppReopenEvent) ?MsgT = null,
             /// Optional mapping from the MAIN canvas window's chrome
             /// overlay geometry into messages — the hidden-titlebar
             /// (`titlebar = .hidden_inset`/`.hidden_inset_tall`)
@@ -5080,6 +5082,10 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                         const window_id = if (command.window_id == 0) self.canvas_window_id else command.window_id;
                         try self.dispatch(runtime, window_id, msg);
                     }
+                },
+                .app_reopened => |event| {
+                    const map = self.options.on_reopen orelse return;
+                    if (map(event)) |msg| try self.dispatch(runtime, self.canvas_window_id, msg);
                 },
                 .appearance_changed => |appearance| {
                     const previous = self.system_appearance;

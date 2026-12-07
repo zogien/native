@@ -23,7 +23,7 @@ export interface CoreContract {
   model_helpers: Helper[]; model_unbound: string[];
   init_returns_cmd: boolean; update_returns_cmd: boolean;
   channels: { command_msg: boolean; command_bytes?: boolean; frame_msg: boolean; key_msg: boolean; pinch_msg: boolean; drop_msg: boolean; webview_process_gone_msg?: boolean;
-    appearance_msg: string | null; chrome_msg: string | null; env_msgs: { env: string; msg: string }[] };
+    appearance_msg: string | null; reopen_msg?: string | null; chrome_msg: string | null; env_msgs: { env: string; msg: string }[] };
   abi: { exports: string[]; snapshot_format: number };
   integer_slots: { slot: string; class: string }[];
 }

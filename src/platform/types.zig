@@ -2853,10 +2853,16 @@ pub const ViewFocusEvent = struct {
     label: []const u8,
 };
 
+pub const AppReopenEvent = struct {
+    /// The macOS delegate's visibility flag before any policy-hidden windows reappear.
+    has_visible_windows: bool,
+};
+
 pub const Event = union(enum) {
     app_start,
     app_activated,
     app_deactivated,
+    app_reopened: AppReopenEvent,
     appearance_changed: Appearance,
     frame_requested,
     app_shutdown,
@@ -2900,6 +2906,7 @@ pub const Event = union(enum) {
             .app_start => "app_start",
             .app_activated => "app_activated",
             .app_deactivated => "app_deactivated",
+            .app_reopened => "app_reopened",
             .appearance_changed => "appearance_changed",
             .frame_requested => "frame_requested",
             .app_shutdown => "app_shutdown",

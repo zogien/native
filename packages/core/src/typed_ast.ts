@@ -607,6 +607,23 @@ export function exportListBindings(tast: TypedAst, file: SourceFile): ExportList
   return out;
 }
 
+/// The initializer of a directly exported or export-listed binding.
+export function exportedInitializer(tast: TypedAst, file: SourceFile, name: string): tsImpl.Expression | null {
+  let decl: tsImpl.VariableDeclaration | undefined;
+  for (const stmt of file.statements) {
+    if (!tsImpl.isVariableStatement(stmt) || !hasExportModifier(stmt)) continue;
+    decl = stmt.declarationList.declarations.find(d => tsImpl.isIdentifier(d.name) && d.name.text === name);
+    if (decl) break;
+  }
+  if (!decl) {
+    const target = exportListBindings(tast, file).find(b => b.exportedName === name)?.target;
+    if (target && tsImpl.isVariableDeclaration(target)) decl = target;
+  }
+  let init = decl?.initializer;
+  while (init && (tsImpl.isParenthesizedExpression(init) || tsImpl.isAsExpression(init) || tsImpl.isSatisfiesExpression(init))) init = init.expression;
+  return init ?? null;
+}
+
 export function lineColumn(file: SourceFile, pos: number): { line: number; column: number } {
   const lc = file.getLineAndCharacterOfPosition(pos);
   return { line: lc.line + 1, column: lc.character + 1 };

@@ -504,6 +504,7 @@ pub const NullPlatform = struct {
     /// glass unless a test says otherwise — so window-less harnesses
     /// and every suite that never occludes keep their reports.
     window_occluded: [max_windows]bool = [_]bool{false} ** max_windows,
+    window_minimized: [max_windows]bool = [_]bool{false} ** max_windows,
     /// Captured `WindowOptions.show` per created window: the
     /// present-before-show policy that must survive to the create seam.
     window_show: [max_windows]types.WindowShowMode = [_]types.WindowShowMode{.immediate} ** max_windows,
@@ -1252,6 +1253,8 @@ pub const NullPlatform = struct {
             };
             self.windows[0].label = try copyInto(&self.window_label_storage[0], self.windows[0].label);
             self.windows[0].title = try copyInto(&self.window_title_storage[0], self.windows[0].title);
+            self.window_visible[0] = true;
+            self.window_minimized[0] = false;
             self.window_count = 1;
             break :blk 0;
         } else return error.WindowNotFound;
@@ -1325,6 +1328,7 @@ pub const NullPlatform = struct {
         };
         self.settlePlacement(options.id, .{ .frame = options.default_frame, .maximized = maximized });
         self.windows[self.window_count] = info;
+        self.window_minimized[self.window_count] = false;
         self.window_resizable[self.window_count] = options.resizable;
         self.window_titlebar[self.window_count] = options.titlebar;
         self.window_color_scheme[self.window_count] = .system;
@@ -1422,6 +1426,7 @@ pub const NullPlatform = struct {
         // Focusing brings a window back to the glass (clicking the Dock
         // restores a minimized window and orders it in), so the modeled
         // occlusion clears — spectrum reports resume on the next beat.
+        self.window_minimized[focused_index] = false;
         self.window_occluded[focused_index] = false;
     }
 
@@ -1461,6 +1466,7 @@ pub const NullPlatform = struct {
         // this fact.
         self.windows[index].focused = false;
         self.window_minimize_count[index] += 1;
+        self.window_minimized[index] = true;
         self.window_occluded[index] = true;
     }
 
@@ -1585,6 +1591,7 @@ pub const NullPlatform = struct {
         // real hosts' deminiaturize + order-front + activate. Clears a
         // policy-hide, a minimize's occlusion, and a still-deferred
         // present-before-show alike.
+        self.window_minimized[index] = false;
         self.windows[index].hidden = false;
         self.window_occluded[index] = false;
         if (self.window_activate_on_show[index]) {
@@ -3418,41 +3425,32 @@ pub const NullPlatform = struct {
         return .{ .window_frame_changed = self.windows[index].state() };
     }
 
-    /// Test seam: the user asked the app to come back with no window on
-    /// the glass (the macOS Dock-icon reopen). Models the host's
-    /// `applicationShouldHandleReopen:` — every window hidden by its
-    /// `.hide` close policy re-shows — and returns one frame event per
-    /// re-shown window (dispatch them through the runtime like any
-    /// platform event). Windows hidden some other way (minimized,
-    /// occluded) are the OS's to restore, exactly like the real host.
+    /// Models a macOS reopen. Allow one slot per window plus the final app event.
     pub fn userReopenApp(self: *NullPlatform, output: []Event) []const Event {
+        if (output.len == 0) return output;
+        const windows = self.windows[0..self.window_count];
+        const visible = for (windows, 0..) |window, i| {
+            if (window.open and !window.hidden and self.window_visible[i] and !self.window_minimized[i]) break true;
+        } else false;
+
         var count: usize = 0;
-        for (self.windows[0..self.window_count], 0..) |*window, index| {
-            if (!window.hidden) continue;
-            // Liveness, not just the hidden flag: a closed window keeps
-            // its slot in this mirror, and the reopen must never
-            // resurrect one — even if a close path left the hidden flag
-            // stale, re-showing a window the app closed (hidden=false,
-            // focused=true, a frame event) is the exact bug the real
-            // hosts' set hygiene prevents.
-            if (!window.open) continue;
-            if (count >= output.len) break;
-            window.hidden = false;
-            window.focused = count == 0;
-            self.window_occluded[index] = false;
-            output[count] = .{ .window_frame_changed = .{
-                .id = window.id,
-                .label = window.label,
-                .title = window.title,
-                .frame = window.frame,
-                .scale_factor = window.scale_factor,
-                .open = true,
-                .focused = window.focused,
-                .hidden = false,
-            } };
-            count += 1;
+        if (!visible) {
+            for (windows, 0..) |*window, i| {
+                if (!window.open or !window.hidden) continue;
+                window.hidden = false;
+                window.focused = count == 0;
+                self.window_visible[i] = true;
+                self.window_minimized[i] = false;
+                self.window_occluded[i] = false;
+                if (count < output.len - 1) {
+                    output[count] = .{ .window_frame_changed = window.state() };
+                }
+                count += 1;
+            }
         }
-        return output[0..count];
+        count = @min(count, output.len - 1);
+        output[count] = .{ .app_reopened = .{ .has_visible_windows = visible } };
+        return output[0 .. count + 1];
     }
 
     /// Test seam: the captured close policy for a created window (the
@@ -3550,6 +3548,7 @@ pub const NullPlatform = struct {
             self.window_hide_count[cursor] = self.window_hide_count[cursor + 1];
             self.window_show_count[cursor] = self.window_show_count[cursor + 1];
             self.window_occluded[cursor] = self.window_occluded[cursor + 1];
+            self.window_minimized[cursor] = self.window_minimized[cursor + 1];
             self.window_close_policy[cursor] = self.window_close_policy[cursor + 1];
         }
         self.window_count -= 1;

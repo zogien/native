@@ -168,8 +168,9 @@ class FacadeEmitter extends CodeWriter {
   }
   channelConsts(): void {
     const c = this.s.channels;
-    if (c.appearance_msg === null && c.chrome_msg === null && c.env_msgs.length === 0) return;
+    if (c.reopen_msg == null && c.appearance_msg === null && c.chrome_msg === null && c.env_msgs.length === 0) return;
     this.raw(text.channels);
+    if (c.reopen_msg != null) this.print('\nexport const reopenMsg = "{s}";\n', [tsString(c.reopen_msg)]);
     if (c.appearance_msg !== null) this.print('\nexport const appearanceMsg = "{s}";\n', [tsString(c.appearance_msg)]);
     if (c.chrome_msg !== null) this.print('\nexport const chromeMsg = "{s}";\n', [tsString(c.chrome_msg)]);
     if (c.env_msgs.length > 0) {

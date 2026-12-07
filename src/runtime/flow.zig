@@ -376,6 +376,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 .text_generation => {
                     canvas.bumpTextMeasureGeneration();
                 },
+                .app_reopened => try dispatchEvent(self, app, .{ .app_reopened = event_value.app_reopened }),
                 .appearance_event => {
                     try dispatchEvent(self, app, .{ .appearance_changed = event_value.appearance_changed });
                 },

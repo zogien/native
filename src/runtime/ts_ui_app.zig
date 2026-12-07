@@ -30,7 +30,7 @@
 //! its exports (export exists -> wired; a wiring that also sets the
 //! seam is a teaching panic): `frameMsg(model, frame)` -> `on_frame`,
 //! `keyMsg(key)` -> `on_key`, `dropMsg(drop)` -> `on_drop`, and the arm
-//! exports `appearanceMsg` / `chromeMsg` -> `on_appearance`/`on_chrome`, each host event built
+//! exports `reopenMsg` / `appearanceMsg` / `chromeMsg` -> `on_reopen`/`on_appearance`/`on_chrome`, each host event built
 //! structurally by field name from the core's declared records (the
 //! effects-routing rule applied to the app shell; every shape mismatch
 //! is a teaching compile error re-deriving the frontend's NS1033).
@@ -746,6 +746,10 @@ pub fn TsUiAppWithFeatures(comptime core: type, comptime features: ui_app.UiAppF
                     @panic("TsUiApp wires on_drop from the core's dropMsg export - remove the wiring's on_drop");
                 }
                 stamped.on_drop = dropMsgAdapter;
+            }
+            if (comptime @hasDecl(core, "reopenMsg")) {
+                if (options.on_reopen != null) @panic("TsUiApp wires on_reopen from the core's reopenMsg export");
+                stamped.on_reopen = reopenMsgAdapter;
             }
             if (comptime @hasDecl(core, "appearanceMsg")) {
                 if (options.on_appearance != null) {
@@ -2221,6 +2225,14 @@ pub fn TsUiAppWithFeatures(comptime core: type, comptime features: ui_app.UiAppF
             switch (value) {
                 inline else => |payload, tag| return @unionInit(Msg, @tagName(tag), payload),
             }
+        }
+
+        fn reopenMsgAdapter(event: platform.AppReopenEvent) ?Msg {
+            const index = comptime channelArmIndex(core.reopenMsg, "reopenMsg");
+            const arm = @typeInfo(Msg).@"union".fields[index];
+            // The mirror represents a single-field arm by its payload type.
+            if (arm.type != bool) @compileError("reopenMsg requires { hasVisibleWindows: boolean }");
+            return @unionInit(Msg, arm.name, event.has_visible_windows);
         }
 
         /// Map the complete host appearance record into the declared Msg arm.

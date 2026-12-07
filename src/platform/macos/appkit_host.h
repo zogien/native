@@ -41,6 +41,7 @@ typedef enum {
     NATIVE_SDK_APPKIT_EVENT_NOTIFICATION_ACTIVATION = 24,
     NATIVE_SDK_APPKIT_EVENT_WEBVIEW_PROCESS_GONE = 25,
     NATIVE_SDK_APPKIT_EVENT_UPDATE_CHECK_FAILED = 26,
+    NATIVE_SDK_APPKIT_EVENT_APP_REOPENED = 27,
 } native_sdk_appkit_event_kind_t;
 
 /* Wire values shared with platform.WebViewProcessGoneReason. */
@@ -386,6 +387,7 @@ typedef struct {
     const char *update_error;
     size_t update_error_len;
     int update_user_initiated;
+    int has_visible_windows;
 } native_sdk_appkit_event_t;
 
 typedef void (*native_sdk_open_urls_callback_t)(const uint8_t *fields, size_t len, uint64_t received_ms);

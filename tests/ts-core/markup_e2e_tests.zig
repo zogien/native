@@ -114,9 +114,8 @@ const Harness = struct {
         self.harness.null_platform.image_decode = true;
         self.harness.null_platform.window_chrome = config.chrome;
         self.harness.runtime.options.session_recorder = config.recorder;
-        self.app_state = try std.testing.allocator.create(App);
-        errdefer std.testing.allocator.destroy(self.app_state);
-        self.app_state.* = Adapter.init(std.heap.page_allocator, config.core, boardOptions());
+        self.app_state = try Adapter.create(std.heap.page_allocator, config.core, boardOptions());
+        errdefer self.app_state.destroy();
         self.app_state.effects.clock = self.clock.clock();
         self.app = self.app_state.app();
         try self.harness.start(self.app);
@@ -132,8 +131,7 @@ const Harness = struct {
     }
 
     fn destroy(self: *Harness) void {
-        self.app_state.deinit();
-        std.testing.allocator.destroy(self.app_state);
+        self.app_state.destroy();
         self.harness.destroy(std.testing.allocator);
         std.testing.allocator.destroy(self);
     }
@@ -516,6 +514,11 @@ test "the wiring channels drive the core: frame, key, appearance, and chrome" {
     // view build, built by field name into the declared record.
     try std.testing.expectEqual(@as(f64, 52), Bridge.model().chromeTop);
 
+    try h.harness.runtime.dispatchPlatformEvent(h.app, .{ .app_reopened = .{ .has_visible_windows = false } });
+    try std.testing.expectEqualStrings("Welcome back", Bridge.model().banner);
+    try h.harness.runtime.dispatchPlatformEvent(h.app, .{ .app_reopened = .{ .has_visible_windows = true } });
+    try std.testing.expectEqualStrings("Already visible", Bridge.model().banner);
+
     // appearanceMsg: the system flip lands as an ordinary Msg; the
     // declared light/dark enum matches by member name.
     try std.testing.expect(!Bridge.model().dark);
@@ -811,6 +814,8 @@ fn recordBoardSession(buffer: *JournalBuffer, screenshot_dir: []const u8) !struc
     try std.testing.expectEqual(@as(f64, 77_000), Bridge.model().stampMs);
     try h.harness.runtime.dispatchPlatformEvent(h.app, .frame_requested);
 
+    try h.harness.runtime.dispatchPlatformEvent(h.app, .{ .app_reopened = .{ .has_visible_windows = false } });
+
     // The screenshot checkpoint now derives a forced dark scheme + accent
     // purely from model state; replay must reproduce the same pixels.
     try h.menu("board.cycle");
@@ -840,6 +845,7 @@ test "a recorded markup session replays byte-identically with verified fingerpri
     try std.testing.expect(recorded.snapshot.first_done);
     try std.testing.expectEqual(@as(i64, 1), recorded.snapshot.doneCount);
     try std.testing.expectEqual(@as(f64, 77_000), recorded.snapshot.stampMs);
+    try std.testing.expectEqualStrings("Welcome back", recorded.snapshot.banner[0..recorded.snapshot.banner_len]);
 
     // Determinism pin: the same driven session records byte-identical
     // journal bytes — pointer aim points, checkpoint fingerprints, and
@@ -860,10 +866,8 @@ test "a recorded markup session replays byte-identically with verified fingerpri
     });
     defer harness.destroy(std.testing.allocator);
     harness.null_platform.gpu_surfaces = true;
-    const app_state = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(app_state);
-    app_state.* = Adapter.init(std.heap.page_allocator, .{}, boardOptions());
-    defer app_state.deinit();
+    const app_state = try Adapter.create(std.heap.page_allocator, .{}, boardOptions());
+    defer app_state.destroy();
 
     const report = try runtime_ns.replaySession(&harness.runtime, app_state.app(), buffer.journalBytes(), .{
         .verify = true,
@@ -945,10 +949,8 @@ test "a recorded tooltip hover dwell replays its show and hide frames byte-ident
     });
     defer harness.destroy(std.testing.allocator);
     harness.null_platform.gpu_surfaces = true;
-    const app_state = try std.testing.allocator.create(App);
-    defer std.testing.allocator.destroy(app_state);
-    app_state.* = Adapter.init(std.heap.page_allocator, .{}, boardOptions());
-    defer app_state.deinit();
+    const app_state = try Adapter.create(std.heap.page_allocator, .{}, boardOptions());
+    defer app_state.destroy();
 
     const report = try runtime_ns.replaySession(&harness.runtime, app_state.app(), buffer.journalBytes(), .{
         .verify = true,

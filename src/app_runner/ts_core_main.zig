@@ -40,7 +40,7 @@
 //!   host events      the adapter wires the core's opt-in channels from
 //!                    its exports (export exists -> wired): `frameMsg`
 //!                    (presented frames), `keyMsg` (the app-level key
-//!                    fallback), `appearanceMsg`/`chromeMsg` (Msg arms
+//!                    fallback), `reopenMsg`/`appearanceMsg`/`chromeMsg` (Msg arms
 //!                    the host fills structurally), and `dropMsg`
 //!                    (native file drops with source, point, and paths).
 //!   images           app.zon's `.assets.images` entries (`.{ .id = 1,

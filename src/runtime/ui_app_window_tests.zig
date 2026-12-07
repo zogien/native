@@ -1146,10 +1146,21 @@ test "close_policy .hide: the user close hides the window, nothing tears down, a
 
     // The Dock-icon reopen: every policy-hidden window re-shows and the
     // hidden flag clears through the same journaled frame channel.
-    var reopen_buffer: [support.platform.max_windows]support.platform.Event = undefined;
+    var reopen_buffer: [support.platform.max_windows + 1]support.platform.Event = undefined;
+    // An open second window suppresses restoration of the hidden player.
+    const other = try fixture.harness.runtime.createSourcelessShellWindow(.{
+        .label = "library",
+        .width = 400,
+        .height = 300,
+    });
+    const mixed = fixture.harness.null_platform.userReopenApp(&reopen_buffer);
+    try std.testing.expectEqual(@as(usize, 1), mixed.len);
+    try std.testing.expect(mixed[0].app_reopened.has_visible_windows);
+    try fixture.harness.runtime.minimizeWindow(other.id);
     const reopen_events = fixture.harness.null_platform.userReopenApp(&reopen_buffer);
-    try std.testing.expectEqual(@as(usize, 1), reopen_events.len);
+    try std.testing.expectEqual(@as(usize, 2), reopen_events.len);
     try std.testing.expect(!reopen_events[0].window_frame_changed.hidden);
+    try std.testing.expect(!reopen_events[1].app_reopened.has_visible_windows);
     for (reopen_events) |event| try fixture.harness.runtime.dispatchPlatformEvent(fixture.app, event);
     for (fixture.harness.runtime.listWindows(&buffer)) |window| {
         if (window.id != info.id) continue;
@@ -1157,9 +1168,14 @@ test "close_policy .hide: the user close hides the window, nothing tears down, a
         try std.testing.expect(!window.hidden);
     }
 
-    // A reopen with nothing hidden is honestly empty — the host's
-    // default reopen behavior stays in charge.
-    try std.testing.expectEqual(@as(usize, 0), fixture.harness.null_platform.userReopenApp(&reopen_buffer).len);
+    const visible = fixture.harness.null_platform.userReopenApp(&reopen_buffer);
+    try std.testing.expectEqual(@as(usize, 1), visible.len);
+    try std.testing.expect(visible[0].app_reopened.has_visible_windows);
+
+    try fixture.harness.runtime.minimizeWindow(info.id);
+    const minimized = fixture.harness.null_platform.userReopenApp(&reopen_buffer);
+    try std.testing.expectEqual(@as(usize, 1), minimized.len);
+    try std.testing.expect(!minimized[0].app_reopened.has_visible_windows);
 }
 
 test "an app-driven close of a policy-hidden window clears hidden with open, and rolls it back on platform failure" {
@@ -1342,8 +1358,12 @@ test "the modeled host mirrors the app close of a hidden window, and the reopen 
 
     // The Dock reopen after the close: NO frame event for the closed
     // window — nothing hidden-and-open remains to re-show.
-    var reopen_buffer: [support.platform.max_windows]support.platform.Event = undefined;
-    try std.testing.expectEqual(@as(usize, 0), fixture.harness.null_platform.userReopenApp(&reopen_buffer).len);
+    var reopen_buffer: [support.platform.max_windows + 1]support.platform.Event = undefined;
+    {
+        const events = fixture.harness.null_platform.userReopenApp(&reopen_buffer);
+        try std.testing.expectEqual(@as(usize, 1), events.len);
+        try std.testing.expect(!events[0].app_reopened.has_visible_windows);
+    }
 
     // The reopen's liveness check must hold on its own, not lean on the
     // close mirror's hidden clear: model a host whose close path forgot
@@ -1352,7 +1372,11 @@ test "the modeled host mirrors the app close of a hidden window, and the reopen 
     for (fixture.harness.null_platform.windows[0..fixture.harness.null_platform.window_count]) |*window| {
         if (window.id == info.id) window.hidden = true;
     }
-    try std.testing.expectEqual(@as(usize, 0), fixture.harness.null_platform.userReopenApp(&reopen_buffer).len);
+    {
+        const events = fixture.harness.null_platform.userReopenApp(&reopen_buffer);
+        try std.testing.expectEqual(@as(usize, 1), events.len);
+        try std.testing.expect(!events[0].app_reopened.has_visible_windows);
+    }
 
     // No events dispatched, so the runtime table is untouched: the
     // window stays closed, un-hidden, never re-focused.
