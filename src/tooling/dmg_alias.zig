@@ -40,6 +40,10 @@ pub fn background(arena: std.mem.Allocator, root: std.Io.Dir, volume: []const u8
     const vol = try catalogInfo(root, ".");
     const folder = try catalogInfo(root, ".background");
     const file = try catalogInfo(root, relative);
+    return encode(arena, volume, name, relative, vol, folder.cnid, file);
+}
+
+fn encode(arena: std.mem.Allocator, volume: []const u8, name: []const u8, relative: []const u8, vol: CatalogInfo, folder_cnid: u32, file: CatalogInfo) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     try w.splatByteAll(0, 6); // application signature and record length
@@ -48,7 +52,7 @@ pub fn background(arena: std.mem.Allocator, root: std.Io.Dir, volume: []const u8
     try pascal(w, 28, volume);
     try w.writeInt(u32, vol.created, .big);
     try w.writeAll("H+\x00\x00"); // HFS+, local disk
-    try w.writeInt(u32, folder.cnid, .big);
+    try w.writeInt(u32, folder_cnid, .big);
     try pascal(w, 64, name);
     try w.writeInt(u32, file.cnid, .big);
     try w.writeInt(u32, file.created, .big);
@@ -59,7 +63,7 @@ pub fn background(arena: std.mem.Allocator, root: std.Io.Dir, volume: []const u8
     try tag(w, 0, ".background");
     try tag(w, 16, &std.mem.toBytes(std.mem.nativeToBig(u64, @as(u64, vol.created) << 16)));
     try tag(w, 17, &std.mem.toBytes(std.mem.nativeToBig(u64, @as(u64, file.created) << 16)));
-    try tag(w, 1, &std.mem.toBytes(std.mem.nativeToBig(u32, folder.cnid)));
+    try tag(w, 1, &std.mem.toBytes(std.mem.nativeToBig(u32, folder_cnid)));
     try tag(w, 2, try std.fmt.allocPrint(arena, "{s}:.background:\x00{s}", .{ volume, name }));
     try unicodeTag(arena, w, 14, name);
     try unicodeTag(arena, w, 15, volume);
@@ -71,4 +75,31 @@ pub fn background(arena: std.mem.Allocator, root: std.Io.Dir, volume: []const u8
     const bytes = out.written();
     std.mem.writeInt(u16, bytes[4..6], @intCast(bytes.len), .big);
     return bytes;
+}
+
+test "HFS+ background alias stores catalog IDs, mount hint and full Unicode volume name" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const bytes = try encode(scratch.allocator(), "演示", "background.tiff", ".background/background.tiff", .{ .cnid = 2, .created = 1000 }, 27, .{ .cnid = 28, .created = 1001 });
+    try std.testing.expectEqual(bytes.len, std.mem.readInt(u16, bytes[4..6], .big));
+    try std.testing.expectEqual(2, std.mem.readInt(u16, bytes[6..8], .big));
+    try std.testing.expectEqual(27, std.mem.readInt(u32, bytes[46..50], .big));
+    try std.testing.expectEqual(28, std.mem.readInt(u32, bytes[114..118], .big));
+    var tags = std.Io.Reader.fixed(bytes[150..]);
+    var found: usize = 0;
+    while (true) {
+        const id = try tags.takeInt(i16, .big);
+        const count = try tags.takeInt(u16, .big);
+        const value = try tags.take(count);
+        try tags.discardAll(count % 2);
+        switch (id) {
+            -1 => break,
+            15 => try std.testing.expectEqualSlices(u8, "\x00\x02\x6f\x14\x79\x3a", value),
+            18 => try std.testing.expectEqualStrings("/.background/background.tiff", value),
+            19 => try std.testing.expectEqualStrings("/Volumes/演示", value),
+            else => continue,
+        }
+        found += 1;
+    }
+    try std.testing.expectEqual(3, found);
 }

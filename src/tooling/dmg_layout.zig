@@ -86,3 +86,49 @@ fn addPosition(arena: std.mem.Allocator, records: *std.ArrayList(store.Record), 
     for ([_]u32{ position.x, position.y, 0xffffffff, 0xffff0000 }) |v| try w.writeInt(u32, v, .big);
     try records.append(arena, .{ .name = name, .code = "Iloc", .kind = .blob, .data = data });
 }
+
+const check = @import("dmg_layout_test.zig").check;
+
+test "DMG layout saves the default canvas and install positions" {
+    try check(encode, .{}, "Demo.app", "generated TIFF alias", &.{ .{ "Demo.app", 166, 182 }, .{ "Applications", 486, 182 } });
+}
+
+test "DMG layout saves the custom canvas, picture and icon settings" {
+    try check(encode, .{
+        .window_width = 720,
+        .window_height = 440,
+        .icon_size = 144,
+        .app_position = .{ .x = 180, .y = 210 },
+        .applications_position = .{ .x = 540, .y = 210 },
+    }, "Demo.app", "custom JPEG alias", &.{ .{ "Demo.app", 180, 210 }, .{ "Applications", 540, 210 } });
+}
+
+test "DMG layout omits the disabled Applications link" {
+    try check(encode, .{ .applications_link = false }, "Demo.app", "picture", &.{.{ "Demo.app", 166, 182 }});
+}
+
+test "DMG layout saves explicit file and link names and positions" {
+    try check(encode, .{ .items = &.{
+        .{ .kind = .app, .position = .{ .x = 150, .y = 170 } },
+        .{ .kind = .file, .path = "docs/read.pdf", .name = "Read \"Me\".pdf", .position = .{ .x = 260, .y = 330 } },
+        .{ .kind = .link, .path = "/Library/QuickLook", .position = .{ .x = 400, .y = 330 } },
+    } }, "Demo.app", "picture", &.{ .{ "Demo.app", 150, 170 }, .{ "Read \"Me\".pdf", 260, 330 }, .{ "QuickLook", 400, 330 } });
+}
+
+test "DMG layout preserves Chinese names and UTF-16 surrogate pairs" {
+    try check(encode, .{}, "中文 🧭.app", "picture", &.{ .{ "中文 🧭.app", 166, 182 }, .{ "Applications", 486, 182 } });
+}
+
+test "DMG layout reads back a full manifest across multiple tree pages" {
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    var items: [64]manifest.DmgItemMetadata = undefined;
+    var positions: [64]@import("dmg_layout_test.zig").Position = undefined;
+    for (&items, &positions, 0..) |*item, *pos, i| {
+        const name = if (i == 0) "Demo.app" else try std.fmt.allocPrint(scratch.allocator(), "file-{d}-" ++ "x" ** 240, .{i});
+        const x: u16 = @intCast(i + 80);
+        item.* = .{ .kind = if (i == 0) .app else .file, .name = name, .position = .{ .x = x, .y = 180 } };
+        pos.* = .{ name, x, 180 };
+    }
+    try check(encode, .{ .items = &items }, "Demo.app", "picture", &positions);
+}
