@@ -16,6 +16,15 @@ static native_sdk_dialog_buttons_t NativeSdkAddAlertButtons(NSAlert *alert, cons
     };
     native_sdk_dialog_buttons_t buttons = native_sdk_dialog_buttons(labels[1] != nil, labels[2] != nil);
     for (int i = 0; i < buttons.count; i++) [alert addButtonWithTitle:labels[buttons.roles[i]]];
+    int cancelIndex = native_sdk_dialog_cancel_index(buttons, opts->cancel_role);
+    if (cancelIndex >= 0) {
+        // AppKit may already have given Escape to a button titled "Cancel".
+        for (NSButton *button in alert.buttons) {
+            if ([button.keyEquivalent isEqualToString:@"\e"]) button.keyEquivalent = @"";
+        }
+        alert.buttons[cancelIndex].keyEquivalent = @"\e";
+        alert.buttons[cancelIndex].keyEquivalentModifierMask = 0;
+    }
     return buttons;
 }
 

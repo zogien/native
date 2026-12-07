@@ -497,6 +497,10 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
                         .primary_button = primary,
                         .secondary_button = secondary,
                         .tertiary_button = tertiary,
+                        .cancel_role = if (json.fieldValue(payload, "cancelRole") != null) role: {
+                            const name = jsonStringField(payload, "cancelRole", storage) orelse return error.InvalidDialogOptions;
+                            break :role std.meta.stringToEnum(platform.MessageDialogResult, name) orelse return error.InvalidDialogOptions;
+                        } else null,
                     } };
                 },
             }

@@ -1593,6 +1593,8 @@ pub const MessageDialogOptions = struct {
     primary_button: []const u8 = "OK",
     secondary_button: []const u8 = "",
     tertiary_button: []const u8 = "",
+    /// Escape or a user dismissal selects this labelled secondary or tertiary button.
+    cancel_role: ?MessageDialogResult = null,
 };
 
 /// Identifies one asynchronous dialog (`PlatformServices.requestDialog`).

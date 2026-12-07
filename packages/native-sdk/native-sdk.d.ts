@@ -542,6 +542,7 @@ export interface NativeSdkMessageDialogOptions {
   primaryButton?: string;
   secondaryButton?: string;
   tertiaryButton?: string;
+  cancelRole?: "secondary" | "tertiary";
 }
 
 export interface NativeSdkOpenUrlOptions {
@@ -716,7 +717,7 @@ export interface NativeSdkApi {
   dialogs: {
     openFile(options?: NativeSdkOpenFileOptions): Promise<string[] | null>;
     saveFile(options?: NativeSdkSaveFileOptions): Promise<string | null>;
-    showMessage(options?: NativeSdkMessageDialogOptions): Promise<"primary" | "secondary" | "tertiary">;
+    showMessage(options?: NativeSdkMessageDialogOptions): Promise<"primary" | "secondary" | "tertiary" | "dismissed">;
   };
   clipboard: {
     readText(): Promise<string>;

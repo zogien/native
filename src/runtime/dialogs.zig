@@ -364,6 +364,7 @@ fn copyOptions(allocator: std.mem.Allocator, options: platform.DialogOptions) !p
         } },
         .message => |message| .{ .message = .{
             .style = message.style,
+            .cancel_role = message.cancel_role,
             .title = try allocator.dupe(u8, message.title),
             .message = try allocator.dupe(u8, message.message),
             .informative_text = try allocator.dupe(u8, message.informative_text),

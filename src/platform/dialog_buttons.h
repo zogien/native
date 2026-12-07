@@ -25,4 +25,12 @@ static inline int native_sdk_dialog_button_role(native_sdk_dialog_buttons_t butt
     return index >= 0 && index < buttons.count ? buttons.roles[index] : -1;
 }
 
+/* The C options use zero (also primary) for an unspecified cancel role. */
+static inline int native_sdk_dialog_cancel_index(native_sdk_dialog_buttons_t buttons, int cancel_role) {
+    for (int i = 1; i < buttons.count; i++) {
+        if (buttons.roles[i] == cancel_role) return i;
+    }
+    return -1;
+}
+
 #endif

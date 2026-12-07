@@ -35,6 +35,7 @@
 
 #include "gpu_surface_renderer.h"
 #include "../webview_window_drag.h"
+#include "../dialog_buttons.h"
 
 /* NATIVE_SDK_ALLOW_WEBVIEW2_STUB is the build graph's declaration that
  * this app uses no web layer, and it wins over header visibility: on a
@@ -404,6 +405,7 @@ struct WindowsMessageDialogOpts {
     size_t secondary_button_len;
     const char *tertiary_button;
     size_t tertiary_button_len;
+    int cancel_role; /* 0 = unspecified, 1 = secondary, 2 = tertiary */
 };
 
 /* An asynchronous dialog request: kind is kDialogOpen, kDialogSave or
@@ -788,6 +790,7 @@ struct DialogRequest {
     std::string primary_button;
     std::string secondary_button;
     std::string tertiary_button;
+    int cancel_role = 0;
     /* Under DialogQueue::mutex: the dialog's thread while it runs (zero
      * before and after), and whether the app asked to close it. */
     DWORD thread_id = 0;
@@ -8274,6 +8277,7 @@ static DialogRequest messageDialogSpec(const WindowsMessageDialogOpts *opts) {
     spec.primary_button = slice(opts->primary_button, opts->primary_button_len);
     spec.secondary_button = slice(opts->secondary_button, opts->secondary_button_len);
     spec.tertiary_button = slice(opts->tertiary_button, opts->tertiary_button_len);
+    spec.cancel_role = opts->cancel_role;
     return spec;
 }
 
@@ -8398,6 +8402,20 @@ static HRESULT runTaskDialog(TaskDialogIndirectFn task_dialog, HWND owner, const
     return task_dialog(&config, pressed, nullptr, nullptr);
 }
 
+/* A user dismissal without a cancel role has no asynchronous answer.
+ * The legacy synchronous API requires a visible button. */
+static int taskDialogButton(const DialogRequest &spec, int pressed, bool synchronous) {
+    if (pressed >= 100 && pressed <= 102) return pressed - 100;
+    if (pressed == IDCANCEL) {
+        if (spec.cancel_role) return spec.cancel_role;
+        if (synchronous) {
+            auto buttons = native_sdk_dialog_buttons(!spec.secondary_button.empty(), !spec.tertiary_button.empty());
+            return buttons.roles[buttons.count > 1 ? 1 : 0];
+        }
+    }
+    return synchronous ? NATIVE_SDK_DIALOG_PRIMARY : -1;
+}
+
 /* The comctl32 v5 fallback: MessageBoxW, returning its IDOK-style code
  * (0 when it failed). messageBoxButton maps that to 0/1/2. */
 static int runMessageBox(HWND owner, const DialogRequest &spec) {
@@ -8417,8 +8435,12 @@ static int runMessageBox(HWND owner, const DialogRequest &spec) {
 }
 
 static int messageBoxButton(const DialogRequest &spec, int result) {
+    if (result == IDCANCEL && spec.cancel_role) return spec.cancel_role;
     if (!spec.secondary_button.empty() && !spec.tertiary_button.empty()) {
-        if (result == IDNO) return 1;
+        // With three fixed captions, No takes the role left over after Cancel.
+        if (result == IDNO) {
+            return spec.cancel_role == NATIVE_SDK_DIALOG_SECONDARY ? NATIVE_SDK_DIALOG_TERTIARY : NATIVE_SDK_DIALOG_SECONDARY;
+        }
         if (result == IDCANCEL) return 2;
         return 0;
     }
@@ -8471,11 +8493,12 @@ static void runDialogRequest(DialogRequest &request) {
         const HRESULT hr = runTaskDialog(task_dialog, request.owner, request, &pressed);
         if (FAILED(hr)) {
             request.outcome = kDialogFailed;
-        } else if (pressed >= 100 && pressed <= 102) {
-            request.outcome = kDialogSelected;
-            request.button = pressed - 100;
         } else {
-            request.outcome = kDialogCancelled;
+            const int button = taskDialogButton(request, pressed, false);
+            if (button >= 0) {
+                request.button = button;
+                request.outcome = kDialogSelected;
+            }
         }
         return;
     }
@@ -8483,10 +8506,7 @@ static void runDialogRequest(DialogRequest &request) {
     if (result == 0) {
         request.outcome = kDialogFailed;
     } else {
-        // A message box closed by WM_CLOSE reports a button anyway; one
-        // the app cancelled is no answer.
-        std::lock_guard<std::mutex> lock(t_dialog_queue->mutex);
-        request.outcome = request.cancel_requested ? kDialogCancelled : kDialogSelected;
+        request.outcome = kDialogSelected;
         request.button = messageBoxButton(request, result);
     }
 }
@@ -8516,6 +8536,8 @@ static void runDialogThread(std::shared_ptr<DialogQueue> queue, std::shared_ptr<
         }
     }
     std::lock_guard<std::mutex> lock(queue->mutex);
+    // WM_CLOSE from cancelDialog or owner teardown is not a user choice.
+    if (request->kind == kDialogMessage && request->cancel_requested) request->outcome = kDialogCancelled;
     request->thread_id = 0;
     queue->finished.push_back(request);
     if (queue->loop_window) PostMessageW(queue->loop_window, kWakeMessage, 0, 0);
@@ -9969,8 +9991,7 @@ size_t native_sdk_windows_show_save_dialog(Host *host, const WindowsSaveDialogOp
 /* Returns the pressed button (0 primary, 1 secondary, 2 tertiary), or -1
  * when a session end left the dialog unanswered: it was cancelled to let
  * the app's dispatch unwind (endSession), or never shown because one is
- * unwinding. Closing a task dialog otherwise reports the primary button,
- * which must not stand in for an answer nobody gave. */
+ * unwinding. */
 int native_sdk_windows_show_message_dialog(Host *host, const WindowsMessageDialogOpts *opts) {
     if (!host || !opts) return 0;
     if (host->session_ending) return -1;
@@ -9980,9 +10001,7 @@ int native_sdk_windows_show_message_dialog(Host *host, const WindowsMessageDialo
         HRESULT hr = runTaskDialog(task_dialog, parentWindow(host), spec, &pressed);
         if (host->session_ending) return -1;
         if (FAILED(hr)) return 0;
-        if (pressed == 101) return 1;
-        if (pressed == 102) return 2;
-        return 0;
+        return taskDialogButton(spec, pressed, true);
     }
     const int result = runMessageBox(parentWindow(host), spec);
     if (host->session_ending) return -1;

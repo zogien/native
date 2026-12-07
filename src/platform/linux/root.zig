@@ -249,6 +249,7 @@ const GtkMessageDialogOpts = extern struct {
     secondary_button_len: usize,
     tertiary_button: [*]const u8,
     tertiary_button_len: usize,
+    cancel_role: c_int,
 };
 
 const GtkDialogRequest = extern struct {
@@ -1448,6 +1449,7 @@ fn gtkMessageDialogOpts(options: platform_mod.MessageDialogOptions) GtkMessageDi
         .secondary_button_len = options.secondary_button.len,
         .tertiary_button = options.tertiary_button.ptr,
         .tertiary_button_len = options.tertiary_button.len,
+        .cancel_role = if (options.cancel_role) |role| @intFromEnum(role) else 0,
     };
 }
 
