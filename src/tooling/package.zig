@@ -2978,7 +2978,7 @@ fn createMacosDmg(allocator: std.mem.Allocator, io: std.Io, options: PackageOpti
     {
         var root = try cwd.openDir(io, mount_path, .{});
         defer root.close(io);
-        dmg_layout.write(allocator, io, root, dmg, volume_name, app_name, background_name) catch |err| {
+        dmg_layout.write(allocator, io, root, dmg, app_name, background_name) catch |err| {
             std.debug.print("error: could not write the DMG window layout to .DS_Store: {s}\n", .{@errorName(err)});
             return err;
         };

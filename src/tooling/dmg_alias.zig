@@ -19,7 +19,8 @@ fn unicodeTag(arena: std.mem.Allocator, w: *std.Io.Writer, id: i16, name: []cons
 }
 
 fn pascal(w: *std.Io.Writer, size: usize, name: []const u8) !void {
-    const len = @min(size - 1, name.len);
+    var len = @min(size - 1, name.len);
+    while (len < name.len and name[len] & 0xc0 == 0x80) len -= 1;
     try w.writeByte(@intCast(len));
     try w.writeAll(name[0..len]);
     try w.splatByteAll(0, size - 1 - len);
@@ -34,9 +35,34 @@ fn catalogInfo(dir: std.Io.Dir, path: [:0]const u8) !CatalogInfo {
     return .{ .cnid = @intCast(stat.ino), .created = @truncate(@as(u64, @intCast(stat.birthtimespec.sec + 2082844800))) };
 }
 
-pub fn background(arena: std.mem.Allocator, root: std.Io.Dir, volume: []const u8, name: []const u8) ![]const u8 {
+// Darwin's <sys/attr.h> packs a variable-length volume name after an
+// attrreference_t. Its offset is relative to the reference, not the buffer.
+const VolumeAttributes = extern struct {
+    bitmap_count: u16 = 5,
+    reserved: u16 = 0,
+    common: u32 = 0,
+    volume: u32 = 0x80002000, // ATTR_VOL_INFO | ATTR_VOL_NAME
+    directory: u32 = 0,
+    file: u32 = 0,
+    fork: u32 = 0,
+};
+extern "c" fn fgetattrlist(fd: c_int, attrs: *const VolumeAttributes, buf: [*]u8, size: usize, options: c_uint) c_int;
+
+fn mountedVolumeName(arena: std.mem.Allocator, root: std.Io.Dir) ![]const u8 {
+    var bytes: [1024]u8 align(4) = undefined;
+    if (fgetattrlist(root.handle, &.{}, &bytes, bytes.len, 0) != 0) return error.DmgVolumeNameUnavailable;
+    const size = std.mem.readInt(u32, bytes[0..4], .little);
+    const offset = std.mem.readInt(u32, bytes[4..8], .little);
+    const len = std.mem.readInt(u32, bytes[8..12], .little); // Includes the terminating NUL.
+    if (size > bytes.len or size < 12 or offset < 8 or offset > size - 4 or len < 2 or len > size - 4 - offset)
+        return error.InvalidDmgVolumeName;
+    return arena.dupe(u8, bytes[4 + offset ..][0 .. len - 1]);
+}
+
+pub fn background(arena: std.mem.Allocator, root: std.Io.Dir, name: []const u8) ![]const u8 {
     if (@import("builtin").os.tag != .macos) return error.UnsupportedHost;
     const relative = try std.fmt.allocPrintSentinel(arena, ".background/{s}", .{name}, 0);
+    const volume = try mountedVolumeName(arena, root);
     const vol = try catalogInfo(root, ".");
     const folder = try catalogInfo(root, ".background");
     const file = try catalogInfo(root, relative);
@@ -102,4 +128,11 @@ test "HFS+ background alias stores catalog IDs, mount hint and full Unicode volu
         found += 1;
     }
     try std.testing.expectEqual(3, found);
+}
+
+test "legacy alias volume name truncates at a whole UTF-8 character" {
+    var bytes: [28]u8 = undefined;
+    var w = std.Io.Writer.fixed(&bytes);
+    try pascal(&w, bytes.len, "A十个字符以上的中文卷名");
+    try std.testing.expectEqualStrings("A十个字符以上的中", bytes[1..][0..bytes[0]]);
 }

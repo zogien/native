@@ -5,11 +5,11 @@ const manifest = @import("manifest.zig");
 const plist = @import("dmg_plist.zig");
 const store = @import("ds_store.zig");
 
-pub fn write(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, dmg: manifest.DmgMetadata, volume: []const u8, app: []const u8, background: []const u8) !void {
+pub fn write(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, dmg: manifest.DmgMetadata, app: []const u8, background: []const u8) !void {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const picture = try alias.background(arena, root, volume, background);
+    const picture = try alias.background(arena, root, background);
     const bytes = try encode(arena, dmg, app, picture, displayHeight());
     try root.writeFile(io, .{ .sub_path = ".DS_Store", .data = bytes });
 }
