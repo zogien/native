@@ -639,6 +639,7 @@ fn packageUpdateHelper(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir
 }
 
 pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) !PackageStats {
+    const target = try packageFileTarget(io, options, .macos);
     const minimum = manifest_tool.macos_version.resolve(options.metadata.macos_minimum, options.web_engine == .chromium) catch |err| {
         std.debug.print("error: {s}\n", .{manifest_tool.macos_version.message(err)});
         return err;
@@ -691,7 +692,7 @@ pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: Package
         try copyMacosCefRuntime(allocator, io, package_dir, options.cef_dir);
     }
     try packageUpdateHelper(allocator, io, package_dir, options);
-    try copyPackageFiles(allocator, io, package_dir, options);
+    try copyPackageFiles(allocator, io, package_dir, options, target);
     const signing_verified = try runSigning(allocator, io, package_dir, options);
 
     return .{
@@ -707,6 +708,7 @@ pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: Package
 }
 
 fn createDesktopArtifact(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) !PackageStats {
+    const target = try packageFileTarget(io, options, if (options.target == .windows) .windows else .linux);
     var cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, options.output_path);
     var dir = try cwd.openDir(io, options.output_path, .{});
@@ -829,7 +831,7 @@ fn createDesktopArtifact(allocator: std.mem.Allocator, io: std.Io, options: Pack
         try copyDesktopCefRuntime(allocator, io, dir, options.target, options.cef_dir);
     }
     try writeReport(allocator, dir, io, "package-manifest.zon", options, executable_name, bundle_stats.asset_count, windows_subsystem);
-    try copyPackageFiles(allocator, io, dir, options);
+    try copyPackageFiles(allocator, io, dir, options, target);
     return .{ .path = options.output_path, .artifact_name = std.fs.path.basename(options.output_path), .target = options.target, .asset_count = bundle_stats.asset_count, .web_engine = options.web_engine, .web_layer = webLayerFor(options), .windows_subsystem = windows_subsystem };
 }
 
@@ -1917,18 +1919,26 @@ fn elfStringAt(strtab: []const u8, offset: u64) ?[]const u8 {
 /// field. Anything unrecognized falls back to x64, the default Windows
 /// build target.
 pub fn peExecutableIsArm64(io: std.Io, path: []const u8) !bool {
+    return (try peExecutableArch(io, path)) == .aarch64;
+}
+
+fn peExecutableArch(io: std.Io, path: []const u8) !?manifest_tool.PackageArch {
     var file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var read_buffer: [4096]u8 = undefined;
     var reader = file.reader(io, &read_buffer);
     var header: [4096]u8 = undefined;
     const len = try reader.interface.readSliceShort(&header);
-    if (len < 0x40 or header[0] != 'M' or header[1] != 'Z') return false;
+    if (len < 0x40 or header[0] != 'M' or header[1] != 'Z') return null;
     const pe_offset: usize = std.mem.readInt(u32, header[0x3c..0x40], .little);
-    if (pe_offset + 6 > len) return false;
-    if (!std.mem.eql(u8, header[pe_offset..][0..4], "PE\x00\x00")) return false;
+    if (pe_offset > len - 6) return null;
+    if (!std.mem.eql(u8, header[pe_offset..][0..4], "PE\x00\x00")) return null;
     const machine = std.mem.readInt(u16, header[pe_offset + 4 ..][0..2], .little);
-    return machine == 0xaa64;
+    return switch (machine) {
+        0x8664 => .x86_64,
+        0xaa64 => .aarch64,
+        else => null,
+    };
 }
 
 fn copyFileToDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, source_path: []const u8, dest_subpath: []const u8) !void {
@@ -1960,28 +1970,44 @@ fn checkArchitectures(path: []const u8, required: []const u8, available: []const
     }
 }
 
-fn copyPackageFiles(allocator: std.mem.Allocator, io: std.Io, package_dir: std.Io.Dir, options: PackageOptions) !void {
+fn packageFileTarget(io: std.Io, options: PackageOptions, platform: manifest_tool.DesktopTarget) !manifest_tool.PackageFileTarget {
+    if (manifest_tool.packagePlatformError(options.metadata)) |message| {
+        std.debug.print("error: {s}\n", .{message});
+        return error.InvalidPackagePlatforms;
+    }
+    if (!manifest_tool.packageFilesNeedArch(options.metadata, platform)) return .{ .platform = platform };
+    if (options.binary_path) |path| {
+        const arch: ?manifest_tool.PackageArch = switch (platform) {
+            .windows => peExecutableArch(io, path) catch null,
+            .linux => if (linux_appimage.executableArchAtPath(io, path)) |arch| switch (arch) {
+                .x86_64 => .x86_64,
+                .aarch64 => .aarch64,
+            } else |_| null,
+            .macos => unreachable,
+        };
+        if (arch) |detected| return .{ .platform = platform, .arch = detected };
+    }
+    std.debug.print("error: architecture-specific package entries need --binary <path> to a {t} x86_64 or aarch64 app executable\n", .{platform});
+    return error.UnknownPackageArchitecture;
+}
+
+fn copyPackageFiles(allocator: std.mem.Allocator, io: std.Io, package_dir: std.Io.Dir, options: PackageOptions, target: manifest_tool.PackageFileTarget) !void {
     const meta = options.metadata;
     if (meta.external_bin.len == 0 and meta.resources.len == 0) return;
     const macos = options.target == .macos;
-    const windows = options.target == .windows;
     const project = try std.Io.Dir.cwd().openDir(io, options.project_dir, .{});
     defer project.close(io);
-    try manifest_tool.checkPackageFiles(io, project, meta, switch (options.target) {
-        .macos => .macos,
-        .windows => .windows,
-        .linux => .linux,
-        else => unreachable,
-    });
+    try manifest_tool.checkPackageFiles(io, project, meta, target, .package);
     const bin_dir = try package_dir.openDir(io, if (macos) "Contents/MacOS" else "bin", .{ .follow_symlinks = false });
     defer bin_dir.close(io);
-    const app_archs = if (macos and meta.external_bin.len != 0 and options.binary_path != null)
-        try macosArchitectures(allocator, io, options.binary_path.?)
-    else
-        null;
+    var app_archs: ?[]u8 = null;
     defer if (app_archs) |archs| allocator.free(archs);
     for (meta.external_bin) |bin| {
+        if (!target.matches(bin.platforms)) continue;
         if (macos) {
+            if (app_archs == null) {
+                if (options.binary_path) |path| app_archs = try macosArchitectures(allocator, io, path);
+            }
             const source = try std.fs.path.join(allocator, &.{ options.project_dir, bin.path });
             defer allocator.free(source);
             const slices = try macosArchitectures(allocator, io, source);
@@ -1993,19 +2019,24 @@ fn copyPackageFiles(allocator: std.mem.Allocator, io: std.Io, package_dir: std.I
     }
     const resources = try package_dir.openDir(io, if (macos) "Contents/Resources" else "resources", .{ .follow_symlinks = false });
     defer resources.close(io);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var paths: ResourcePaths = .{ .arena = arena.allocator(), .platform = target.platform };
     for (meta.resources) |resource| {
+        if (!target.matches(resource.platforms)) continue;
         // runSigning writes its plan after the payload has been assembled.
         if (macos and std.ascii.eqlIgnoreCase(resource.target[0 .. std.mem.indexOfScalar(u8, resource.target, '/') orelse resource.target.len], "signing-plan.txt"))
             return error.PackageNameConflict;
-        const parent = try openResourceParent(io, resources, std.fs.path.dirnamePosix(resource.target) orelse "");
+        const parent = try openResourceParent(io, resources, std.fs.path.dirnamePosix(resource.target) orelse "", &paths);
         defer parent.close(io);
-        const name = std.fs.path.basenamePosix(resource.target);
-        if ((try project.statFile(io, resource.path, .{})).kind == .directory) {
+        const kind = (try project.statFile(io, resource.path, .{})).kind;
+        const name = try paths.claim(resource.target, kind);
+        if (kind == .directory) {
             const src = try project.realPathFileAlloc(io, resource.path, allocator);
             defer allocator.free(src);
-            const target = try openResourceDirectory(io, parent, name);
-            defer target.close(io);
-            const dest = try target.realPathFileAlloc(io, ".", allocator);
+            const dest_dir = try openResourceDirectory(io, parent, name);
+            defer dest_dir.close(io);
+            const dest = try dest_dir.realPathFileAlloc(io, ".", allocator);
             defer allocator.free(dest);
             const relative = try std.fs.path.relative(allocator, src, null, src, dest);
             defer allocator.free(relative);
@@ -2013,7 +2044,7 @@ fn copyPackageFiles(allocator: std.mem.Allocator, io: std.Io, package_dir: std.I
                 return error.ResourceContainsDestination;
             const source = try project.openDir(io, resource.path, .{ .iterate = true });
             defer source.close(io);
-            try copyResourceDirectory(io, source, target, windows);
+            try copyResourceDirectory(io, source, dest_dir, resource.target, &paths);
         } else {
             try copyNewFile(project, resource.path, parent, name, io);
         }
@@ -2027,6 +2058,31 @@ fn copyNewFile(source: std.Io.Dir, path: []const u8, destination: std.Io.Dir, na
     };
 }
 
+/// Track actual output entries using the target's case rules even when staging on
+/// another filesystem. Shared directories keep the spelling of their first entry.
+const ResourcePaths = struct {
+    arena: std.mem.Allocator,
+    platform: manifest_tool.DesktopTarget,
+    entries: std.StringHashMapUnmanaged(Entry) = .empty,
+
+    const Entry = struct { name: []const u8, kind: std.Io.File.Kind };
+
+    fn claim(self: *ResourcePaths, path: []const u8, kind: std.Io.File.Kind) ![]const u8 {
+        const name = std.fs.path.basenamePosix(path);
+        // On Linux exact-name conflicts are already caught by the exclusive copy.
+        if (self.platform == .linux) return name;
+        const key = try std.ascii.allocLowerString(self.arena, path);
+        const slot = try self.entries.getOrPut(self.arena, key);
+        if (slot.found_existing) {
+            if (kind == .directory and slot.value_ptr.kind == .directory) return slot.value_ptr.name;
+            std.debug.print("error: duplicate resource destination '{s}'\n", .{path});
+            return error.PathAlreadyExists;
+        }
+        slot.value_ptr.* = .{ .name = name, .kind = kind };
+        return name;
+    }
+};
+
 fn openResourceDirectory(io: std.Io, parent: std.Io.Dir, name: []const u8) !std.Io.Dir {
     parent.createDir(io, name, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
@@ -2035,30 +2091,32 @@ fn openResourceDirectory(io: std.Io, parent: std.Io.Dir, name: []const u8) !std.
     return parent.openDir(io, name, .{ .follow_symlinks = false });
 }
 
-fn openResourceParent(io: std.Io, resources: std.Io.Dir, path: []const u8) !std.Io.Dir {
+fn openResourceParent(io: std.Io, resources: std.Io.Dir, path: []const u8, paths: *ResourcePaths) !std.Io.Dir {
     var dir = try resources.openDir(io, ".", .{});
     errdefer dir.close(io);
-    var components = std.mem.tokenizeScalar(u8, path, '/');
+    var components = std.fs.path.ComponentIterator(.posix, u8).init(path);
     while (components.next()) |component| {
-        const next = try openResourceDirectory(io, dir, component);
+        const next = try openResourceDirectory(io, dir, try paths.claim(component.path, .directory));
         dir.close(io);
         dir = next;
     }
     return dir;
 }
 
-fn copyResourceDirectory(io: std.Io, source: std.Io.Dir, target: std.Io.Dir, windows: bool) !void {
+fn copyResourceDirectory(io: std.Io, source: std.Io.Dir, target: std.Io.Dir, target_path: []const u8, paths: *ResourcePaths) !void {
     var entries = source.iterate();
     while (try entries.next(io)) |entry| {
-        try manifest_tool.validatePackageComponent(entry.name, windows);
+        try manifest_tool.validatePackageComponent(entry.name, paths.platform == .windows);
+        const path = if (paths.platform == .linux) entry.name else try std.mem.join(paths.arena, "/", &.{ target_path, entry.name });
+        const name = try paths.claim(path, entry.kind);
         switch (entry.kind) {
-            .file => try copyNewFile(source, entry.name, target, entry.name, io),
+            .file => try copyNewFile(source, entry.name, target, name, io),
             .directory => {
                 const from = try source.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false });
                 defer from.close(io);
-                const to = try openResourceDirectory(io, target, entry.name);
+                const to = try openResourceDirectory(io, target, name);
                 defer to.close(io);
-                try copyResourceDirectory(io, from, to, windows);
+                try copyResourceDirectory(io, from, to, path, paths);
             },
             else => return error.UnsupportedResourceEntry,
         }
@@ -2273,10 +2331,15 @@ fn copyTree(allocator: std.mem.Allocator, io: std.Io, source_path: []const u8, d
 
 const cef_framework_path = "Contents/Frameworks/Chromium Embedded Framework.framework";
 
+const SigningPlan = struct {
+    targets: []const codesign.CodesignArgs = &.{},
+    external_bin_count: usize = 0,
+};
+
 /// The caller owns the plan and its strings through an arena. List only
 /// SDK-owned nested code and declared binaries. Resources are sealed as data.
-fn macosSigningPlan(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options: PackageOptions) ![]const codesign.CodesignArgs {
-    if (options.signing.mode == .none) return &.{};
+fn macosSigningPlan(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options: PackageOptions) !SigningPlan {
+    if (options.signing.mode == .none) return .{};
     const distribution = options.signing.mode == .identity;
     const identity = if (distribution) options.signing.identity orelse return error.MissingSigningIdentity else "-";
     var plan: std.ArrayList(codesign.CodesignArgs) = .empty;
@@ -2286,13 +2349,16 @@ fn macosSigningPlan(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, optio
         .hardened_runtime = true,
         .secure_timestamp = distribution,
     };
+    const macos: manifest_tool.PackageFileTarget = .{ .platform = .macos };
     for (options.metadata.external_bin) |bin| {
+        if (!macos.matches(bin.platforms)) continue;
         var nested = sign;
         nested.app_path = try std.fs.path.join(arena, &.{ options.output_path, "Contents/MacOS", bin.destination() });
         nested.identifier = try std.fmt.allocPrint(arena, "{s}.{s}", .{ options.metadata.id, bin.destination() });
         if (bin.entitlements) |path| nested.entitlements = try std.fs.path.join(arena, &.{ options.project_dir, path });
         try plan.append(arena, nested);
     }
+    const external_bin_count = plan.items.len;
     if (options.service_binary_path != null) {
         const service = try std.mem.concat(arena, u8, &.{ options.metadata.name, "_services" });
         sign.app_path = try std.fs.path.join(arena, &.{ options.output_path, "Contents/MacOS", service });
@@ -2326,7 +2392,7 @@ fn macosSigningPlan(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, optio
     sign.hardened_runtime = distribution;
     sign.entitlements = if (distribution) options.signing.entitlements else null;
     try plan.append(arena, sign);
-    return plan.items;
+    return .{ .targets = plan.items, .external_bin_count = external_bin_count };
 }
 
 /// Write the signing plan before codesign seals Contents/Resources.
@@ -2342,7 +2408,7 @@ fn runSigning(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options
         },
         else => return err,
     };
-    if (plan.len == 0) {
+    if (plan.targets.len == 0) {
         try writeFile(dir, io, plan_path, "signing=none\nunsigned local package\n");
         return false;
     }
@@ -2358,10 +2424,10 @@ fn runSigning(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options
         return error.SigningFailed;
     }
     // macosSigningPlan places the external binaries first, in manifest order.
-    for (plan[0..options.metadata.external_bin.len]) |target| {
+    for (plan.targets[0..plan.external_bin_count]) |target| {
         codesign.warnIfDroppingEntitlements(allocator, io, target);
     }
-    for (plan) |target| {
+    for (plan.targets) |target| {
         const result = try codesign.runSign(allocator, io, target);
         defer allocator.free(result.message);
         if (!result.ok) {
@@ -5566,6 +5632,36 @@ test "external programs and resources use the target desktop layout" {
     }
 }
 
+test "Windows resource file collisions use the selected architecture and target casing" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "first", .data = "original" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second", .data = "conflict" });
+    const options: PackageOptions = .{
+        .target = .windows,
+        .metadata = .{ .id = "dev.test", .name = "demo", .version = "1.0.0", .resources = &.{
+            .{ .path = "first", .target = "Data/Name", .platforms = &.{"windows"} },
+            .{ .path = "second", .target = "data/name", .platforms = &.{"windows-x86_64"} },
+        } },
+        .project_dir = root,
+        .output_path = root,
+    };
+    for ([_]manifest_tool.PackageArch{ .aarch64, .x86_64 }) |arch| {
+        const out = try tmp.dir.createDirPathOpen(io, @tagName(arch), .{});
+        defer out.close(io);
+        try out.createDirPath(io, "resources");
+        try out.createDirPath(io, "bin");
+        const result = copyPackageFiles(gpa, io, out, options, .{ .platform = .windows, .arch = arch });
+        if (arch == .x86_64) try std.testing.expectError(error.PathAlreadyExists, result) else try result;
+        var buffer: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("original", try out.readFile(io, "resources/Data/Name", &buffer));
+    }
+}
+
 test "resources preserve existing SDK files and reject a symlink parent" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -5583,13 +5679,13 @@ test "resources preserve existing SDK files and reject a symlink parent" {
         .output_path = root,
         .project_dir = root,
     };
-    try std.testing.expectError(error.PathAlreadyExists, copyPackageFiles(gpa, io, tmp.dir, options));
+    try std.testing.expectError(error.PathAlreadyExists, copyPackageFiles(gpa, io, tmp.dir, options, .{ .platform = .linux }));
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("sdk", try tmp.dir.readFile(io, "resources/assets/taken", &buf));
     if (@import("builtin").os.tag != .windows) {
         try tmp.dir.symLink(io, "..", "resources/escape", .{ .is_directory = true });
         options.metadata.resources = &.{.{ .path = "data", .target = "escape/new" }};
-        if (copyPackageFiles(gpa, io, tmp.dir, options)) return error.ExpectedUnsafeParent else |_| {}
+        if (copyPackageFiles(gpa, io, tmp.dir, options, .{ .platform = .linux })) return error.ExpectedUnsafeParent else |_| {}
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "new", .{}));
     }
 }
@@ -5603,17 +5699,19 @@ test "macOS signs declared code inside out and skips all signing in none mode" {
     try tmp.dir.createDirPath(io, cef_framework_path ++ "/Libraries");
     try tmp.dir.writeFile(io, .{ .sub_path = cef_framework_path ++ "/Libraries/libEGL.dylib", .data = "" });
     var options: PackageOptions = .{
-        .metadata = .{ .id = "dev.example.app", .name = "app", .version = "1.0.0", .updates = .{ .feed_url = "https://example.com" }, .external_bin = &.{ .{ .path = "tool", .entitlements = "tool.plist" }, .{ .path = "other" } } },
+        .metadata = .{ .id = "dev.example.app", .name = "app", .version = "1.0.0", .updates = .{ .feed_url = "https://example.com" }, .external_bin = &.{ .{ .path = "tool", .entitlements = "tool.plist" }, .{ .path = "foreign", .platforms = &.{"linux"} }, .{ .path = "other" } } },
         .output_path = "Example.app",
         .project_dir = "project",
         .service_binary_path = "svc",
         .web_engine = .chromium,
     };
     const no_sign = try macosSigningPlan(arena.allocator(), io, tmp.dir, options);
-    try std.testing.expectEqual(0, no_sign.len);
+    try std.testing.expectEqual(0, no_sign.targets.len);
     for ([_]SigningMode{ .adhoc, .identity }) |mode| {
         options.signing = .{ .mode = mode, .identity = "Test identity", .entitlements = "outer.plist" };
-        const plan = try macosSigningPlan(arena.allocator(), io, tmp.dir, options);
+        const signing_plan = try macosSigningPlan(arena.allocator(), io, tmp.dir, options);
+        const plan = signing_plan.targets;
+        try std.testing.expectEqual(2, signing_plan.external_bin_count);
         const paths = [_][]const u8{ "Contents/MacOS/tool", "Contents/MacOS/other", "Contents/MacOS/app_services", cef_framework_path ++ "/Libraries/libEGL.dylib", cef_framework_path, update_helper_path };
         try std.testing.expectEqual(paths.len + 1, plan.len);
         for (plan[0..paths.len], paths) |entry, subpath| {

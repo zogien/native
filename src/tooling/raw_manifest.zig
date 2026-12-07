@@ -12,7 +12,7 @@ pub const RawManifest = struct {
     version: []const u8,
     icons: []const []const u8 = &.{},
     minimum_os_version: @import("macos_version.zig").Settings = .{},
-    platforms: []const []const u8 = &.{},
+    platforms: ?[]const []const u8 = null,
     permissions: []const []const u8 = &.{},
     capabilities: []const []const u8 = &.{},
     /// Whether the app launches with a Dock/app-switcher presence on
@@ -63,6 +63,7 @@ pub const RawManifest = struct {
 };
 
 pub const ExternalBin = struct {
+    platforms: ?[]const []const u8 = null,
     path: []const u8,
     name: ?[]const u8 = null,
     entitlements: ?[]const u8 = null,
@@ -73,6 +74,7 @@ pub const ExternalBin = struct {
 };
 
 pub const Resource = struct {
+    platforms: ?[]const []const u8 = null,
     path: []const u8,
     target: []const u8,
 };

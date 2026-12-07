@@ -26,6 +26,8 @@ pub const Metadata = struct {
     icons: []const []const u8 = &.{},
     macos_minimum: ?[]const u8 = null,
     platforms: []const []const u8 = &.{},
+    /// An explicitly empty allowlist cannot contain a package entry selector.
+    platforms_declared: bool = false,
     permissions: []const []const u8 = &.{},
     capabilities: []const []const u8 = &.{},
     dock_visible: bool = true,
@@ -689,11 +691,12 @@ pub fn validateFileWithEngine(allocator: std.mem.Allocator, io: std.Io, path: []
     if (metadata.external_bin.len != 0 or metadata.resources.len != 0) {
         const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
         defer dir.close(io);
-        for (std.enums.values(DesktopTarget)) |target| {
-            if (metadata.platforms.len != 0 and !hasPlatform(metadata.platforms, target)) continue;
-            checkPackageFiles(io, dir, metadata, target) catch |err| return .{
+        if (packagePlatformError(metadata)) |message| return .{ .ok = false, .message = message };
+        for (package_file_targets) |target| {
+            if (metadata.platforms.len != 0 and !hasPlatform(metadata.platforms, target.platform)) continue;
+            checkPackageFiles(io, dir, metadata, target, .manifest) catch |err| return .{
                 .ok = false,
-                .message = try std.fmt.allocPrint(allocator, "invalid external_bin or resources for {t} ({t})", .{ target, err }),
+                .message = try std.fmt.allocPrint(allocator, "invalid external_bin or resources for {t} ({t})", .{ target.platform, err }),
             };
         }
     }
@@ -894,7 +897,8 @@ fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
         .version = try allocator.dupe(u8, raw.version),
         .icons = try duplicateStringList(allocator, raw.icons),
         .macos_minimum = if (macos_minimum) |version| try allocator.dupe(u8, version) else null,
-        .platforms = try duplicateStringList(allocator, raw.platforms),
+        .platforms = try duplicateStringList(allocator, raw.platforms orelse &.{}),
+        .platforms_declared = raw.platforms != null,
         .permissions = try duplicateStringList(allocator, raw.permissions),
         .capabilities = try duplicateStringList(allocator, raw.capabilities),
         .dock_visible = raw.dock_visible,
@@ -954,6 +958,7 @@ fn duplicateStringListAlways(allocator: std.mem.Allocator, values: []const []con
 fn duplicateExternalBins(allocator: std.mem.Allocator, bins: []const raw_manifest.ExternalBin) ![]const raw_manifest.ExternalBin {
     const out = try allocator.alloc(raw_manifest.ExternalBin, bins.len);
     for (bins, out) |bin, *entry| entry.* = .{
+        .platforms = if (bin.platforms) |list| try duplicateStringListAlways(allocator, list) else null,
         .path = try allocator.dupe(u8, bin.path),
         .name = try duplicateOptionalString(allocator, bin.name),
         .entitlements = try duplicateOptionalString(allocator, bin.entitlements),
@@ -964,6 +969,7 @@ fn duplicateExternalBins(allocator: std.mem.Allocator, bins: []const raw_manifes
 fn duplicateResources(allocator: std.mem.Allocator, resources: []const raw_manifest.Resource) ![]const raw_manifest.Resource {
     const out = try allocator.alloc(raw_manifest.Resource, resources.len);
     for (resources, out) |resource, *entry| entry.* = .{
+        .platforms = if (resource.platforms) |list| try duplicateStringListAlways(allocator, list) else null,
         .path = try allocator.dupe(u8, resource.path),
         .target = try allocator.dupe(u8, resource.target),
     };
@@ -2143,9 +2149,10 @@ fn validateRelativePath(path: []const u8) !void {
     try validatePathSegment(path[segment_start..]);
 }
 
-fn checkPackageSource(io: std.Io, project: std.Io.Dir, path: []const u8, allow_directory: bool) !void {
+fn checkPackageSource(io: std.Io, project: std.Io.Dir, path: []const u8, allow_directory: bool, mode: PackageFileCheck) !void {
     if (path.len == 0 or path[0] == '/' or std.mem.indexOfAny(u8, path, "\\:\x00") != null)
         return error.ExpectedManifestRelativePath;
+    if (mode == .manifest) return;
     const stat = project.statFile(io, path, .{}) catch |err| {
         std.debug.print("error: cannot read manifest source '{s}': {t}\n", .{ path, err });
         return err;
@@ -2174,6 +2181,70 @@ fn hasPlatform(platforms: []const []const u8, target: DesktopTarget) bool {
     return false;
 }
 
+pub const PackageArch = enum { x86_64, aarch64 };
+
+pub const PackageFileTarget = struct {
+    platform: DesktopTarget,
+    arch: ?PackageArch = null,
+
+    fn parse(value: []const u8) ?PackageFileTarget {
+        var parts = std.mem.splitScalar(u8, value, '-');
+        const platform = std.meta.stringToEnum(DesktopTarget, parts.first()) orelse return null;
+        const arch_name = parts.next() orelse return .{ .platform = platform };
+        if (platform == .macos or parts.next() != null) return null;
+        return .{ .platform = platform, .arch = std.meta.stringToEnum(PackageArch, arch_name) orelse return null };
+    }
+
+    pub fn matches(self: PackageFileTarget, platforms: ?[]const []const u8) bool {
+        for (platforms orelse return true) |value| {
+            const selector = parse(value) orelse continue;
+            if (selector.platform == self.platform and (selector.arch == null or selector.arch == self.arch)) return true;
+        }
+        return false;
+    }
+};
+
+const package_file_targets = [_]PackageFileTarget{
+    .{ .platform = .macos },
+    .{ .platform = .windows, .arch = .x86_64 },
+    .{ .platform = .windows, .arch = .aarch64 },
+    .{ .platform = .linux, .arch = .x86_64 },
+    .{ .platform = .linux, .arch = .aarch64 },
+};
+
+pub fn packagePlatformError(metadata: Metadata) ?[]const u8 {
+    inline for (.{ metadata.external_bin, metadata.resources }) |entries| {
+        for (entries) |entry| {
+            const platforms = entry.platforms orelse continue;
+            if (platforms.len == 0) return "external_bin and resources platforms must contain at least one target";
+            for (platforms) |value| {
+                if (std.mem.startsWith(u8, value, "macos-"))
+                    return "use macos in entry platforms: macOS external binaries must contain every architecture of the app";
+                const selector = PackageFileTarget.parse(value) orelse
+                    return "unknown external_bin or resources platform (use macos, windows, linux, or a Windows/Linux target with -x86_64 or -aarch64)";
+                if ((metadata.platforms_declared or metadata.platforms.len != 0) and !hasPlatform(metadata.platforms, selector.platform))
+                    return "entry platforms must belong to platforms enabled in the top-level manifest";
+            }
+            if (@hasField(@TypeOf(entry), "entitlements")) {
+                if (entry.entitlements != null and !hasPlatform(platforms, .macos)) return "external_bin entitlements require macos in entry platforms";
+            }
+        }
+    }
+    return null;
+}
+
+pub fn packageFilesNeedArch(metadata: Metadata, platform: DesktopTarget) bool {
+    inline for (.{ metadata.external_bin, metadata.resources }) |entries| {
+        for (entries) |entry| {
+            for (entry.platforms orelse continue) |value| {
+                const selector = PackageFileTarget.parse(value) orelse continue;
+                if (selector.platform == platform and selector.arch != null) return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn samePackageName(a: []const u8, b: []const u8, target: DesktopTarget) bool {
     return if (target == .linux) std.mem.eql(u8, a, b) else std.ascii.eqlIgnoreCase(a, b);
 }
@@ -2183,8 +2254,12 @@ fn matchesExecutable(name: []const u8, app: []const u8, suffix: []const u8, targ
         samePackageName(name[app.len..], suffix, target);
 }
 
-pub fn checkPackageFiles(io: std.Io, project: std.Io.Dir, metadata: Metadata, target: DesktopTarget) !void {
+const PackageFileCheck = enum { manifest, package };
+
+pub fn checkPackageFiles(io: std.Io, project: std.Io.Dir, metadata: Metadata, selection: PackageFileTarget, mode: PackageFileCheck) !void {
+    const target = selection.platform;
     for (metadata.external_bin, 0..) |bin, index| {
+        if (!selection.matches(bin.platforms)) continue;
         const name = bin.destination();
         try validatePackageComponent(name, target == .windows);
         if (matchesExecutable(name, metadata.name, if (target == .windows) ".exe" else "", target) or
@@ -2194,18 +2269,21 @@ pub fn checkPackageFiles(io: std.Io, project: std.Io.Dir, metadata: Metadata, ta
             return error.PackageNameConflict;
         }
         for (metadata.external_bin[0..index]) |other| {
-            if (samePackageName(name, other.destination(), target)) {
+            if (selection.matches(other.platforms) and samePackageName(name, other.destination(), target)) {
                 std.debug.print("error: duplicate external_bin destination '{s}'\n", .{name});
                 return error.PackageNameConflict;
             }
         }
-        try checkPackageSource(io, project, bin.path, false);
-        if (target == .macos) if (bin.entitlements) |path| try checkPackageSource(io, project, path, false);
+        try checkPackageSource(io, project, bin.path, false, mode);
+        if (target == .macos) if (bin.entitlements) |path| try checkPackageSource(io, project, path, false, .package);
     }
+    // Resources may be generated directories whose contents merge at the same target.
+    // Packaging checks their concrete destination names as it copies the selected files.
     for (metadata.resources) |resource| {
+        if (!selection.matches(resource.platforms)) continue;
         var components = std.mem.splitScalar(u8, resource.target, '/');
         while (components.next()) |component| try validatePackageComponent(component, target == .windows);
-        try checkPackageSource(io, project, resource.path, true);
+        try checkPackageSource(io, project, resource.path, true, mode);
     }
 }
 
@@ -4475,22 +4553,90 @@ test "desktop manifest rejects missing sources, name collisions and unsafe targe
     var meta: Metadata = .{ .id = "dev.test", .name = "app", .version = "1.0.0" };
     for ([_][]const u8{ "app", "app_services", "app.exe", "APP_services.EXE" }, [_]bool{ false, false, true, true }) |name, windows| {
         meta.external_bin = &.{.{ .path = "tool", .name = name }};
-        try std.testing.expectError(error.PackageNameConflict, checkPackageFiles(io, tmp.dir, meta, if (windows) .windows else .linux));
+        try std.testing.expectError(error.PackageNameConflict, checkPackageFiles(io, tmp.dir, meta, .{ .platform = if (windows) .windows else .linux }, .package));
     }
     meta.external_bin = &.{ .{ .path = "tool" }, .{ .path = "tool", .name = "tool" } };
-    try std.testing.expectError(error.PackageNameConflict, checkPackageFiles(io, tmp.dir, meta, .linux));
+    try std.testing.expectError(error.PackageNameConflict, checkPackageFiles(io, tmp.dir, meta, .{ .platform = .linux }, .package));
     meta.external_bin = &.{.{ .path = "missing" }};
-    try std.testing.expectError(error.FileNotFound, checkPackageFiles(io, tmp.dir, meta, .linux));
+    try std.testing.expectError(error.FileNotFound, checkPackageFiles(io, tmp.dir, meta, .{ .platform = .linux }, .package));
     meta.external_bin = &.{.{ .path = "tool", .entitlements = "missing.plist" }};
-    try std.testing.expectError(error.FileNotFound, checkPackageFiles(io, tmp.dir, meta, .macos));
-    try checkPackageFiles(io, tmp.dir, meta, .windows);
+    try std.testing.expectError(error.FileNotFound, checkPackageFiles(io, tmp.dir, meta, .{ .platform = .macos }, .package));
+    try checkPackageFiles(io, tmp.dir, meta, .{ .platform = .windows }, .package);
     meta.external_bin = &.{};
     for ([_][]const u8{ "../escape", "/absolute", "ok/../escape", "C:/escape", "a\\..\\escape" }) |target| {
         meta.resources = &.{.{ .path = "tool", .target = target }};
-        if (checkPackageFiles(io, tmp.dir, meta, .windows)) return error.ExpectedInvalidTarget else |_| {}
+        if (checkPackageFiles(io, tmp.dir, meta, .{ .platform = .windows }, .package)) return error.ExpectedInvalidTarget else |_| {}
     }
     meta.resources = &.{.{ .path = "absent", .target = "data" }};
-    try std.testing.expectError(error.FileNotFound, checkPackageFiles(io, tmp.dir, meta, .linux));
+    try std.testing.expectError(error.FileNotFound, checkPackageFiles(io, tmp.dir, meta, .{ .platform = .linux }, .package));
+}
+
+test "JSON and ZON validate desktop file declarations before sources are generated" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "existing", .data = "fixture" });
+    const Case = struct { fields: []const u8, diagnostic: ?[]const u8 = null };
+    const cases = [_]Case{
+        .{ .fields =
+        \\"external_bin":[{"path":"mac/rg","platforms":["macos"]},{"path":"linux/rg","platforms":["linux"]},{"path":"x/rg.exe","platforms":["windows-x86_64"]},{"path":"a/rg.exe","platforms":["windows-aarch64"]}],"resources":[{"path":"data","target":"x","platforms":["linux-aarch64","windows"]},{"path":"other","target":"x","platforms":["linux-x86_64","macos"]}]
+        },
+        .{ .fields =
+        \\"external_bin":[{"path":"existing"}],"resources":[{"path":"existing","target":"existing"}]
+        },
+        .{ .fields =
+        \\"external_bin":[{"path":"tool","platforms":[]}]
+        , .diagnostic = "at least one" },
+        .{ .fields =
+        \\"resources":[{"path":"data","target":"x","platforms":["linux-i386"]}]
+        , .diagnostic = "unknown" },
+        .{ .fields =
+        \\"external_bin":[{"path":"tool","platforms":["macos-aarch64"]}]
+        , .diagnostic = "every architecture" },
+        .{ .fields =
+        \\"platforms":[],"resources":[{"path":"data","target":"x","platforms":["macos"]}]
+        , .diagnostic = "top-level" },
+        .{ .fields =
+        \\"platforms":["windows"],"resources":[{"path":"data","target":"x","platforms":["linux-x86_64"]}]
+        , .diagnostic = "top-level" },
+        .{ .fields =
+        \\"external_bin":[{"path":"tool","platforms":["windows"],"entitlements":"existing"}]
+        , .diagnostic = "entitlements require macos" },
+        .{ .fields =
+        \\"external_bin":[{"path":"x/rg","platforms":["windows"]},{"path":"y/RG","platforms":["windows-aarch64"]}]
+        , .diagnostic = "PackageNameConflict" },
+        .{ .fields =
+        \\"resources":[{"path":"a","target":"data","platforms":["linux"]},{"path":"b","target":"data","platforms":["linux-x86_64"]}]
+        },
+        .{ .fields =
+        \\"external_bin":[{"path":"tool","name":"a/b"}]
+        , .diagnostic = "InvalidPackageName" },
+        .{ .fields =
+        \\"external_bin":[{"path":"demo.exe","platforms":["windows"]}]
+        , .diagnostic = "PackageNameConflict" },
+        .{ .fields =
+        \\"resources":[{"path":"data","target":"../escape"}]
+        , .diagnostic = "InvalidPath" },
+        .{ .fields =
+        \\"resources":[{"path":"/absolute","target":"data"}]
+        , .diagnostic = "ExpectedManifestRelativePath" },
+        .{ .fields =
+        \\"external_bin":[{"path":"tool","platforms":["macos"],"entitlements":"absent.plist"}]
+        , .diagnostic = "FileNotFound" },
+    };
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const json = try std.mem.concat(alloc, u8, &.{ "{\"id\":\"dev.test\",\"name\":\"demo\",\"version\":\"1.0.0\",", case.fields, "}" });
+        for ([_][]const u8{ "app.json", "app.zon" }) |name| {
+            try tmp.dir.writeFile(io, .{ .sub_path = name, .data = if (isJsonPath(name)) json else try json_to_zon.convertAlloc(alloc, json) });
+            const path = try tmp.dir.realPathFileAlloc(io, name, alloc);
+            const result = try validateFile(alloc, io, path);
+            try std.testing.expectEqual(case.diagnostic == null, result.ok);
+            if (case.diagnostic) |expected| try std.testing.expect(std.mem.indexOf(u8, result.message, expected) != null);
+        }
+    }
 }
 
 test "JSON and ZON minimum OS declarations report the effective deployment target or platform guidance" {

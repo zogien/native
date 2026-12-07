@@ -147,25 +147,42 @@ The manifest drives packaging metadata:
 
 ### Additional executables and resources
 
-Use `external_bin` to ship a program your desktop app launches and `resources` to ship data it reads. Both accept source paths relative to the manifest directory. For example, this manifest installs a search tool named `rg` and a directory of search patterns.
+Use `external_bin` to ship a program your desktop app launches and `resources` to ship data it reads. Both accept source paths relative to the manifest directory. Set an entry's optional `platforms` array to pick the packages that include it. Omit the field to ship the entry on every desktop target.
 
 ```json:app.json
 {
   "id": "com.example.search",
   "name": "search",
   "version": "1.0.0",
+  "platforms": ["macos", "windows", "linux"],
   "external_bin": [
-    { "path": "tools/ripgrep", "name": "rg" }
+    { "path": "tools/mac/rg", "platforms": ["macos"] },
+    { "path": "tools/win/rg.exe", "platforms": ["windows"] },
+    { "path": "tools/linux/rg", "platforms": ["linux"] }
   ],
   "resources": [
-    { "path": "search-patterns", "target": "search/patterns" }
+    { "path": "search-patterns", "target": "search/patterns" },
+    { "path": "windows-defaults.json", "target": "defaults.json", "platforms": ["windows"] }
   ]
 }
 ```
 
-On macOS the tool lands in `Contents/MacOS/rg` beside the app executable. On Linux and Windows it lands in `bin/`. Supply a binary built for the target and include the `.exe` suffix in the Windows filename. Omit `name` to keep the source filename. Use a unique filename for each program, including the app and its service host.
+On macOS the tool lands in `Contents/MacOS/rg` beside the app executable. On Linux and Windows it lands in `bin/`. The installed name defaults to the source filename. Use `name` to override it and include the `.exe` suffix on Windows. Each active tool needs a filename distinct from the app, its service host, and the other tools in that package.
 
-Resource targets start at `Contents/Resources/` on macOS and `resources/` on Linux and Windows. A directory source copies its contents to the target, including empty directories. Use slash-separated relative targets without `..` components. Existing files, including SDK assets and icons, cause a collision error. Use a fresh output directory when repackaging these files.
+For separate x64 and Arm64 Windows tools, replace the Windows entry above with these two entries. Both install as `bin/rg.exe`.
+
+```json
+[
+  { "path": "tools/win-x64/rg.exe", "platforms": ["windows-x86_64"] },
+  { "path": "tools/win-arm64/rg.exe", "platforms": ["windows-aarch64"] }
+]
+```
+
+A platform name covers all its architectures. Linux also accepts `linux-x86_64` and `linux-aarch64`. Use `macos` for all Mac builds. Supply the app executable with `--binary` when the packager needs its architecture to select entries. Each entry's list must contain at least one target and each platform must be enabled by the top-level `platforms` list when present.
+
+A pre-package script can generate or download the source executables and resources. `native check`, `native validate`, and `native doctor` validate the declarations even before those sources exist. `native package` checks the selected sources and their file types. Validation still checks the macOS entitlement plists.
+
+Resource targets start at `Contents/Resources/` on macOS and `resources/` on Linux and Windows. A directory source copies its contents to the target, including empty directories. Multiple directories can share a target. Packaging merges their contents and reports a collision if two selected entries install a file at the same path. Use slash-separated relative targets without `..` components. Existing files, including SDK assets and icons, cause a collision error. Use a fresh output directory when repackaging these files.
 
 On macOS each external executable must contain every architecture reported by `lipo -archs` for the app. A universal app needs universal tools. With ad-hoc or identity signing, the packager clears bundle extended attributes and signs each external binary with hardened runtime and identifier `<bundle id>.<filename>`. Re-signing replaces the original signature and its entitlements. Declare the permissions the tool needs in a plist and add `"entitlements": "signing/rg.plist"` to its entry. If the entry omits `entitlements`, the packager warns when it finds original entitlement keys that will be lost. Identity signing adds a secure timestamp. The packager signs SDK nested code and the update helper before sealing the outer app, then verifies the bundle with `codesign --verify --deep --strict --verbose=2`. Resources are sealed as data. The signed app, its binaries and its resources travel together in the DMG and update ZIP.
 

@@ -220,6 +220,8 @@ native build
 native package --target macos --archive
 ```
 
+Use the optional `platforms` array on `external_bin` and `resources` entries to select a desktop platform or a Windows/Linux architecture (for example, `["windows-aarch64"]`). `native package` checks the selected source files, so a pre-package script can generate them.
+
 On macOS, `--archive` adds a zero-config drag-to-Applications DMG with a generated 1×/2× Retina background. The optional `app.zon` `.dmg` block controls its volume name, PNG/JPEG/TIFF background, usable Finder canvas/icon geometry, and Applications link. An adjacent `name@2x.png`/`.jpg` is discovered automatically. Use `.dmg.items` only for a fully art-directed list: exactly one `app`, plus optional `applications`, project-relative `file`, and absolute `link` entries, each with its own icon-center position.
 
 Apps that own their build (ejected or scaffolded `--full`) wire the same step into the build graph: keep package metadata in the app manifest, build the frontend assets, build the native binary, then package:
