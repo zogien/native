@@ -541,6 +541,14 @@ struct native_sdk_gtk_host {
 #if NATIVE_SDK_HAS_WEBKITGTK
     WebKitNetworkSession *network_session;
 #endif
+    /* The app's WebView settings (native_sdk_gtk_set_webview_features),
+     * applied to every WebView as it is created: whether the build allows
+     * inspection (WebKitGTK's developer extras, the Inspect Element menu
+     * item and the Web Inspector), and whether the manifest turns page zoom
+     * (Ctrl+Plus/Minus/0 and Ctrl+wheel) and swipe navigation on. */
+    gboolean webview_inspection;
+    gboolean webview_zoom;
+    gboolean webview_swipe_navigation;
     native_sdk_gtk_shortcut_t shortcuts[NATIVE_SDK_MAX_SHORTCUTS];
     int shortcut_count;
     GMenuModel *menu_model;
@@ -2985,16 +2993,33 @@ static int native_sdk_shortcut_modifiers_match(uint32_t shortcut_modifiers, GdkM
         has_command == needs_command;
 }
 
+#if NATIVE_SDK_HAS_WEBKITGTK
+static gboolean native_sdk_webview_zoom_key(native_sdk_gtk_window_t *win, guint keyval, GdkModifierType state);
+#endif
+
+/* The WebView zoom keys, where this build has WebViews. */
+static gboolean native_sdk_window_zoom_key(native_sdk_gtk_window_t *win, guint keyval, GdkModifierType state) {
+#if NATIVE_SDK_HAS_WEBKITGTK
+    return native_sdk_webview_zoom_key(win, keyval, state);
+#else
+    (void)win;
+    (void)keyval;
+    (void)state;
+    return FALSE;
+#endif
+}
+
 static gboolean on_shortcut_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, gpointer data) {
     (void)controller;
     (void)keycode;
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win ? win->host : NULL;
-    if (!host || host->shortcut_count == 0) return FALSE;
+    if (!host) return FALSE;
+    if (host->shortcut_count == 0) return native_sdk_window_zoom_key(win, keyval, state);
     char key_buffer[32];
     int uses_implicit_shift = 0;
     const char *key = native_sdk_shortcut_key_for_keyval(keyval, key_buffer, sizeof(key_buffer), &uses_implicit_shift);
-    if (!key || !key[0]) return FALSE;
+    if (!key || !key[0]) return native_sdk_window_zoom_key(win, keyval, state);
     int pass_count = uses_implicit_shift ? 2 : 1;
     for (int pass = 0; pass < pass_count; pass++) {
         int allow_implicit_shift = pass == 1;
@@ -3014,7 +3039,8 @@ static gboolean on_shortcut_key_pressed(GtkEventControllerKey *controller, guint
             return TRUE;
         }
     }
-    return FALSE;
+    /* An app shortcut on the same keys wins; then the WebView zoom keys. */
+    return native_sdk_window_zoom_key(win, keyval, state);
 }
 
 static gboolean native_sdk_frame_tick(gpointer data) {
@@ -3243,9 +3269,104 @@ static void native_sdk_setup_bridge(native_sdk_gtk_window_t *win) {
     webkit_user_script_unref(script);
 }
 
+/* The zoom one step in or out from `current`, over the levels the Windows
+ * host steps through (Chromium's), so a zoom key moves the same way on
+ * every platform. */
+static double native_sdk_stepped_webview_zoom(double current, int step) {
+    static const double levels[] = {0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0};
+    const size_t count = sizeof(levels) / sizeof(levels[0]);
+    if (step > 0) {
+        for (size_t index = 0; index < count; index++) {
+            if (levels[index] > current + 0.001) return levels[index];
+        }
+        return levels[count - 1];
+    }
+    for (size_t index = count; index-- > 0;) {
+        if (levels[index] < current - 0.001) return levels[index];
+    }
+    return levels[0];
+}
+
+/* The zoom the app last set on a WebView (native_sdk_gtk_set_webview_zoom),
+ * which Ctrl+0 returns to: 1.0 until it sets one. */
+static void native_sdk_remember_webview_app_zoom(WebKitWebView *web_view, double zoom) {
+    double *stored = g_new(double, 1);
+    *stored = zoom;
+    g_object_set_data_full(G_OBJECT(web_view), "native-sdk-app-zoom", stored, g_free);
+}
+
+static double native_sdk_webview_app_zoom(WebKitWebView *web_view) {
+    const double *stored = g_object_get_data(G_OBJECT(web_view), "native-sdk-app-zoom");
+    return stored ? *stored : 1.0;
+}
+
+/* One Ctrl+wheel scroll on a WebView of an app that turned zoom on: a zoom
+ * step per wheel notch, as on Windows. A touchpad or high-resolution wheel
+ * scrolls in fractions of a notch; they add up to a step, and none of them
+ * scrolls the page meanwhile. A change of direction starts over. */
+static void native_sdk_webview_zoom_wheel(WebKitWebView *web_view, double dy) {
+    double *pending = g_object_get_data(G_OBJECT(web_view), "native-sdk-zoom-wheel");
+    if (!pending) {
+        pending = g_new0(double, 1);
+        g_object_set_data_full(G_OBJECT(web_view), "native-sdk-zoom-wheel", pending, g_free);
+    }
+    if ((*pending < 0 && dy > 0) || (*pending > 0 && dy < 0)) *pending = 0;
+    *pending += dy;
+    while (*pending <= -1 || *pending >= 1) {
+        const int step = *pending < 0 ? 1 : -1;
+        *pending += step;
+        webkit_web_view_set_zoom_level(web_view, native_sdk_stepped_webview_zoom(webkit_web_view_get_zoom_level(web_view), step));
+    }
+}
+
+/* Ctrl+wheel zooms; WebKitGTK only hands the wheel to the page. */
+static gboolean native_sdk_webview_zoom_scroll(GtkEventControllerScroll *controller, double dx, double dy, gpointer data) {
+    (void)dx;
+    if (!(gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(controller)) & GDK_CONTROL_MASK)) return FALSE;
+    native_sdk_webview_zoom_wheel(WEBKIT_WEB_VIEW(data), dy);
+    return TRUE;
+}
+
+/* Ctrl+Plus (or Ctrl+=), Ctrl+Minus and Ctrl+0 zoom the focused WebView of
+ * an app that turned zoom on; WebKitGTK has no zoom keys of its own. The
+ * window's key handler calls this after the app's shortcuts declined the
+ * key. Ctrl+0 returns to the zoom the app set. */
+static gboolean native_sdk_webview_zoom_key(native_sdk_gtk_window_t *win, guint keyval, GdkModifierType state) {
+    if (!win || !win->host || !win->host->webview_zoom) return FALSE;
+    if (!(state & GDK_CONTROL_MASK) || (state & (GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK))) return FALSE;
+    int step;
+    switch (keyval) {
+        case GDK_KEY_plus:
+        case GDK_KEY_equal:
+        case GDK_KEY_KP_Add:
+            step = 1;
+            break;
+        case GDK_KEY_minus:
+        case GDK_KEY_KP_Subtract:
+            step = -1;
+            break;
+        case GDK_KEY_0:
+        case GDK_KEY_KP_0:
+            step = 0;
+            break;
+        default:
+            return FALSE;
+    }
+    GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(win->gtk_window));
+    GtkWidget *view = focus ? gtk_widget_get_ancestor(focus, WEBKIT_TYPE_WEB_VIEW) : NULL;
+    if (!view) return FALSE;
+    WebKitWebView *web_view = WEBKIT_WEB_VIEW(view);
+    webkit_web_view_set_zoom_level(web_view, step == 0 ? native_sdk_webview_app_zoom(web_view) : native_sdk_stepped_webview_zoom(webkit_web_view_get_zoom_level(web_view), step));
+    return TRUE;
+}
+
 /* A new WebView in this host's network session: a data-directory
  * override's own session when one is set (native_sdk_gtk_set_web_profile),
- * WebKit's default session otherwise. The session is construct-only. */
+ * WebKit's default session otherwise. The session is construct-only. It
+ * gets the app's WebView settings: developer extras follow the build's
+ * inspection setting, swipe navigation and the zoom wheel the manifest.
+ * WebKitGTK keeps developer extras and swipes off by default, and its own
+ * pinch zoom stays as WebKitGTK has it. */
 static WebKitWebView *native_sdk_new_web_view(native_sdk_gtk_host_t *host, WebKitUserContentManager *manager) {
     if (host && host->web_profile_root && !host->network_session) {
         char *data_dir = g_build_filename(host->web_profile_root, "data", NULL);
@@ -3254,15 +3375,24 @@ static WebKitWebView *native_sdk_new_web_view(native_sdk_gtk_host_t *host, WebKi
         g_free(data_dir);
         g_free(cache_dir);
     }
-    if (host && host->network_session) {
-        return WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+    WebKitWebView *web_view = host && host->network_session
+        ? WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
             "user-content-manager", manager,
             "network-session", host->network_session,
+            NULL))
+        : WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
+            "user-content-manager", manager,
             NULL));
+    WebKitSettings *settings = webkit_web_view_get_settings(web_view);
+    webkit_settings_set_enable_developer_extras(settings, host && host->webview_inspection);
+    webkit_settings_set_enable_back_forward_navigation_gestures(settings, host && host->webview_swipe_navigation);
+    if (host && host->webview_zoom) {
+        GtkEventController *zoom_wheel = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+        gtk_event_controller_set_propagation_phase(zoom_wheel, GTK_PHASE_CAPTURE);
+        g_signal_connect(zoom_wheel, "scroll", G_CALLBACK(native_sdk_webview_zoom_scroll), web_view);
+        gtk_widget_add_controller(GTK_WIDGET(web_view), zoom_wheel);
     }
-    return WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
-        "user-content-manager", manager,
-        NULL));
+    return web_view;
 }
 
 /* The zero:// custom scheme lives on the WebKitWebContext (every WebView
@@ -3944,6 +4074,16 @@ void native_sdk_gtk_set_web_profile(native_sdk_gtk_host_t *host, const char *pat
     if (!host || host->web_profile_root) return;
     if (!isolated || !path || path_len == 0) return;
     host->web_profile_root = native_sdk_strndup(path, path_len);
+}
+
+/* The app's WebView settings, handed over right after create, before any
+ * WebView exists: whether the build allows inspection, and the manifest's
+ * zoom and swipe navigation. */
+void native_sdk_gtk_set_webview_features(native_sdk_gtk_host_t *host, int inspection, int zoom, int swipe_navigation) {
+    if (!host) return;
+    host->webview_inspection = inspection != 0;
+    host->webview_zoom = zoom != 0;
+    host->webview_swipe_navigation = swipe_navigation != 0;
 }
 
 void native_sdk_gtk_run(native_sdk_gtk_host_t *host, native_sdk_gtk_event_callback_t callback, void *context) {
@@ -5433,6 +5573,7 @@ int native_sdk_gtk_set_webview_zoom(native_sdk_gtk_host_t *host, uint64_t window
     char *label_copy = label_len > 0 ? native_sdk_strndup(label, label_len) : NULL;
     if (label_copy && strcmp(label_copy, "main") == 0 && zoom >= 0.25 && zoom <= 5.0 && native_sdk_ensure_main_webview(win)) {
         webkit_web_view_set_zoom_level(win->web_view, zoom);
+        native_sdk_remember_webview_app_zoom(win->web_view, zoom);
         free(label_copy);
         return 1;
     }
@@ -5440,6 +5581,7 @@ int native_sdk_gtk_set_webview_zoom(native_sdk_gtk_host_t *host, uint64_t window
     free(label_copy);
     if (!webview || !webview->web_view || zoom < 0.25 || zoom > 5.0) return 0;
     webkit_web_view_set_zoom_level(webview->web_view, zoom);
+    native_sdk_remember_webview_app_zoom(webview->web_view, zoom);
     return 1;
 #endif
 }

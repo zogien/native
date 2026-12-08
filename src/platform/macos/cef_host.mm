@@ -2719,6 +2719,14 @@ void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const c
     }
 }
 
+void native_sdk_appkit_set_webview_features(native_sdk_appkit_host_t *host, int zoom, int swipe_navigation) {
+    /* The manifest's zoom and swipe settings are read by the system
+     * WebView hosts; Chromium keeps its own behavior here. */
+    (void)host;
+    (void)zoom;
+    (void)swipe_navigation;
+}
+
 int native_sdk_appkit_check_for_updates(native_sdk_appkit_host_t *host, int user_initiated) {
     if (!host) return 0;
     NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;

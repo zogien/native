@@ -61,6 +61,21 @@ pub const RawManifest = struct {
     dmg: RawDmg = .{},
     installer: RawInstaller = .{},
     signing: RawSigning = .{},
+    webview: RawWebView = .{},
+};
+
+/// Which browser behaviors an app's WebViews keep. The defaults are
+/// WebView2's own, except page zoom and swipe navigation, which stay off.
+pub const RawWebView = struct {
+    /// WebView2's browser keys (F5, Ctrl+R, Ctrl+P, Ctrl+F, Alt+Left, ...).
+    /// Windows only.
+    browser_shortcuts: bool = true,
+    /// The right-click menu: "browser", "edit" or "none". Windows only.
+    context_menu: []const u8 = "browser",
+    /// Page zoom from the keyboard, Ctrl+wheel and pinch.
+    zoom: bool = false,
+    /// Back and forward by a horizontal touchpad or touch swipe.
+    swipe_navigation: bool = false,
 };
 
 /// How packaging signs each platform's executables.

@@ -1004,6 +1004,13 @@ struct WindowIconPair {
     HICON small_icon = nullptr;
 };
 
+/* The manifest's webview.context_menu, as native_sdk_windows_set_webview_
+ * features hands it over (WebViewContextMenu's order). Outside the WebView2
+ * guard: the stub build compiles the setter too. */
+constexpr int kWebViewContextMenuBrowser = 0;
+constexpr int kWebViewContextMenuEdit = 1;
+constexpr int kWebViewContextMenuNone = 2;
+
 struct Host {
     bool window_drag_initialization_failed = false;
     uint64_t next_engine_generation = 1;
@@ -1022,6 +1029,17 @@ struct Host {
      * whether it is a data-directory override's isolated profile. */
     std::string web_profile;
     bool web_profile_isolated = false;
+    /* The app's WebView settings (native_sdk_windows_set_webview_features),
+     * applied to every WebView before its first navigation
+     * (applyAppWebViewSettings): DevTools while the build allows
+     * inspection, WebView2's browser keys and context menu unless the
+     * manifest turns them off, page zoom and swipe navigation when it turns
+     * them on. */
+    bool webview_inspection = false;
+    bool webview_browser_shortcuts = true;
+    int webview_context_menu = kWebViewContextMenuBrowser;
+    bool webview_zoom = false;
+    bool webview_swipe_navigation = false;
     /* The WebView2 user data folder every environment in this host
      * shares, resolved once on first use (webViewUserDataFolder). Empty
      * means WebView2's own default. */
@@ -6118,6 +6136,9 @@ template <> struct WebView2HandlerIid<ICoreWebView2ProcessFailedEventHandler> {
 template <> struct WebView2HandlerIid<ICoreWebView2BrowserProcessExitedEventHandler> {
     static const GUID &value() { return IID_ICoreWebView2BrowserProcessExitedEventHandler; }
 };
+template <> struct WebView2HandlerIid<ICoreWebView2ContextMenuRequestedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2ContextMenuRequestedEventHandler; }
+};
 
 /* Every handler interface above declares a two-argument Invoke; this
  * trait reads the argument types off the interface so the override below
@@ -6167,6 +6188,150 @@ static ComPtr<Interface> Callback(Callable callable) {
     ComPtr<Interface> handler;
     handler.Attach(new WebView2Handler<Interface, Callable>(std::move(callable)));
     return handler;
+}
+
+/* WebView2 starts as a browser: DevTools, browser shortcuts (F5, Ctrl+R,
+ * Ctrl+P, Ctrl+F, F12, Alt+Left, ...), the browser context menu, page zoom
+ * by Ctrl+wheel, Ctrl+Plus and pinch, swipe navigation and the link status
+ * bar are all on. An app's WebView gets the app's settings before its
+ * first navigation, as wry sets them for Tauri: DevTools follow the
+ * build, the status bar is off, the browser keys and the context menu
+ * stay unless the manifest turns them off, and zoom and swipe navigation
+ * stay off unless it turns them on. With the browser keys off, editing
+ * keys (copy, paste, undo, select all) still work, and
+ * AcceleratorKeyPressed still reports every key, so app shortcuts keep
+ * working. A runtime too old for one of the later settings interfaces
+ * keeps that one default. */
+static void applyAppWebViewSettings(const Host *host, ICoreWebView2 *webview) {
+    ComPtr<ICoreWebView2Settings> settings;
+    if (FAILED(webview->get_Settings(&settings)) || !settings) return;
+    settings->put_AreDevToolsEnabled(host->webview_inspection ? TRUE : FALSE);
+    settings->put_AreDefaultContextMenusEnabled(host->webview_context_menu == kWebViewContextMenuNone ? FALSE : TRUE);
+    settings->put_IsZoomControlEnabled(host->webview_zoom ? TRUE : FALSE);
+    settings->put_IsStatusBarEnabled(FALSE);
+    ComPtr<ICoreWebView2Settings3> shortcuts;
+    if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings3, reinterpret_cast<void **>(shortcuts.GetAddressOf()))) && shortcuts)
+        shortcuts->put_AreBrowserAcceleratorKeysEnabled(host->webview_browser_shortcuts ? TRUE : FALSE);
+    ComPtr<ICoreWebView2Settings5> pinch;
+    if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings5, reinterpret_cast<void **>(pinch.GetAddressOf()))) && pinch)
+        pinch->put_IsPinchZoomEnabled(host->webview_zoom ? TRUE : FALSE);
+    ComPtr<ICoreWebView2Settings6> swipe;
+    if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings6, reinterpret_cast<void **>(swipe.GetAddressOf()))) && swipe)
+        swipe->put_IsSwipeNavigationEnabled(host->webview_swipe_navigation ? TRUE : FALSE);
+}
+
+/* The browser items of WebView2's default context menus, by
+ * ICoreWebView2ContextMenuItem name. Measured on runtime 158.0.4370.61 on
+ * the page, an input, a link, an image and a selection: back, forward,
+ * reload, saveAs, print, openLinkInNewWindow, saveLinkAs, saveImageAs,
+ * copyImageLocation and the moreTools submenu. share, createQrCode and
+ * webCapture are Edge items other runtime versions may add. Edge's Import
+ * passwords item, which an input shows when Edge has saved passwords, has
+ * no name of its own ("other"), so its command id picks it; the id is
+ * Edge's own and undocumented. Everything else stays: editing, copy,
+ * emoji, writing direction and any item this list does not know. */
+constexpr INT32 kImportPasswordsCommandId = 52999;
+static bool isBrowserContextMenuItem(const wchar_t *name, INT32 command_id, bool inspection) {
+    static const wchar_t *const kBrowserItems[] = {
+        L"back", L"forward", L"reload", L"saveAs", L"print",
+        L"openLinkInNewWindow", L"saveLinkAs", L"saveImageAs", L"copyImageLocation",
+        L"moreTools", L"share", L"createQrCode", L"webCapture",
+    };
+    if (wcscmp(name, L"inspectElement") == 0) return !inspection;
+    if (wcscmp(name, L"other") == 0) return command_id == kImportPasswordsCommandId;
+    for (const wchar_t *item : kBrowserItems) {
+        if (wcscmp(name, item) == 0) return true;
+    }
+    return false;
+}
+
+/* The "edit" context menu: removes the browser items from WebView2's
+ * menu, then the separators left with nothing to separate. False when
+ * nothing is left to show. */
+static bool keepAppContextMenuItems(ICoreWebView2ContextMenuItemCollection *items, bool inspection) {
+    UINT32 count = 0;
+    if (FAILED(items->get_Count(&count))) return true;
+    for (UINT32 index = count; index-- > 0;) {
+        ComPtr<ICoreWebView2ContextMenuItem> item;
+        if (FAILED(items->GetValueAtIndex(index, &item)) || !item) continue;
+        LPWSTR name = nullptr;
+        if (FAILED(item->get_Name(&name)) || !name) continue;
+        INT32 command_id = -1;
+        item->get_CommandId(&command_id);
+        const bool browser = isBrowserContextMenuItem(name, command_id, inspection);
+        CoTaskMemFree(name);
+        if (browser) items->RemoveValueAtIndex(index);
+    }
+    auto isSeparator = [items](UINT32 index) {
+        ComPtr<ICoreWebView2ContextMenuItem> item;
+        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND kind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
+        return SUCCEEDED(items->GetValueAtIndex(index, &item)) && item && SUCCEEDED(item->get_Kind(&kind)) &&
+            kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR;
+    };
+    bool shown = false;
+    bool after_item = false;
+    UINT32 index = 0;
+    while (SUCCEEDED(items->get_Count(&count)) && index < count) {
+        const bool separator = isSeparator(index);
+        if (separator && !after_item && SUCCEEDED(items->RemoveValueAtIndex(index))) continue;
+        after_item = !separator;
+        shown = shown || !separator;
+        index += 1;
+    }
+    while (SUCCEEDED(items->get_Count(&count)) && count > 0 && isSeparator(count - 1)) {
+        if (FAILED(items->RemoveValueAtIndex(count - 1))) break;
+    }
+    return shown;
+}
+
+/* F12 and Ctrl+Shift+I open DevTools, as in Edge and Electron, in a build
+ * that allows inspection: WebView2 counts both among its browser keys, so
+ * when the app turns those off the host answers these two itself. */
+static bool isDevToolsShortcut(UINT virtual_key, bool control, bool shift, bool alt) {
+    if (alt) return false;
+    if (virtual_key == VK_F12) return !control && !shift;
+    return virtual_key == 'I' && control && shift;
+}
+
+/* Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom a WebView whose app turned zoom
+ * on. WebView2 counts these among its browser keys, so when the app turns
+ * those off the host answers them itself, over the levels Ctrl+wheel steps
+ * through. Set by the host, their zoom stays across navigations, where
+ * WebView2 resets a Ctrl+wheel zoom. The zoom step: 1 in, -1 out, 0 back
+ * to the WebView's own zoom, or kNoZoomShortcut. */
+constexpr int kNoZoomShortcut = 2;
+static int zoomShortcut(UINT virtual_key, bool control, bool alt) {
+    if (!control || alt) return kNoZoomShortcut;
+    switch (virtual_key) {
+        case VK_OEM_PLUS:
+        case VK_ADD:
+            return 1;
+        case VK_OEM_MINUS:
+        case VK_SUBTRACT:
+            return -1;
+        case '0':
+        case VK_NUMPAD0:
+            return 0;
+        default:
+            return kNoZoomShortcut;
+    }
+}
+
+/* The zoom factor one step in or out from `current`, over Chromium's zoom
+ * levels, the ones Ctrl+wheel steps through. */
+static double steppedZoomFactor(double current, int step) {
+    static const double kLevels[] = {0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0};
+    constexpr size_t kCount = sizeof(kLevels) / sizeof(kLevels[0]);
+    if (step > 0) {
+        for (double level : kLevels) {
+            if (level > current + 0.001) return level;
+        }
+        return kLevels[kCount - 1];
+    }
+    for (size_t index = kCount; index-- > 0;) {
+        if (kLevels[index] < current - 0.001) return kLevels[index];
+    }
+    return kLevels[0];
 }
 
 static const wchar_t *nativeSdkBridgeScript() {
@@ -6719,6 +6884,22 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                             return S_OK;
                         }).Get(), &focus_token);
                     if (found->second.webview) {
+                        applyAppWebViewSettings(host, found->second.webview.Get());
+                        ComPtr<ICoreWebView2_11> menus;
+                        if (host->webview_context_menu == kWebViewContextMenuEdit &&
+                            SUCCEEDED(found->second.webview->QueryInterface(IID_ICoreWebView2_11, reinterpret_cast<void **>(menus.GetAddressOf()))) && menus) {
+                            EventRegistrationToken menu_token = {};
+                            menus->add_ContextMenuRequested(Callback<ICoreWebView2ContextMenuRequestedEventHandler>(
+                                [host, lifetime](ICoreWebView2 *, ICoreWebView2ContextMenuRequestedEventArgs *args) -> HRESULT {
+                                    auto token = lifetime.lock();
+                                    if (!token || !token->alive || !args) return S_OK;
+                                    WebViewCallbackScope scope(host);
+                                    ComPtr<ICoreWebView2ContextMenuItemCollection> items;
+                                    if (FAILED(args->get_MenuItems(&items)) || !items) return S_OK;
+                                    if (!keepAppContextMenuItems(items.Get(), host->webview_inspection)) args->put_Handled(TRUE);
+                                    return S_OK;
+                                }).Get(), &menu_token);
+                        }
                         if (found->second.window_drag_regions) {
                             ComPtr<ICoreWebView2Settings> settings;
                             ComPtr<ICoreWebView2Settings9> regions;
@@ -6805,7 +6986,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                         EventRegistrationToken accelerator_token = {};
                         uint64_t accelerator_window_id = found->second.window_id;
                         found->second.controller->add_AcceleratorKeyPressed(Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
-                            [host, accelerator_window_id, lifetime](ICoreWebView2Controller *, ICoreWebView2AcceleratorKeyPressedEventArgs *args) -> HRESULT {
+                            [host, key, accelerator_window_id, lifetime](ICoreWebView2Controller *, ICoreWebView2AcceleratorKeyPressedEventArgs *args) -> HRESULT {
                                 auto token = lifetime.lock();
                                 if (!token) return S_OK;
                                 if (!token->alive || !args) return S_OK;
@@ -6819,7 +7000,30 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                  * of this keydown; the app hears it later. */
                                 DeferredWebViewEvent event;
                                 event.kind = DeferredWebViewEvent::Kind::Shortcut;
-                                if (!matchShortcutForWindow(host, windowForId(host, accelerator_window_id), virtual_key, &event.shortcut)) return S_OK;
+                                if (!matchShortcutForWindow(host, windowForId(host, accelerator_window_id), virtual_key, &event.shortcut)) {
+                                    /* An app shortcut on the same keys wins.
+                                     * With the browser keys on, WebView2
+                                     * answers DevTools and zoom keys itself. */
+                                    if (host->webview_browser_shortcuts) return S_OK;
+                                    if (host->webview_inspection && isDevToolsShortcut(virtual_key, keyDown(VK_CONTROL), keyDown(VK_SHIFT), keyDown(VK_MENU))) {
+                                        args->put_Handled(TRUE);
+                                        auto inspected = host->webviews.find(key);
+                                        if (kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && inspected != host->webviews.end() && inspected->second.webview)
+                                            inspected->second.webview->OpenDevToolsWindow();
+                                        return S_OK;
+                                    }
+                                    const int zoom_step = host->webview_zoom ? zoomShortcut(virtual_key, keyDown(VK_CONTROL), keyDown(VK_MENU)) : kNoZoomShortcut;
+                                    if (zoom_step != kNoZoomShortcut) {
+                                        args->put_Handled(TRUE);
+                                        auto zoomed = host->webviews.find(key);
+                                        if (kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && zoomed != host->webviews.end() && zoomed->second.controller) {
+                                            double current = 1.0;
+                                            zoomed->second.controller->get_ZoomFactor(&current);
+                                            zoomed->second.controller->put_ZoomFactor(zoom_step == 0 ? zoomed->second.zoom : steppedZoomFactor(current, zoom_step));
+                                        }
+                                    }
+                                    return S_OK;
+                                }
                                 args->put_Handled(TRUE);
                                 event.window_id = accelerator_window_id;
                                 queueWebViewEvent(host, std::move(event));
@@ -8719,6 +8923,18 @@ void native_sdk_windows_set_web_profile(Host *host, const char *path, size_t pat
     if (!host || host->webview_user_data_folder_resolved) return;
     host->web_profile = path_len > 0 ? slice(path, path_len) : std::string();
     host->web_profile_isolated = isolated != 0;
+}
+
+/* The app's WebView settings, handed over right after create, before any
+ * WebView exists; each WebView applies them when its engine starts.
+ * context_menu: 0 browser, 1 edit, 2 none. */
+void native_sdk_windows_set_webview_features(Host *host, int inspection, int browser_shortcuts, int context_menu, int zoom, int swipe_navigation) {
+    if (!host) return;
+    host->webview_inspection = inspection != 0;
+    host->webview_browser_shortcuts = browser_shortcuts != 0;
+    host->webview_context_menu = context_menu == kWebViewContextMenuEdit || context_menu == kWebViewContextMenuNone ? context_menu : kWebViewContextMenuBrowser;
+    host->webview_zoom = zoom != 0;
+    host->webview_swipe_navigation = swipe_navigation != 0;
 }
 
 void native_sdk_windows_destroy(Host *host) {

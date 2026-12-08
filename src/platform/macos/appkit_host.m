@@ -471,6 +471,9 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 @property(nonatomic, assign) NativeSdkAppKitHost *host;
 @property(nonatomic, assign) uint64_t windowId;
 @property(nonatomic, strong) NSString *viewLabel;
+/* The zoom the app last set (setWebViewZoomInWindow); 0 means 1.0. The
+ * zoom keys' Command+0 returns to it. */
+@property(nonatomic, assign) double appZoom;
 @end
 
 @interface NativeSdkBridgeScriptHandler : NSObject <WKScriptMessageHandler>
@@ -1114,6 +1117,14 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 @property(nonatomic, assign) BOOL hasWebContent;
 /* Set before any WebView or default menu is created. */
 @property(nonatomic, assign) BOOL webViewInspection;
+/* The manifest's webview.zoom and webview.swipe_navigation
+ * (native_sdk_appkit_set_webview_features), set right after create,
+ * before any WebView exists. Zoom allows pinch magnification and the
+ * Command+Plus/Minus/0 keys (handleWebViewZoomKey:); swipe allows
+ * WKWebView's back/forward swipe. WKWebView keeps all three off by
+ * default. */
+@property(nonatomic, assign) BOOL webViewZoom;
+@property(nonatomic, assign) BOOL webViewSwipeNavigation;
 /* The decoded manifest icon (nil until the async decode lands, or when
  * the file is missing). The About panel needs it passed explicitly:
  * unbundled dev binaries have no bundle icon for the standard panel to
@@ -1199,6 +1210,7 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 - (BOOL)setWebViewFrameInWindow:(uint64_t)windowId label:(NSString *)label x:(double)x y:(double)y width:(double)width height:(double)height;
 - (BOOL)navigateWebViewInWindow:(uint64_t)windowId label:(NSString *)label url:(NSString *)url;
 - (BOOL)setWebViewZoomInWindow:(uint64_t)windowId label:(NSString *)label zoom:(double)zoom;
+- (BOOL)handleWebViewZoomKey:(NSEvent *)event window:(NSWindow *)window;
 - (BOOL)setWebViewLayerInWindow:(uint64_t)windowId label:(NSString *)label layer:(NSInteger)layer;
 - (BOOL)closeWebViewInWindow:(uint64_t)windowId label:(NSString *)label;
 - (void)closeWebViewsInWindow:(uint64_t)windowId;
@@ -8922,6 +8934,8 @@ static id g_native_sdk_web_data_store = nil;
     if ([webView respondsToSelector:NSSelectorFromString(@"setInspectable:")]) {
         [webView setValue:@(self.webViewInspection) forKey:@"inspectable"];
     }
+    webView.allowsMagnification = self.webViewZoom;
+    webView.allowsBackForwardNavigationGestures = self.webViewSwipeNavigation;
     webView.navigationDelegate = self;
     webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     // Bottom of the sibling stack, where the eager create used to put it
@@ -9613,6 +9627,8 @@ static id g_native_sdk_web_data_store = nil;
     if ([webview respondsToSelector:NSSelectorFromString(@"setInspectable:")]) {
         [webview setValue:@(self.webViewInspection) forKey:@"inspectable"];
     }
+    webview.allowsMagnification = self.webViewZoom;
+    webview.allowsBackForwardNavigationGestures = self.webViewSwipeNavigation;
     webview.navigationDelegate = self;
     webview.autoresizingMask = NSViewNotSizable;
     [window.contentView addSubview:webview positioned:NSWindowAbove relativeTo:nil];
@@ -9674,11 +9690,61 @@ static id g_native_sdk_web_data_store = nil;
         WKWebView *webView = [self ensureMainWebViewForWindowId:windowId];
         if (!webView) return NO;
         webView.pageZoom = zoom;
+        if ([webView isKindOfClass:[NativeSdkWebView class]]) ((NativeSdkWebView *)webView).appZoom = zoom;
         return YES;
     }
     WKWebView *webview = self.childWebViews[[self webViewKeyForWindow:windowId label:label]];
     if (!webview) return NO;
     webview.pageZoom = zoom;
+    if ([webview isKindOfClass:[NativeSdkWebView class]]) ((NativeSdkWebView *)webview).appZoom = zoom;
+    return YES;
+}
+
+/* The zoom one step in or out from `current`, over the levels the Windows
+ * host steps through (Chromium's), so a zoom key moves the same way on
+ * both. */
+static double NativeSdkSteppedWebViewZoom(double current, int step) {
+    static const double levels[] = {0.25, 1.0 / 3.0, 0.5, 2.0 / 3.0, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0};
+    const size_t count = sizeof(levels) / sizeof(levels[0]);
+    if (step > 0) {
+        for (size_t index = 0; index < count; index++) {
+            if (levels[index] > current + 0.001) return levels[index];
+        }
+        return levels[count - 1];
+    }
+    for (size_t index = count; index-- > 0;) {
+        if (levels[index] < current - 0.001) return levels[index];
+    }
+    return levels[0];
+}
+
+/* Command+Plus (or Command+=), Command+Minus and Command+0 zoom the
+ * focused WebView of an app that turned zoom on; WKWebView has no zoom
+ * keys of its own. Called after the app's shortcuts declined the key, and
+ * an item of the app's own menus on the same key still wins. Command+0
+ * returns to the zoom the app set. */
+- (BOOL)handleWebViewZoomKey:(NSEvent *)event window:(NSWindow *)window {
+    if (!self.webViewZoom) return NO;
+    const NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    if ((flags & NSEventModifierFlagCommand) == 0 || (flags & (NSEventModifierFlagControl | NSEventModifierFlagOption)) != 0) return NO;
+    NSString *key = event.charactersIgnoringModifiers;
+    int step;
+    if ([key isEqualToString:@"="] || [key isEqualToString:@"+"]) step = 1;
+    else if ([key isEqualToString:@"-"]) step = -1;
+    else if ([key isEqualToString:@"0"]) step = 0;
+    else return NO;
+    NativeSdkWebView *webView = nil;
+    NSResponder *first = window.firstResponder;
+    for (NSView *candidate = [first isKindOfClass:[NSView class]] ? (NSView *)first : nil; candidate; candidate = candidate.superview) {
+        if ([candidate isKindOfClass:[NativeSdkWebView class]]) {
+            webView = (NativeSdkWebView *)candidate;
+            break;
+        }
+    }
+    if (!webView) return NO;
+    if ([NSApp.mainMenu performKeyEquivalent:event]) return YES;
+    const double app_zoom = webView.appZoom > 0 ? webView.appZoom : 1.0;
+    webView.pageZoom = step == 0 ? app_zoom : NativeSdkSteppedWebViewZoom(webView.pageZoom, step);
     return YES;
 }
 
@@ -10488,6 +10554,7 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
             NSResponder *first = event.window.firstResponder;
             if ([first isKindOfClass:[NSView class]] && [strongSelf viewIsAdoptedSurfaceDescendant:(NSView *)first]) return event;
             if ([strongSelf handleShortcutEvent:event]) return nil;
+            if ([strongSelf handleWebViewZoomKey:event window:event.window]) return nil;
             return event;
         }];
     }
@@ -13214,6 +13281,13 @@ void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const c
                        checkOnStart:(check_on_start != 0) target:target length:target_len channel:channel length:channel_len];
         [object buildMenuBar];
     }
+}
+
+void native_sdk_appkit_set_webview_features(native_sdk_appkit_host_t *host, int zoom, int swipe_navigation) {
+    if (!host) return;
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    object.webViewZoom = zoom != 0;
+    object.webViewSwipeNavigation = swipe_navigation != 0;
 }
 
 void native_sdk_appkit_set_web_profile(const char *path, size_t path_len, int isolated, const uint8_t *store_identifier) {

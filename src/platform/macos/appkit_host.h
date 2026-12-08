@@ -435,6 +435,10 @@ int native_sdk_update_verify_archive(const char *path, size_t path_len, uint64_t
 // Accessory (zero) before application configuration and window creation.
 native_sdk_appkit_host_t *native_sdk_appkit_create(const char *app_name, size_t app_name_len, const char *display_name, size_t display_name_len, const char *version, size_t version_len, const char *about_description, size_t about_description_len, int has_web_content, int webview_inspection, int dock_visible, const char *window_title, size_t window_title_len, const char *bundle_id, size_t bundle_id_len, const char *icon_path, size_t icon_path_len, const char *window_label, size_t window_label_len, double x, double y, double width, double height, int restore_frame, int initial_placement, int restore_policy, int resizable, int titlebar_style, int show_policy, uint32_t window_flags);
 void native_sdk_appkit_destroy(native_sdk_appkit_host_t *host);
+// The manifest's webview.zoom (pinch magnification and Command+Plus/Minus/0)
+// and webview.swipe_navigation (back/forward swipes) for every system
+// WebView; set it right after creation, before any WebView exists.
+void native_sdk_appkit_set_webview_features(native_sdk_appkit_host_t *host, int zoom, int swipe_navigation);
 // Adopt pre-rendered straight-alpha RGBA8 pixels as the Dock icon (and
 // the About panel copy). The pixels are copied before return, so the
 // caller may free its buffer immediately; adoption happens on the main

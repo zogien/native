@@ -255,6 +255,11 @@ jobs:
       # waits for the old browser to release the profile, and a failed
       # launch that keeps the view for a later retry.
       - run: zig build test-windows-webview-process
+      # The app settings every WebView gets in the same host: DevTools by
+      # build, the status bar off, and browser shortcuts, the context menu,
+      # zoom and swipe navigation by manifest, with the "browser" and
+      # "edit" menus right-clicked through DevTools Protocol input.
+      - run: zig build test-windows-webview-features
       # Session end against the same host, sent from a second process:
       # logoff and Restart Manager reach a tray-hidden window, run the
       # stop hook once, and unwind a dialog the app has open first.
