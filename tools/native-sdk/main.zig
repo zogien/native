@@ -497,7 +497,7 @@ fn usage() void {
         \\  bundle-assets [app.json|app.zon] [assets] [output]
         \\  package [--target macos|windows|linux|ios|android] [--output path] [--binary path] [--service-binary path] [--assets path] [--web-engine system|chromium] [--web-layer auto|include|exclude] [--cef-dir path] [--cef-auto-install] [--signing none|adhoc|identity] [--no-sign] [--identity name] [--entitlements path] [--notarize --notary-profile name] [--archive] [--update-archive] [--installer [--install-scope user|machine] [--makensis path]] [--appimage [--appimage-runtime path]]
         \\  dev [--manifest app.json] --binary path [--url http://127.0.0.1:5173/] [--command "npm run dev"] [--timeout-ms 30000]
-        \\  package-windows [--output path] [--binary path] [--service-binary path]
+        \\  package-windows [--output path] [--binary path] [--service-binary path] [--no-sign]
         \\  package-linux [--output path] [--binary path] [--service-binary path]
         \\  package-ios [--output path] [--binary path]
         \\  package-android [--output path] [--binary path]
@@ -529,11 +529,15 @@ const VerbSpec = struct {
 };
 
 fn checkPackageShortcutFlags(verb: []const u8, args: []const []const u8) void {
+    // Only the Windows shortcut signs: it runs the manifest's Windows sign
+    // command unless told not to.
+    const signs = std.mem.eql(u8, verb, "package-windows");
     var usage_buffer: [192]u8 = undefined;
-    const usage_text = std.fmt.bufPrint(&usage_buffer, "{s} [--output path] [--binary path] [--service-binary path] [--manifest app.json] [--assets path]", .{verb}) catch verb;
+    const usage_text = std.fmt.bufPrint(&usage_buffer, "{s} [--output path] [--binary path] [--service-binary path] [--manifest app.json] [--assets path]{s}", .{ verb, if (signs) " [--no-sign]" else "" }) catch verb;
     checkVerbFlags(verb, args, .{
         .usage = usage_text,
         .value_flags = &.{ "--manifest", "--output", "--binary", "--service-binary", "--assets" },
+        .bool_flags = if (signs) &.{"--no-sign"} else &.{},
     });
 }
 
@@ -1069,6 +1073,7 @@ fn packageShortcut(allocator: std.mem.Allocator, io: std.Io, env_map: *std.proce
         .frontend = metadata.frontend,
         .web_engine = web_engine.engine,
         .cef_dir = web_engine.cef_dir,
+        .no_sign = flagBool(args, "--no-sign"),
         .env_map = env_map,
     });
     tooling.package.printDiagnostic(stats);

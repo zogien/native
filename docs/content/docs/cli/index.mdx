@@ -145,7 +145,7 @@ Package the app for distribution. The manifest is picked up at `app.json` (falli
   <dt><code>--cef-auto-install</code></dt>
   <dd>Temporarily allow prepared CEF installation during Chromium packaging.</dd>
   <dt><code>--no-sign</code></dt>
-  <dd>Skip macOS code signing or the Windows installer signing command for this package.</dd>
+  <dd>Skip macOS code signing, or the Windows sign command (<code>signing.windows.command</code>), for this package.</dd>
   <dt><code>--signing</code></dt>
   <dd>Signing mode: <code>none</code>, <code>adhoc</code>, or <code>identity</code>.</dd>
   <dt><code>--identity</code></dt>
@@ -169,7 +169,7 @@ Package the app for distribution. The manifest is picked up at `app.json` (falli
 ### Platform shortcuts
 
 ```sh
-native package-windows [--output path] [--binary path] [--service-binary path]
+native package-windows [--output path] [--binary path] [--service-binary path] [--no-sign]
 native package-linux [--output path] [--binary path] [--service-binary path]
 native package-ios [--output path] [--binary path]
 native package-android [--output path] [--binary path]

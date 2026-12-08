@@ -163,7 +163,11 @@ A fuller manifest for an app that also [embeds web content](/docs/frontend) and 
     </tr>
     <tr>
       <td><code>installer</code></td>
-      <td>Optional Windows installer settings for <code>native package --installer</code>: <code>install_mode</code> (<code>current_user</code>, <code>per_machine</code> or <code>both</code>), <code>allow_change_directory</code>, a <code>license</code> file, <code>languages</code> (<code>en-US</code>, <code>zh-CN</code>), <code>desktop_shortcut</code> and <code>run_after_finish</code> defaults, a <code>hooks</code> file, <code>webview2</code> (<code>download_bootstrapper</code> or <code>skip</code>) with <code>webview2_min_version</code>, and a <code>sign_command</code> (see <a href="/docs/packaging#installer">Installer</a>).</td>
+      <td>Optional Windows installer settings for <code>native package --installer</code>: <code>install_mode</code> (<code>current_user</code>, <code>per_machine</code> or <code>both</code>), <code>allow_change_directory</code>, a <code>license</code> file, <code>languages</code> (<code>en-US</code>, <code>zh-CN</code>), <code>desktop_shortcut</code> and <code>run_after_finish</code> defaults, a <code>hooks</code> file, <code>webview2</code> (<code>download_bootstrapper</code> or <code>skip</code>) with <code>webview2_min_version</code> (see <a href="/docs/packaging#installer">Installer</a>).</td>
+    </tr>
+    <tr>
+      <td><code>signing</code></td>
+      <td>Optional code signing. <code>signing.windows.command</code> signs the Windows package's executables before any ZIP, update archive or installer is built (see <a href="/docs/packaging#signing">Signing</a>). <code>installer.sign_command</code> is its earlier spelling and still works.</td>
     </tr>
     <tr>
       <td><code>permissions</code></td>

@@ -1417,6 +1417,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    const cef_dir_override = b.option([]const u8, "cef-dir", "Override CEF root directory for Chromium builds");
         \\    const cef_auto_install_override = b.option(bool, "cef-auto-install", "Override app.zon CEF auto-install setting");
         \\    const package_target = b.option(PackageTarget, "package-target", "Package target: macos, windows, linux") orelse .macos;
+        \\    const package_no_sign = b.option(bool, "no-sign", "zig build package: skip signing, including the manifest's Windows sign command") orelse false;
         \\    const native_sdk_path = b.option([]const u8, "native-sdk-path", "Path to the Native SDK framework checkout") orelse default_native_sdk_path;
         \\    const package_optimize_name = @tagName(package_optimize);
         \\    const app_config = appManifestBuildConfig(b);
@@ -1603,6 +1604,8 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    // ships the installer (built with NSIS) beside the archive its feed
         \\    // names.
         \\    if (app_config.updates_enabled and package_target == .windows) package.addArgs(&.{ "--installer", "--update-archive" });
+        \\    // A machine without the signing certificate still packages.
+        \\    if (package_no_sign) package.addArg("--no-sign");
         \\    package.step.dependOn(&package_exe.step);
         \\    package.step.dependOn(&frontend_build.step);
         \\    const package_step = b.step("package", "Create a local package artifact");
@@ -4348,6 +4351,10 @@ test "writeDefaultApp emits Vite project files" {
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "package.addArgs(&.{ \"--web-layer\", if (web_layer) \"include\" else \"exclude\" })") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "package.addArg(\"--update-archive\")") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "package_target == .windows) package.addArgs(&.{ \"--installer\", \"--update-archive\" })") != null);
+    // -Dno-sign reaches the CLI, so a machine without the certificate
+    // still packages.
+    try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "b.option(bool, \"no-sign\", ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "if (package_no_sign) package.addArg(\"--no-sign\");") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "options.addOption(bool, \"web_layer\", web_layer)") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "std.json.parseFromSliceLeaky(InferenceManifest") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "fn appManifestModule") != null);

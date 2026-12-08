@@ -12,6 +12,7 @@ const linux_appimage = @import("linux_appimage.zig");
 const manifest_tool = @import("manifest.zig");
 const web_engine_tool = @import("web_engine.zig");
 const windows_installer = @import("windows_installer.zig");
+const windows_signing = @import("windows_signing.zig");
 const windows_nsis = @import("windows_nsis.zig");
 const xcodeproj_tool = @import("xcodeproj.zig");
 const zip_writer = @import("zip_writer.zig");
@@ -312,7 +313,17 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
             return error.InvalidDmgSource;
         }
     }
-    // The installer's settings, and makensis, before any artifact exists.
+    // The sign command, the installer's settings, and makensis, before any
+    // artifact exists.
+    if (options.target == .windows) {
+        manifest_tool.validateSigningSettings(allocator, options.metadata) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                std.debug.print("error: {s}\n", .{manifest_tool.signingSettingsMessage(err)});
+                return err;
+            },
+        };
+    }
     if (options.target == .windows and (options.installer or options.update_archive)) {
         try checkInstallerSettings(allocator, io, options);
     }
@@ -380,12 +391,9 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
 /// The manifest's `installer` object: its values, and for an installer
 /// the license and hooks files it names.
 fn checkInstallerSettings(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions) !void {
-    manifest_tool.validateInstallerSettings(allocator, options.metadata.installer) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => {
-            std.debug.print("error: {s}\n", .{manifest_tool.installer_settings_message});
-            return error.InvalidInstallerSettings;
-        },
+    manifest_tool.validateInstallerSettings(options.metadata.installer) catch {
+        std.debug.print("error: {s}\n", .{manifest_tool.installer_settings_message});
+        return error.InvalidInstallerSettings;
     };
     if (!options.installer) return;
     if (try manifest_tool.checkInstallerSources(allocator, io, options.project_dir, options.metadata.installer)) |message| {
@@ -834,6 +842,18 @@ fn createDesktopArtifact(allocator: std.mem.Allocator, io: std.Io, options: Pack
     }
     try writeReport(allocator, dir, io, "package-manifest.zon", options, executable_name, bundle_stats.asset_count, windows_subsystem);
     try copyPackageFiles(allocator, io, dir, options, target);
+    // Signed once, before the ZIP, the update archive or the installer is
+    // built from the directory, so they all carry the same signed files.
+    if (options.target == .windows) {
+        try windows_signing.signArtifact(allocator, io, .{
+            .artifact_dir = options.output_path,
+            .metadata = options.metadata,
+            .executable = executable_name,
+            .target = target,
+            .project_dir = options.project_dir,
+            .no_sign = options.no_sign,
+        });
+    }
     return .{ .path = options.output_path, .artifact_name = std.fs.path.basename(options.output_path), .target = options.target, .asset_count = bundle_stats.asset_count, .web_engine = options.web_engine, .web_layer = webLayerFor(options), .windows_subsystem = windows_subsystem };
 }
 
@@ -3448,6 +3468,93 @@ test "the Windows archive is the package directory as a ZIP, empty directories i
     var empty = try extracted.openDir(io, "resources/empty", .{});
     empty.close(io);
     try std.testing.expectError(error.FileNotFound, extracted.access(io, "stale.txt", .{}));
+}
+
+test "the Windows --archive ZIP holds the signed executables, and --no-sign leaves them as built" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-package-windows-archive-signed";
+    try cwd.deleteTree(io, root);
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/assets");
+    try cwd.createDirPath(io, root ++ "/vendor");
+    const pe = testSubsystemPeBytes(2);
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/demo.exe", .data = &pe });
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/vendor/tool.exe", .data = "tool" });
+    const windows = @import("builtin").os.tag == .windows;
+    // Appends a marker, so a signed file differs from the built one.
+    try cwd.writeFile(io, .{
+        .sub_path = if (windows) root ++ "/sign.cmd" else root ++ "/sign.sh",
+        .data = if (windows) "@echo signed>>\"%~1\"\r\n" else "printf signed >> \"$1\"\n",
+    });
+    var options: PackageOptions = .{
+        .metadata = .{
+            .id = "dev.example.demo",
+            .name = "demo",
+            .version = "1.0.0",
+            .external_bin = &.{.{ .path = "vendor/tool.exe" }},
+            .windows_sign_command = if (windows) "cmd.exe /d /c .\\sign.cmd %1" else "sh sign.sh %1",
+        },
+        .target = .windows,
+        .output_path = root ++ "/signed/demo",
+        .project_dir = root,
+        .binary_path = root ++ "/demo.exe",
+        .assets_dir = root ++ "/assets",
+        .archive = true,
+    };
+    for ([_]bool{ false, true }) |no_sign| {
+        options.no_sign = no_sign;
+        if (no_sign) options.output_path = root ++ "/unsigned/demo";
+        const stats = try createPackage(allocator, io, options);
+        const archive_path = stats.archive_path.?;
+        defer allocator.free(archive_path);
+        const extracted_path = if (no_sign) root ++ "/unsigned/extracted" else root ++ "/signed/extracted";
+        try cwd.createDirPath(io, extracted_path);
+        var extracted = try cwd.openDir(io, extracted_path, .{});
+        defer extracted.close(io);
+        var file = try cwd.openFile(io, archive_path, .{});
+        defer file.close(io);
+        var buffer: [4096]u8 = undefined;
+        var reader = file.reader(io, &buffer);
+        try std.zip.extract(extracted, &reader, .{});
+        const app = try extracted.readFileAlloc(io, "bin/demo.exe", allocator, .unlimited);
+        defer allocator.free(app);
+        const tool = try extracted.readFileAlloc(io, "bin/tool.exe", allocator, .unlimited);
+        defer allocator.free(tool);
+        try std.testing.expectEqualSlices(u8, &pe, app[0..pe.len]);
+        try std.testing.expectEqualStrings("tool", tool[0..4]);
+        // The portable ZIP is not an install image.
+        try std.testing.expectError(error.FileNotFound, extracted.access(io, "native-launcher.exe", .{}));
+        try std.testing.expectError(error.FileNotFound, extracted.access(io, "native-install.json", .{}));
+        if (no_sign) {
+            try std.testing.expectEqual(pe.len, app.len);
+            try std.testing.expectEqualStrings("tool", tool);
+        } else {
+            try std.testing.expectEqualStrings("signed", std.mem.trim(u8, app[pe.len..], " \r\n"));
+            try std.testing.expectEqualStrings("signed", std.mem.trim(u8, tool[4..], " \r\n"));
+        }
+    }
+}
+
+test "a Windows package refuses an unparseable or doubled sign command before staging" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-package-windows-sign-command";
+    try cwd.deleteTree(io, root);
+    defer cwd.deleteTree(io, root) catch {};
+    var options: PackageOptions = .{
+        .metadata = .{ .id = "dev.example.demo", .name = "demo", .version = "1.0.0", .windows_sign_command = "signtool sign" },
+        .target = .windows,
+        .output_path = root ++ "/demo",
+        .archive = true,
+    };
+    try std.testing.expectError(error.InvalidSignCommand, createPackage(allocator, io, options));
+    options.metadata.windows_sign_command = "signtool sign %1";
+    options.metadata.installer.sign_command = "signtool sign %1";
+    try std.testing.expectError(error.DuplicateSignCommand, createPackage(allocator, io, options));
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, root ++ "/demo", .{}));
 }
 
 test "default DMG background follows the configured window and draws the install arrow" {

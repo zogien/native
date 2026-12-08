@@ -116,7 +116,8 @@
       }
     },
     "dmg": { "$ref": "#/$defs/dmg" },
-    "installer": { "$ref": "#/$defs/installer" }
+    "installer": { "$ref": "#/$defs/installer" },
+    "signing": { "$ref": "#/$defs/signing" }
   },
   "$defs": {
     "packageFilePlatforms": {
@@ -538,7 +539,21 @@
         "hooks": { "type": "string", "pattern": "^[^$\"]*\\.[nN][sS][hH]$", "description": "Project-relative .nsh defining NATIVE_HOOK_PREINSTALL, NATIVE_HOOK_POSTINSTALL, NATIVE_HOOK_PREUNINSTALL or NATIVE_HOOK_POSTUNINSTALL macros." },
         "webview2": { "enum": ["download_bootstrapper", "skip"], "default": "download_bootstrapper", "description": "For apps that ship the WebView2 layer: download Microsoft's Evergreen bootstrapper when the runtime is missing or too old, or never check." },
         "webview2_min_version": { "type": "string", "pattern": "^[0-9]{1,9}(\\.[0-9]{1,9}){0,3}$", "description": "Below this WebView2 runtime version the installer updates the runtime, e.g. 110.0.1587.40." },
-        "sign_command": { "type": "string", "pattern": "%1", "description": "Command line run on the app's executables, the launcher, the installer and the uninstaller, with %1 for the file. Runs without a shell; no $, ', ` or other %." }
+        "sign_command": { "type": "string", "pattern": "%1", "deprecated": true, "description": "The earlier spelling of signing.windows.command, still accepted; set one or the other." }
+      }
+    },
+    "signing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "How packaging signs each platform's executables.",
+      "properties": {
+        "windows": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "command": { "type": "string", "pattern": "%1", "description": "Command line that signs one file, %1. Packaging runs it on the app's executables and external_bin executables (except ones that already embed a signature) before it builds the ZIP, update archive or installer, then on the launcher, the installer and the uninstaller. Runs without a shell; no $, ', ` or other %." }
+          }
+        }
       }
     }
   }
