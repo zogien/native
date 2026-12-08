@@ -4,18 +4,19 @@
 //! The artifact directory becomes the install image: it gains
 //! `native-install.json` (the install configuration) and
 //! `native-launcher.exe` (the launcher the installer copies to the stable
-//! `<root>\<name>.exe`), and, when the manifest's `installer` object names
-//! a `sign_command`, its executables and that launcher are signed in
-//! place. The update archive is a ZIP of the image; the installer is an
-//! NSIS program that installs it (windows_nsis.zig). Both carry the same
-//! image, which records no scope, so one update archive serves
-//! installations for the current user and for all users.
+//! `<root>\<name>.exe`), signed with the manifest's Windows sign command
+//! like the app's executables were when the directory was staged
+//! (windows_signing.zig). The update archive is a ZIP of the image; the
+//! installer is an NSIS program that installs it (windows_nsis.zig). Both
+//! carry the same image, which records no scope, so one update archive
+//! serves installations for the current user and for all users.
 
 const std = @import("std");
 const manifest_tool = @import("manifest.zig");
 const package = @import("package.zig");
 const windows_nsis = @import("windows_nsis.zig");
 const zip_writer = @import("zip_writer.zig");
+const windows_signing = @import("windows_signing.zig");
 const install_config = @import("windows_install_config");
 
 pub const launcher_file_in_image = windows_nsis.launcher_file_in_image;
@@ -59,7 +60,7 @@ pub const Options = struct {
     no_sign: bool = false,
 
     fn signCommand(self: Options) ?[]const u8 {
-        return if (self.no_sign) null else self.metadata.installer.sign_command;
+        return windows_signing.command(self.metadata, self.no_sign);
     }
 };
 
@@ -73,10 +74,10 @@ pub fn updateArchiveFileName(allocator: std.mem.Allocator, metadata: manifest_to
     return std.fmt.allocPrint(allocator, "{s}-{s}-windows-{s}-update.zip", .{ metadata.name, metadata.version, @tagName(arch) });
 }
 
-/// Turns the artifact directory into the install image: writes the install
-/// configuration and the launcher, and signs the app's executables and
-/// the launcher with the manifest's `sign_command`. Runs once, before the
-/// update archive and the installer are built from the image.
+/// Turns the artifact directory, whose executables are already signed,
+/// into the install image: writes the install configuration and the
+/// launcher, and signs the launcher. Runs once, before the update archive
+/// and the installer are built from the image.
 pub fn prepareImage(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -93,61 +94,8 @@ pub fn prepareImage(allocator: std.mem.Allocator, io: std.Io, options: Options) 
     try artifact.writeFile(io, .{ .sub_path = launcher_file_in_image, .data = options.arch.launcher() });
 
     const command = options.signCommand() orelse return;
-    const words = windows_nsis.parseSignCommand(arena, command) catch {
-        std.debug.print("error: {s}\n", .{manifest_tool.installer_settings_message});
-        return error.InvalidSignCommand;
-    };
-    const services = try std.fmt.allocPrint(arena, "{s}_services.exe", .{options.metadata.name});
-    const candidates = [_][]const u8{
-        try std.fs.path.join(arena, &.{ "bin", options.executable }),
-        try std.fs.path.join(arena, &.{ "bin", services }),
-        launcher_file_in_image,
-    };
-    const cwd = try std.process.currentPathAlloc(io, arena);
-    const image_dir = try std.fs.path.resolve(arena, &.{ cwd, options.artifact_dir });
-    const project_dir = try std.fs.path.resolve(arena, &.{ cwd, options.project_dir });
-    var targets: std.ArrayList([]const u8) = .empty;
-    for (candidates) |relative| {
-        artifact.access(io, relative, .{}) catch continue;
-        try targets.append(arena, relative);
-    }
-    const target: manifest_tool.PackageFileTarget = .{
-        .platform = .windows,
-        .arch = switch (options.arch) {
-            .x86_64 => .x86_64,
-            .aarch64 => .aarch64,
-        },
-    };
-    for (options.metadata.external_bin) |bin| {
-        if (!target.matches(bin.platforms)) continue;
-        try targets.append(arena, try std.fs.path.join(arena, &.{ "bin", bin.destination() }));
-    }
-    for (targets.items) |relative| {
-        const file = try std.fs.path.join(arena, &.{ image_dir, relative });
-        try runSignCommand(io, try windows_nsis.signArgv(arena, words, file), project_dir, file);
-    }
-}
-
-/// Runs one sign command without a shell, in the manifest's folder. Its
-/// stdout is dropped (it may be a build runner's protocol pipe); its
-/// stderr is the user's.
-fn runSignCommand(io: std.Io, argv: []const []const u8, cwd: []const u8, file: []const u8) !void {
-    var child = std.process.spawn(io, .{
-        .argv = argv,
-        .cwd = .{ .path = cwd },
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .inherit,
-    }) catch |err| {
-        std.debug.print("error: the installer's sign_command could not run {s} ({t})\n", .{ argv[0], err });
-        return error.SignCommandFailed;
-    };
-    switch (try child.wait(io)) {
-        .exited => |code| if (code == 0) return,
-        else => {},
-    }
-    std.debug.print("error: the installer's sign_command failed for {s}\n", .{file});
-    return error.SignCommandFailed;
+    const words = try windows_signing.parse(arena, command);
+    try windows_signing.signFiles(arena, io, words, options.artifact_dir, options.project_dir, &.{launcher_file_in_image});
 }
 
 /// The ZIP of the install image the updater downloads, signed into a feed
@@ -432,8 +380,8 @@ test "the installer follows the manifest's installer object, and --install-scope
             .license = "LICENSE.txt",
             .languages = &languages,
             .webview2_min_version = "110.0.1587.40",
-            .sign_command = "signtool sign /a %1",
         },
+        .windows_sign_command = "signtool sign /a %1",
     };
     var options: Options = .{
         .artifact_dir = root ++ "/project/artifact",
@@ -483,7 +431,7 @@ test "the installer follows the manifest's installer object, and --install-scope
     try std.testing.expect((try nsisScript(arena, io, options)).webview2 == null);
 }
 
-test "sign_command receives each staged executable once and a sidecar signing failure stops image preparation" {
+test "image preparation signs only the launcher it writes, and a signing failure stops it" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var cwd = std.Io.Dir.cwd();
@@ -492,28 +440,25 @@ test "sign_command receives each staged executable once and a sidecar signing fa
     defer cwd.deleteTree(io, root) catch {};
     try cwd.createDirPath(io, root ++ "/artifact/bin");
     try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/notes.exe", .data = "app" });
-    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/notes_services.exe", .data = "service" });
-    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/search tool.exe", .data = "search" });
     try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/helper.exe", .data = "helper" });
 
     const windows = @import("builtin").os.tag == .windows;
     try cwd.writeFile(io, .{
         .sub_path = if (windows) root ++ "/sign.cmd" else root ++ "/sign.sh",
         .data = if (windows)
-            "@if not exist \"%~1\" exit /b 1\r\n@if exist reject if /i \"%~nx1\"==\"helper.exe\" exit /b 1\r\n@echo %~nx1>>signed.txt\r\n"
+            "@if not exist \"%~1\" exit /b 1\r\n@if exist reject exit /b 1\r\n@echo %~nx1>>signed.txt\r\n"
         else
             \\test -f "$1" || exit 1
-            \\name=$(basename "$1")
-            \\if test -f reject && test "$name" = helper.exe; then exit 1; fi
-            \\echo "$name" >> signed.txt
+            \\if test -f reject; then exit 1; fi
+            \\basename "$1" >> signed.txt
         ,
     });
     const metadata: manifest_tool.Metadata = .{
         .id = "dev.example.notes",
         .name = "notes",
         .version = "1.2.3",
-        .external_bin = &.{ .{ .path = "vendor/search.exe", .name = "search tool.exe" }, .{ .path = "vendor/helper.exe" } },
-        .installer = .{ .sign_command = if (windows) "cmd.exe /d /c sign.cmd %1" else "sh sign.sh %1" },
+        .external_bin = &.{.{ .path = "vendor/helper.exe" }},
+        .windows_sign_command = if (windows) "cmd.exe /d /c .\\sign.cmd %1" else "sh sign.sh %1",
     };
     var options: Options = .{ .artifact_dir = root ++ "/artifact", .project_dir = root, .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/unused", .no_sign = true };
     try prepareImage(allocator, io, options);
@@ -522,11 +467,7 @@ test "sign_command receives each staged executable once and a sidecar signing fa
     try prepareImage(allocator, io, options);
     const log = try cwd.readFileAlloc(io, root ++ "/signed.txt", allocator, .unlimited);
     defer allocator.free(log);
-    var signed = std.mem.tokenizeAny(u8, log, "\r\n");
-    for ([_][]const u8{ "notes.exe", "notes_services.exe", launcher_file_in_image, "search tool.exe", "helper.exe" }) |expected| {
-        try std.testing.expectEqualStrings(expected, signed.next() orelse return error.MissingSignCommand);
-    }
-    try std.testing.expect(signed.next() == null);
+    try std.testing.expectEqualStrings(launcher_file_in_image, std.mem.trim(u8, log, " \r\n"));
 
     try cwd.writeFile(io, .{ .sub_path = root ++ "/reject", .data = "" });
     try std.testing.expectError(error.SignCommandFailed, prepareImage(allocator, io, options));

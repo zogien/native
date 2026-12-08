@@ -60,6 +60,19 @@ pub const RawManifest = struct {
     resources: []const Resource = &.{},
     dmg: RawDmg = .{},
     installer: RawInstaller = .{},
+    signing: RawSigning = .{},
+};
+
+/// How packaging signs each platform's executables.
+pub const RawSigning = struct {
+    windows: RawWindowsSigning = .{},
+};
+
+pub const RawWindowsSigning = struct {
+    /// A command line with %1 for the file. Packaging runs it on the app's
+    /// executables before it builds any package, then on the launcher, the
+    /// installer and the uninstaller.
+    command: ?[]const u8 = null,
 };
 
 pub const ExternalBin = struct {
@@ -370,7 +383,6 @@ pub const RawInstaller = struct {
     /// "download_bootstrapper" (the default) or "skip".
     webview2: ?[]const u8 = null,
     webview2_min_version: ?[]const u8 = null,
-    /// A command line with %1 for the file, run on the app's executables,
-    /// the launcher, the installer and the uninstaller.
+    /// The earlier spelling of `signing.windows.command`, still accepted.
     sign_command: ?[]const u8 = null,
 };

@@ -156,7 +156,7 @@ zig-out/package/my-app-1.1.0-windows-x86_64-setup.exe
 zig-out/package/my-app-1.1.0-windows-x86_64-update.zip
 ```
 
-The update archive is the same install image the [installer](/docs/packaging#installer) installs, which needs NSIS on the packaging host. With the manifest's `installer.sign_command`, packaging signs the executables and the launcher before it builds either, so both carry the signed files; otherwise code-sign `zig-out/bin/my-app.exe` before `native package`. When the manifest enables updates, `zig build package` on Windows requests both.
+The update archive is the same install image the [installer](/docs/packaging#installer) installs, which needs NSIS on the packaging host. With the manifest's `signing.windows.command`, packaging signs the executables and the launcher before it builds either, so both carry the signed files (see [Signing](/docs/packaging#signing)); otherwise code-sign `zig-out/bin/my-app.exe` before `native package`. When the manifest enables updates, `zig build package` on Windows requests both.
 
 ### Linux
 

@@ -75,6 +75,14 @@ pub const Metadata = struct {
     resources: []const raw_manifest.Resource = &.{},
     dmg: DmgMetadata = .{},
     installer: InstallerMetadata = .{},
+    /// The manifest's `signing.windows.command`.
+    windows_sign_command: ?[]const u8 = null,
+
+    /// The command that signs Windows executables: `signing.windows.command`,
+    /// or the earlier `installer.sign_command`.
+    pub fn windowsSignCommand(self: Metadata) ?[]const u8 {
+        return self.windows_sign_command orelse self.installer.sign_command;
+    }
 
     pub fn displayName(self: Metadata) []const u8 {
         return self.display_name orelse self.name;
@@ -246,6 +254,7 @@ pub const Metadata = struct {
             for (tags) |tag| allocator.free(tag);
             allocator.free(tags);
         }
+        if (self.windows_sign_command) |value| allocator.free(value);
     }
 };
 
@@ -479,10 +488,13 @@ pub const InstallerMetadata = struct {
     }
 };
 
-pub const installer_settings_message = "app manifest installer settings are invalid - install_mode is \"current_user\", \"per_machine\" or \"both\"; license is a project-relative .txt or .rtf file and hooks a project-relative .nsh file, neither with $ or quotes; languages lists distinct supported tags (en-US, zh-CN); webview2 is \"download_bootstrapper\" or \"skip\"; webview2_min_version is a dotted version such as \"110.0.1587.40\"; sign_command is a command line naming the file as %1, without $, ', ` or other %";
+pub const installer_settings_message = "app manifest installer settings are invalid - install_mode is \"current_user\", \"per_machine\" or \"both\"; license is a project-relative .txt or .rtf file and hooks a project-relative .nsh file, neither with $ or quotes; languages lists distinct supported tags (en-US, zh-CN); webview2 is \"download_bootstrapper\" or \"skip\"; webview2_min_version is a dotted version such as \"110.0.1587.40\"";
+
+pub const signing_settings_message = "app manifest signing settings are invalid - signing.windows.command (or the earlier installer.sign_command) is a command line naming the file as %1, without $, ', ` or other %";
+pub const duplicate_sign_command_message = "app manifest signing settings are invalid - set the Windows sign command once, in signing.windows.command; installer.sign_command is its earlier spelling";
 
 /// The `installer` object's values, before any file is read.
-pub fn validateInstallerSettings(allocator: std.mem.Allocator, installer: InstallerMetadata) !void {
+pub fn validateInstallerSettings(installer: InstallerMetadata) !void {
     _ = try installer.installMode();
     _ = try installer.webView2Mode();
     if (installer.license) |path| try validateInstallerPath(path, &.{ ".txt", ".rtf" });
@@ -502,14 +514,23 @@ pub fn validateInstallerSettings(allocator: std.mem.Allocator, installer: Instal
         }
         if (count > 4) return error.InvalidWebView2MinVersion;
     }
-    if (installer.sign_command) |command| {
-        const words = windows_nsis.parseSignCommand(allocator, command) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            error.InvalidSignCommand => return error.InvalidSignCommand,
-        };
-        for (words) |word| allocator.free(word);
-        allocator.free(words);
-    }
+}
+
+/// The Windows sign command, given once and parseable.
+pub fn validateSigningSettings(allocator: std.mem.Allocator, metadata: Metadata) !void {
+    if (metadata.windows_sign_command != null and metadata.installer.sign_command != null) return error.DuplicateSignCommand;
+    const command = metadata.windowsSignCommand() orelse return;
+    const words = windows_nsis.parseSignCommand(allocator, command) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidSignCommand => return error.InvalidSignCommand,
+    };
+    for (words) |word| allocator.free(word);
+    allocator.free(words);
+}
+
+/// What `validateSigningSettings` refused.
+pub fn signingSettingsMessage(err: anyerror) []const u8 {
+    return if (err == error.DuplicateSignCommand) duplicate_sign_command_message else signing_settings_message;
 }
 
 fn validateInstallerPath(path: []const u8, extensions: []const []const u8) !void {
@@ -759,13 +780,14 @@ pub fn validateFileWithEngine(allocator: std.mem.Allocator, io: std.Io, path: []
     if (try checkDmgSources(allocator, io, std.fs.path.dirname(path) orelse ".", metadata.dmg)) |dmg_message| {
         return .{ .ok = false, .message = dmg_message };
     }
-    validateInstallerSettings(allocator, metadata.installer) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return .{ .ok = false, .message = installer_settings_message },
-    };
+    validateInstallerSettings(metadata.installer) catch return .{ .ok = false, .message = installer_settings_message };
     if (try checkInstallerSources(allocator, io, std.fs.path.dirname(path) orelse ".", metadata.installer)) |installer_message| {
         return .{ .ok = false, .message = installer_message };
     }
+    validateSigningSettings(allocator, metadata) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return .{ .ok = false, .message = signingSettingsMessage(err) },
+    };
     const manifest_web_engine = parseWebEngine(metadata.web_engine) catch return .{ .ok = false, .message = "app manifest web engine is invalid" };
     const manifest_webview_layer = parseWebViewLayer(metadata.webview_layer) catch return .{ .ok = false, .message = "app manifest webview_layer is invalid - expected \"auto\", \"include\", or \"exclude\"" };
     if (!std.mem.eql(u8, metadata.core_compiler, "external")) {
@@ -929,6 +951,7 @@ fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
         .resources = try duplicateResources(allocator, raw.resources),
         .dmg = try convertRawDmg(allocator, raw.dmg),
         .installer = try convertRawInstaller(allocator, raw.installer),
+        .windows_sign_command = try duplicateOptionalString(allocator, raw.signing.windows.command),
     };
 }
 
@@ -4445,7 +4468,8 @@ test "the installer object parses from app.json and app.zon" {
     ;
     const metadata = try parseJsonText(allocator, json);
     defer metadata.deinit(allocator);
-    try validateInstallerSettings(allocator, metadata.installer);
+    try validateInstallerSettings(metadata.installer);
+    try validateSigningSettings(allocator, metadata);
     try std.testing.expectEqual(windows_nsis.InstallMode.both, try metadata.installer.installMode());
     try std.testing.expectEqual(windows_nsis.WebView2Mode.skip, try metadata.installer.webView2Mode());
     try std.testing.expect(!metadata.installer.allow_change_directory);
@@ -4464,7 +4488,7 @@ test "the installer object parses from app.json and app.zon" {
     ;
     const from_zon = try parseText(allocator, zon);
     defer from_zon.deinit(allocator);
-    try validateInstallerSettings(allocator, from_zon.installer);
+    try validateInstallerSettings(from_zon.installer);
     try std.testing.expectEqual(windows_nsis.InstallMode.per_machine, try from_zon.installer.installMode());
     try std.testing.expectEqual(@as(usize, 1), from_zon.installer.languageTags().len);
 
@@ -4472,7 +4496,7 @@ test "the installer object parses from app.json and app.zon" {
     // checks WebView2 by downloading the bootstrapper.
     const plain = try parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\"}");
     defer plain.deinit(allocator);
-    try validateInstallerSettings(allocator, plain.installer);
+    try validateInstallerSettings(plain.installer);
     try std.testing.expectEqual(windows_nsis.InstallMode.current_user, try plain.installer.installMode());
     try std.testing.expectEqual(windows_nsis.WebView2Mode.download_bootstrapper, try plain.installer.webView2Mode());
     try std.testing.expect(plain.installer.allow_change_directory and plain.installer.desktop_shortcut and plain.installer.run_after_finish);
@@ -4499,15 +4523,51 @@ test "the installer object refuses unknown keys and values" {
         .{ .webview2_min_version = "110.x" },
         .{ .webview2_min_version = "1.2.3.4.5" },
         .{ .webview2_min_version = "" },
-        .{ .sign_command = "signtool sign" },
-        .{ .sign_command = "signtool sign /p %PASSWORD% %1" },
     };
     for (bad) |installer| {
-        if (validateInstallerSettings(allocator, installer)) |_| {
+        if (validateInstallerSettings(installer)) |_| {
             std.debug.print("accepted: {any}\n", .{installer});
             return error.TestExpectedError;
         } else |_| {}
     }
+}
+
+test "the Windows sign command parses from signing.windows and from the earlier installer key, once" {
+    const allocator = std.testing.allocator;
+    const json = try parseJsonText(allocator,
+        \\{"id":"dev.example.notes","name":"notes","version":"1.2.3","signing":{"windows":{"command":"signtool sign /a \"%1\""}}}
+    );
+    defer json.deinit(allocator);
+    try validateSigningSettings(allocator, json);
+    try std.testing.expectEqualStrings("signtool sign /a \"%1\"", json.windowsSignCommand().?);
+
+    const zon = try parseText(allocator, ".{ .id = \"dev.example.notes\", .name = \"notes\", .version = \"1.2.3\", .signing = .{ .windows = .{ .command = \"osslsigncode sign -in %1\" } } }");
+    defer zon.deinit(allocator);
+    try std.testing.expectEqualStrings("osslsigncode sign -in %1", zon.windowsSignCommand().?);
+
+    const earlier = try parseJsonText(allocator,
+        \\{"id":"dev.example.notes","name":"notes","version":"1.2.3","installer":{"sign_command":"signtool sign /a %1"}}
+    );
+    defer earlier.deinit(allocator);
+    try validateSigningSettings(allocator, earlier);
+    try std.testing.expectEqualStrings("signtool sign /a %1", earlier.windowsSignCommand().?);
+
+    const plain = try parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\"}");
+    defer plain.deinit(allocator);
+    try validateSigningSettings(allocator, plain);
+    try std.testing.expect(plain.windowsSignCommand() == null);
+
+    try std.testing.expectError(error.UnknownField, parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\",\"signing\":{\"windows\":{\"certificate\":\"a.pfx\"}}}"));
+    try std.testing.expectError(error.UnknownField, parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\",\"signing\":{\"linux\":{}}}"));
+
+    const both: Metadata = .{ .id = "dev.example.notes", .name = "notes", .version = "1.2.3", .windows_sign_command = "signtool sign %1", .installer = .{ .sign_command = "signtool sign %1" } };
+    try std.testing.expectError(error.DuplicateSignCommand, validateSigningSettings(allocator, both));
+    try std.testing.expectEqualStrings(duplicate_sign_command_message, signingSettingsMessage(error.DuplicateSignCommand));
+    for ([_][]const u8{ "signtool sign", "signtool sign /p %PASSWORD% %1", "sign $1 %1" }) |command| {
+        try std.testing.expectError(error.InvalidSignCommand, validateSigningSettings(allocator, .{ .id = "dev.example.notes", .name = "notes", .version = "1.2.3", .windows_sign_command = command }));
+        try std.testing.expectError(error.InvalidSignCommand, validateSigningSettings(allocator, .{ .id = "dev.example.notes", .name = "notes", .version = "1.2.3", .installer = .{ .sign_command = command } }));
+    }
+    try std.testing.expectEqualStrings(signing_settings_message, signingSettingsMessage(error.InvalidSignCommand));
 }
 
 test "the installer's license and hooks are read relative to the manifest" {

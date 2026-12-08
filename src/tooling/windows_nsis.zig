@@ -184,8 +184,8 @@ pub const Script = struct {
     /// Null when the package ships no WebView2 layer or the manifest says
     /// `skip`.
     webview2: ?WebView2 = null,
-    /// The parsed `sign_command` (parseSignCommand), run by makensis on
-    /// the installer and the uninstaller.
+    /// The parsed Windows sign command (parseSignCommand), run by
+    /// makensis on the installer and the uninstaller.
     sign_command: ?[]const []const u8 = null,
 
     pub const WebView2 = struct {
@@ -1007,13 +1007,14 @@ pub fn collectImage(allocator: std.mem.Allocator, io: std.Io, image_dir: []const
 }
 
 // ---------------------------------------------------------------------------
-// sign_command
+// The Windows sign command
 
 pub const SignCommandError = error{InvalidSignCommand} || std.mem.Allocator.Error;
 
-/// Splits `sign_command` into its words: spaces and tabs separate them,
-/// double quotes group (and are dropped). Exactly the words run, without a
-/// shell, on the app's executables, and makensis runs the same words,
+/// Splits the Windows sign command (`signing.windows.command`) into its
+/// words: spaces and tabs separate them, double quotes group (and are
+/// dropped). Exactly the words run, without a shell, on the app's
+/// executables, and makensis runs the same words,
 /// each quoted, on the installer and the uninstaller; `%1` is the file.
 /// Refuses `$`, `'`, backticks and `%` other than `%1`, which a shell or
 /// makensis would read differently from a direct run.

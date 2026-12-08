@@ -71,6 +71,12 @@ The build system exposes options that control platform, web engine, and build fe
       <td><code>false</code></td>
       <td>Enable JavaScript bridge</td>
     </tr>
+    <tr>
+      <td><code>-Dno-sign</code></td>
+      <td><code>true</code>, <code>false</code></td>
+      <td><code>false</code></td>
+      <td>Make <code>zig build package</code> skip signing, including the manifest's Windows sign command (<a href="#signing">Signing</a>)</td>
+    </tr>
   </tbody>
 </table>
 
@@ -140,7 +146,11 @@ The manifest drives packaging metadata:
     </tr>
     <tr>
       <td><code>installer</code></td>
-      <td>Optional Windows installer settings: who it installs for, license, languages, shortcuts, hooks, WebView2 and signing (see <a href="#installer">Installer</a>)</td>
+      <td>Optional Windows installer settings: who it installs for, license, languages, shortcuts, hooks and WebView2 (see <a href="#installer">Installer</a>)</td>
+    </tr>
+    <tr>
+      <td><code>signing</code></td>
+      <td>Optional Windows code signing (see <a href="#signing">Signing</a>)</td>
     </tr>
   </tbody>
 </table>
@@ -421,8 +431,7 @@ Both scopes use the same update archive. An app installed for all users updates 
   "install_mode": "both",
   "license": "LICENSE.rtf",
   "languages": ["zh-CN", "en-US"],
-  "webview2_min_version": "110.0.1587.40",
-  "sign_command": "signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /a %1"
+  "webview2_min_version": "110.0.1587.40"
 }
 ```
 
@@ -480,21 +489,28 @@ Both scopes use the same update archive. An app installed for all users updates 
       <td>none</td>
       <td>A runtime version such as <code>"110.0.1587.40"</code>; an older installed runtime is updated through Microsoft's updater</td>
     </tr>
-    <tr>
-      <td><code>sign_command</code></td>
-      <td>none</td>
-      <td>A command that signs one file, named <code>%1</code>; see below</td>
-    </tr>
   </tbody>
 </table>
 
 `native validate` checks the object, and packaging refuses unknown keys and values, and a license or hooks file it cannot read.
 
-#### Signing
+### Signing
 
-`sign_command` signs everything the installer puts on the computer. Before building the update archive or installer, packaging runs the command once on the app, its service executable when present, the launcher, and each declared `external_bin` at its installed `bin\<filename>` path. Then makensis runs it on the installer and its embedded uninstaller (`!finalize` and `!uninstfinalize`). A command that fails stops packaging. Pass `--no-sign` to skip these signing steps for one package.
+Set `signing.windows.command` to sign the Windows package:
+
+```json:app.json
+"signing": {
+  "windows": {
+    "command": "signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /a %1"
+  }
+}
+```
+
+Packaging runs the command once on the app, its service executable when present, and each declared `external_bin` at its `bin\<filename>` path, right after it stages the package directory and before it builds anything from it. The ZIP from `--archive`, the update archive and the installer all hold the same signed files. An `external_bin` executable that already embeds a signature, such as a vendor's tool, keeps it. For the update archive and the installer, packaging also signs the launcher it adds, and makensis runs the command on the installer and its embedded uninstaller (`!finalize` and `!uninstfinalize`). A command that fails stops packaging. Pass `--no-sign` to skip these signing steps for one package; `native package-windows` takes it too, and `zig build package -Dno-sign` passes it, so a machine without the certificate can still package.
 
 The command is split into words at spaces; double quotes keep a word's spaces together. `%1` is replaced by the file's path. It runs without a shell, in the manifest's folder, so it may not contain `$`, `'`, backticks or `%` other than `%1`; to read a secret from the environment or run several steps, point it at a script. Any signer works: `signtool`, `osslsigncode` on Linux and macOS, or a cloud signing tool.
+
+`installer.sign_command`, the earlier spelling of `signing.windows.command`, still works; set one or the other.
 
 ## Package size
 
@@ -616,7 +632,7 @@ native validate app.json
 In addition to `native package --target <platform>`, the CLI provides shortcut commands:
 
 ```bash
-native package-windows [--output path] [--binary path] [--service-binary path]
+native package-windows [--output path] [--binary path] [--service-binary path] [--no-sign]
 native package-linux [--output path] [--binary path] [--service-binary path]
 native package-ios [--output path] [--binary path]
 native package-android [--output path] [--binary path]

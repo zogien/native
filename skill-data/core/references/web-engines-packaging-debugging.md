@@ -111,7 +111,7 @@ native package --target macos --signing identity --identity "Developer ID Applic
 native package --target macos --signing identity --identity "Developer ID Application: Your Name" --archive --notarize --notary-profile "my-app-release"
 ```
 
-Pass `--no-sign` to skip macOS code signing or the Windows installer signing command for one invocation.
+Pass `--no-sign` to skip macOS code signing, or the Windows sign command (`signing.windows.command`), for one invocation.
 
 Identity signing enables the hardened runtime and requires a secure timestamp. `--notarize` uses a `notarytool` Keychain profile, submits the final DMG when `--archive` is present, and staples and validates the accepted tickets. For Chromium apps, verify the CEF framework and resources are included and signed before notarization.
 
