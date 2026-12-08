@@ -1410,7 +1410,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    const trace_option = b.option(TraceOption, "trace", "Trace output: off, events, runtime, all") orelse .events;
         \\    const debug_overlay = b.option(bool, "debug-overlay", "Enable debug overlay output") orelse false;
         \\    const automation_enabled = b.option(bool, "automation", "Enable Native SDK automation artifacts") orelse false;
-        \\    const webview_inspection = b.option(bool, "webview-inspect", "Enable macOS system WebView inspection (default: Debug builds only)");
+        \\    const webview_inspection = b.option(bool, "webview-inspect", "Allow inspecting the system WebView: Web Inspector on macOS and Linux, DevTools on Windows (default: Debug builds only)");
         \\    const js_bridge_enabled = b.option(bool, "js-bridge", "Enable optional JavaScript bridge stubs") orelse false;
         \\    const web_engine_override = b.option(WebEngineOption, "web-engine", "Override app.zon web engine: system, chromium");
         \\    const web_layer_override = b.option(WebLayerOption, "web-layer", "Override app.zon webview_layer: auto, include, exclude");
@@ -2476,6 +2476,10 @@ fn runnerZig() []const u8 {
     \\                build_options.webview_inspection orelse (@import("builtin").mode == .Debug)
     \\            else
     \\                @import("builtin").mode == .Debug,
+    \\            .webview_browser_shortcuts = manifestWebViewSetting("browser_shortcuts", true),
+    \\            .webview_context_menu = manifestWebViewContextMenu(),
+    \\            .webview_zoom = manifestWebViewSetting("zoom", false),
+    \\            .webview_swipe_navigation = manifestWebViewSetting("swipe_navigation", false),
     \\            .declares_tray = manifestDeclaresTrayCapability(),
     \\            .dock_visible = manifestDockVisible(),
     \\            .window_title = self.window_title,
@@ -2945,6 +2949,19 @@ fn runnerZig() []const u8 {
     \\        @compileError("app.zon dock_visible = false requires the \"tray\" capability: an accessory app has no Dock/app-switcher route back to hidden windows - add \"tray\" to .capabilities and install a status item, or keep dock_visible = true (the default)");
     \\    }
     \\    return visible;
+    \\}
+    \\
+    \\fn manifestWebViewSetting(comptime name: []const u8, comptime default_value: bool) bool {
+    \\    if (comptime !@hasField(@TypeOf(app_manifest), "webview")) return default_value;
+    \\    if (comptime !@hasField(@TypeOf(app_manifest.webview), name)) return default_value;
+    \\    return @field(app_manifest.webview, name);
+    \\}
+    \\
+    \\fn manifestWebViewContextMenu() native_sdk.platform.WebViewContextMenu {
+    \\    if (comptime !@hasField(@TypeOf(app_manifest), "webview")) return .browser;
+    \\    if (comptime !@hasField(@TypeOf(app_manifest.webview), "context_menu")) return .browser;
+    \\    return comptime std.meta.stringToEnum(native_sdk.platform.WebViewContextMenu, app_manifest.webview.context_menu) orelse
+    \\        @compileError("app manifest webview.context_menu must be \"browser\", \"edit\" or \"none\"");
     \\}
     \\
     \\fn manifestDeclaresStore() bool {
@@ -4465,6 +4482,12 @@ test "writeDefaultApp emits Vite project files" {
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".declares_tray = manifestDeclaresTrayCapability()") != null);
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "fn manifestDockVisible()") != null);
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".dock_visible = manifestDockVisible()") != null);
+    // The manifest's `webview` settings reach the host like the SDK
+    // runner's.
+    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_browser_shortcuts = manifestWebViewSetting(\"browser_shortcuts\", true)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_context_menu = manifestWebViewContextMenu()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_zoom = manifestWebViewSetting(\"zoom\", false)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_swipe_navigation = manifestWebViewSetting(\"swipe_navigation\", false)") != null);
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "dock_visible = false requires the \\\"tray\\\" capability") != null);
     // The scene-first twin: an app.zon that declares its one window under
     // `.shell.windows` (the default `native init` shape) hits the

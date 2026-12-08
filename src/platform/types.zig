@@ -1402,6 +1402,18 @@ pub const ViewInfo = struct {
 /// Who drives updates on macOS (the manifest's `updates.mode`).
 pub const UpdateMode = enum { host, app };
 
+/// The right-click menu of an app's WebViews (the manifest's
+/// `webview.context_menu`). The Windows host takes it by these values.
+pub const WebViewContextMenu = enum(u8) {
+    /// The WebView's own menu, browser items included (Back, Reload,
+    /// Save as, Print).
+    browser = 0,
+    /// Editing and copy items only.
+    edit = 1,
+    /// No menu; the page may draw its own on `contextmenu`.
+    none = 2,
+};
+
 /// Where the web engine keeps cookies, storage and caches, as resolved at
 /// startup (`app_dirs.AppData.web_profile`).
 pub const WebProfile = union(enum) {
@@ -1443,9 +1455,29 @@ pub const AppInfo = struct {
     /// default menus: web items like Reload only exist when a webview
     /// can answer them.
     has_web_content: bool = false,
-    /// Explicit macOS system-WebView debugging capability. Direct embedding
-    /// defaults to disabled; app runners resolve their build-time setting.
+    /// Whether the system WebView can be inspected: Safari's Web Inspector
+    /// on macOS, DevTools on Windows, WebKitGTK's inspector on Linux.
+    /// Direct embedding defaults to disabled; app runners resolve their
+    /// build-time setting (`-Dwebview-inspect`, on in Debug builds).
     webview_inspection: bool = false,
+    /// The manifest's `webview.browser_shortcuts`: WebView2's browser
+    /// keys (F5 and Ctrl+R reload, Ctrl+P prints, Ctrl+F finds, Alt+Left
+    /// goes back, ...). On by default, as in WebView2 itself; read by the
+    /// Windows host only, since the macOS and Linux WebViews have no such
+    /// keys.
+    webview_browser_shortcuts: bool = true,
+    /// The manifest's `webview.context_menu`: which right-click menu the
+    /// Windows host's WebViews show. Read by the Windows host only.
+    webview_context_menu: WebViewContextMenu = .browser,
+    /// The manifest's `webview.zoom`: the user may zoom pages from the
+    /// keyboard (Ctrl+Plus/Minus/0, Command on macOS), with Ctrl+wheel on
+    /// Windows and Linux, and by pinching on Windows and macOS. Off by
+    /// default on every platform.
+    webview_zoom: bool = false,
+    /// The manifest's `webview.swipe_navigation`: a horizontal touchpad
+    /// or touch swipe goes back and forward in the WebView's history. Off
+    /// by default on every platform.
+    webview_swipe_navigation: bool = false,
     /// Whether the manifest declares the "tray" capability (a status
     /// item). Close policy `.hide` leans on it where the OS has no
     /// built-in re-show affordance: hiding a window on windows removes

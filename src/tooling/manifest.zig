@@ -45,6 +45,10 @@ pub const Metadata = struct {
     /// inferred from the manifest's web declarations), "include", or
     /// "exclude". See `webLayer` for the inference.
     webview_layer: []const u8 = "auto",
+    /// `webview.context_menu`: "browser" (default), "edit" or "none".
+    /// The runner reads the manifest's other `webview` settings itself;
+    /// this one is kept to refuse a misspelled menu before the build.
+    webview_context_menu: []const u8 = "browser",
     /// How a TypeScript core compiles: "external" (the default and only
     /// lane — the external core compiler). The removed transpiled
     /// lane's spelling is refused with a teaching at validation.
@@ -99,6 +103,7 @@ pub const Metadata = struct {
         if (self.macos_minimum) |version| allocator.free(version);
         allocator.free(self.web_engine);
         allocator.free(self.webview_layer);
+        allocator.free(self.webview_context_menu);
         allocator.free(self.core_compiler);
         allocator.free(self.service_carrier);
         allocator.free(self.cef.dir);
@@ -790,6 +795,7 @@ pub fn validateFileWithEngine(allocator: std.mem.Allocator, io: std.Io, path: []
     };
     const manifest_web_engine = parseWebEngine(metadata.web_engine) catch return .{ .ok = false, .message = "app manifest web engine is invalid" };
     const manifest_webview_layer = parseWebViewLayer(metadata.webview_layer) catch return .{ .ok = false, .message = "app manifest webview_layer is invalid - expected \"auto\", \"include\", or \"exclude\"" };
+    if (!isWebViewContextMenu(metadata.webview_context_menu)) return .{ .ok = false, .message = webview_context_menu_message };
     if (!std.mem.eql(u8, metadata.core_compiler, "external")) {
         if (std.mem.eql(u8, metadata.core_compiler, "transpiler")) {
             return .{ .ok = false, .message = "app manifest core_compiler = \"transpiler\" names the removed TS-to-Zig transpiled lane (v0.7.0 removed it) - TypeScript cores compile through the external core compiler now; delete the setting (or spell it \"external\")" };
@@ -932,6 +938,7 @@ fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
         .bridge_commands = try convertRawBridgeCommands(allocator, raw.bridge.commands),
         .web_engine = try allocator.dupe(u8, raw.web_engine),
         .webview_layer = try allocator.dupe(u8, raw.webview_layer),
+        .webview_context_menu = try allocator.dupe(u8, raw.webview.context_menu),
         .core_compiler = try allocator.dupe(u8, raw.core_compiler),
         .cef = .{
             .dir = try allocator.dupe(u8, raw.cef.dir),
@@ -2055,6 +2062,15 @@ fn parseWebViewLayer(value: []const u8) !app_manifest.WebViewLayer {
     if (std.mem.eql(u8, value, "include")) return .include;
     if (std.mem.eql(u8, value, "exclude")) return .exclude;
     return error.InvalidWebViewLayer;
+}
+
+pub const webview_context_menu_message = "app manifest webview.context_menu is invalid - expected \"browser\" (the WebView's own menu, the default), \"edit\" (editing and copy items only), or \"none\"";
+
+fn isWebViewContextMenu(value: []const u8) bool {
+    inline for (.{ "browser", "edit", "none" }) |name| {
+        if (std.mem.eql(u8, value, name)) return true;
+    }
+    return false;
 }
 
 /// The teaching message every boundary prints for the same
@@ -4530,6 +4546,42 @@ test "the installer object refuses unknown keys and values" {
             return error.TestExpectedError;
         } else |_| {}
     }
+}
+
+test "the webview object takes its four settings, and nothing else" {
+    const allocator = std.testing.allocator;
+    const json = try parseJsonText(allocator,
+        \\{"id":"dev.example.notes","name":"notes","version":"1.2.3","webview":{"browser_shortcuts":false,"context_menu":"edit","zoom":true,"swipe_navigation":true}}
+    );
+    defer json.deinit(allocator);
+    try std.testing.expectEqualStrings("edit", json.webview_context_menu);
+    const zon = try parseText(allocator, ".{ .id = \"dev.example.notes\", .name = \"notes\", .version = \"1.2.3\", .webview = .{ .zoom = true } }");
+    defer zon.deinit(allocator);
+    try std.testing.expectEqualStrings("browser", zon.webview_context_menu);
+    try std.testing.expectError(error.UnknownField, parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\",\"webview\":{\"devtools\":true}}"));
+    if (parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\",\"webview\":{\"zoom\":\"yes\"}}")) |accepted| {
+        accepted.deinit(allocator);
+        return error.TestExpectedError;
+    } else |_| {}
+}
+
+test "file validation refuses an unknown webview context menu" {
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-validate-webview-context-menu";
+    try cwd.deleteTree(std.testing.io, root);
+    defer cwd.deleteTree(std.testing.io, root) catch {};
+    try cwd.createDirPath(std.testing.io, root);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = root ++ "/app.json", .data =
+        \\{ "id": "com.example.menu", "name": "menu", "version": "1.2.3", "webview": { "context_menu": "edit" } }
+    });
+    const accepted = try validateFile(std.testing.allocator, std.testing.io, root ++ "/app.json");
+    try std.testing.expect(accepted.ok);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = root ++ "/app.json", .data =
+        \\{ "id": "com.example.menu", "name": "menu", "version": "1.2.3", "webview": { "context_menu": "minimal" } }
+    });
+    const refused = try validateFile(std.testing.allocator, std.testing.io, root ++ "/app.json");
+    try std.testing.expect(!refused.ok);
+    try std.testing.expectEqualStrings(webview_context_menu_message, refused.message);
 }
 
 test "the Windows sign command parses from signing.windows and from the earlier installer key, once" {

@@ -10,11 +10,85 @@ The startup app source is the default trusted WebView named `main`. Simple apps 
 
 ## Inspection
 
-macOS system WebViews inherit one inspection capability from their host. Debug
-app builds enable it; release builds disable it. The `-Dwebview-inspect` build
+System WebViews inherit one inspection capability from their host. Debug app
+builds enable it; release builds disable it. The `-Dwebview-inspect` build
 option overrides either default for every WebView, independently of `bridge`.
-See [macOS WebView inspection](/docs/debugging#macos-webview-inspection) for the
-security implications and lower-level host configuration.
+See [WebView inspection](/docs/debugging#webview-inspection) for each
+platform's inspector, the security implications and lower-level host
+configuration.
+
+## Browser behaviors
+
+System WebViews start out with some browser behaviors. The manifest's `webview`
+object chooses which ones an app's WebViews keep:
+
+```json:app.json
+"webview": {
+  "browser_shortcuts": false,
+  "context_menu": "edit",
+  "zoom": true,
+  "swipe_navigation": true
+}
+```
+
+<table>
+  <thead>
+    <tr>
+      <th>Key</th>
+      <th>Default</th>
+      <th>Meaning</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>browser_shortcuts</code></td>
+      <td><code>true</code></td>
+      <td>Windows: keep WebView2's browser keys. F5 and Ctrl+R reload, Ctrl+P prints, Ctrl+F and F3 find, Alt+Left and Alt+Right go through history. With <code>false</code>, editing keys (copy, cut, paste, undo, select all) still work. Either way, a shortcut the app registers reaches the app, even on one of these keys.</td>
+    </tr>
+    <tr>
+      <td><code>context_menu</code></td>
+      <td><code>"browser"</code></td>
+      <td>Windows: the right-click menu. <code>"browser"</code> is WebView2's own menu, with Back, Reload, Save as and Print. <code>"edit"</code> removes WebView2's browser items and keeps editing and copy items, opening no menu when nothing is left. <code>"none"</code> opens no menu; the page can draw its own on the <code>contextmenu</code> event.</td>
+    </tr>
+    <tr>
+      <td><code>zoom</code></td>
+      <td><code>false</code></td>
+      <td>Let the user zoom pages: Ctrl+Plus, Ctrl+Minus and Ctrl+0 (Command on macOS) on every platform, Ctrl+wheel on Windows and Linux, and pinch on Windows and macOS. Ctrl+0 returns to the zoom the app set.</td>
+    </tr>
+    <tr>
+      <td><code>swipe_navigation</code></td>
+      <td><code>false</code></td>
+      <td>Let a horizontal touchpad or touch swipe go back and forward in the WebView's history.</td>
+    </tr>
+  </tbody>
+</table>
+
+The defaults are WebView2's own, except page zoom and swipe navigation, which
+stay off.
+
+The `"edit"` menu removes Back, Forward, Reload, Save as, Print, Open link in
+new window, Save link as, Save image as, Copy image link and More tools. It also
+removes Import passwords, which inputs show when Edge has saved passwords. An
+item a later WebView2 runtime adds under a name the SDK doesn't know stays.
+
+With `zoom` on, the SDK handles the zoom keys itself on macOS, on Linux, and on
+Windows with `browser_shortcuts` off; Ctrl+wheel too on Linux. The page doesn't
+receive the keys and wheel turns it zooms on.
+
+Some behaviors don't depend on these settings:
+
+- The status bar that WebView2 shows with a link's address on hover is always
+  off.
+- DevTools follow [inspection](#inspection). In a build that allows it, F12 and
+  Ctrl+Shift+I open DevTools, even with `browser_shortcuts` off, unless the app
+  registered those shortcuts, and the `"browser"` and `"edit"` menus show
+  **Inspect**.
+- WebKit on macOS and Linux has no browser keys, and the SDK leaves its context
+  menus as WebKit sets them.
+- The default macOS **View** menu has **Reload** (Command+R) and, in a build
+  that allows inspection, **Toggle Web Inspector**. An app's own menus replace
+  both.
+- On Linux, WebKitGTK's pinch zoom stays on, whatever `zoom` says.
 
 ## JavaScript API
 

@@ -166,6 +166,10 @@ A fuller manifest for an app that also [embeds web content](/docs/frontend) and 
       <td>Optional Windows installer settings for <code>native package --installer</code>: <code>install_mode</code> (<code>current_user</code>, <code>per_machine</code> or <code>both</code>), <code>allow_change_directory</code>, a <code>license</code> file, <code>languages</code> (<code>en-US</code>, <code>zh-CN</code>), <code>desktop_shortcut</code> and <code>run_after_finish</code> defaults, a <code>hooks</code> file, <code>webview2</code> (<code>download_bootstrapper</code> or <code>skip</code>) with <code>webview2_min_version</code> (see <a href="/docs/packaging#installer">Installer</a>).</td>
     </tr>
     <tr>
+      <td><code>webview</code></td>
+      <td>Optional browser behaviors the app's WebViews keep: <code>browser_shortcuts</code> (WebView2's browser keys, <code>true</code> by default) and <code>context_menu</code> (<code>"browser"</code>, <code>"edit"</code> or <code>"none"</code>, <code>"browser"</code> by default) on Windows; <code>zoom</code> and <code>swipe_navigation</code>, both <code>false</code> by default, on every platform (see <a href="/docs/webviews#browser-behaviors">Browser behaviors</a>).</td>
+    </tr>
+    <tr>
       <td><code>signing</code></td>
       <td>Optional code signing. <code>signing.windows.command</code> signs the Windows package's executables before any ZIP, update archive or installer is built (see <a href="/docs/packaging#signing">Signing</a>). <code>installer.sign_command</code> is its earlier spelling and still works.</td>
     </tr>

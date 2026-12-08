@@ -205,6 +205,7 @@ extern fn native_sdk_appkit_destroy(host: *AppKitHost) void;
 extern fn native_sdk_appkit_set_window_color_scheme(host: *AppKitHost, window_id: u64, color_scheme: c_int) c_int;
 extern fn native_sdk_appkit_set_dock_icon_rgba(host: *AppKitHost, pixels: [*]const u8, width: usize, height: usize) void;
 extern fn native_sdk_appkit_set_dock_icon_file(host: *AppKitHost, path: [*]const u8, path_len: usize) void;
+extern fn native_sdk_appkit_set_webview_features(host: *AppKitHost, zoom: c_int, swipe_navigation: c_int) void;
 extern fn native_sdk_appkit_configure_updates(host: *AppKitHost, feed_url: [*]const u8, feed_url_len: usize, public_key: [*]const u8, public_key_len: usize, check_on_start: c_int, target: [*]const u8, target_len: usize, channel: [*]const u8, channel_len: usize) void;
 extern fn native_sdk_appkit_set_web_profile(path: [*]const u8, path_len: usize, isolated: c_int, store_identifier: *const [16]u8) void;
 extern fn native_sdk_appkit_check_for_updates(host: *AppKitHost, user_initiated: c_int) c_int;
@@ -745,6 +746,9 @@ pub const MacPlatform = struct {
         // then. WKWebView reads it when it creates its first WebView.
         applyWebProfile(web_engine, app_info);
         const host = native_sdk_appkit_create(app_info.app_name.ptr, app_info.app_name.len, display_name.ptr, display_name.len, app_info.version.ptr, app_info.version.len, app_info.description.ptr, app_info.description.len, if (app_info.has_web_content) 1 else 0, if (app_info.webview_inspection) 1 else 0, if (app_info.dock_visible) 1 else 0, window_title.ptr, window_title.len, app_info.bundle_id.ptr, app_info.bundle_id.len, icon_path.ptr, icon_path.len, window_options.label.ptr, window_options.label.len, frame.x, frame.y, frame.width, frame.height, if (window_options.restore_state) 1 else 0, initialPlacementInt(window_options.initial_placement), restorePolicyInt(window_options.restore_policy), if (window_options.resizable) 1 else 0, titlebarStyleInt(window_options.titlebar), showModeInt(window_options.show), windowFlags(window_options)) orelse return error.CreateFailed;
+        // The manifest's zoom and swipe settings ride right after the
+        // create, before the first WebView.
+        native_sdk_appkit_set_webview_features(host, if (app_info.webview_zoom) 1 else 0, if (app_info.webview_swipe_navigation) 1 else 0);
         const update_target = comptime update_feed.currentTarget() orelse "macos-unsupported";
         var update_feed_url_buffer: [update_feed.max_feed_url_bytes]u8 = undefined;
         const channel = channel_store.load(app_info.update_channels, app_info.update_state_dir);

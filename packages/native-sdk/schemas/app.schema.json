@@ -117,7 +117,8 @@
     },
     "dmg": { "$ref": "#/$defs/dmg" },
     "installer": { "$ref": "#/$defs/installer" },
-    "signing": { "$ref": "#/$defs/signing" }
+    "signing": { "$ref": "#/$defs/signing" },
+    "webview": { "$ref": "#/$defs/webview" }
   },
   "$defs": {
     "packageFilePlatforms": {
@@ -540,6 +541,17 @@
         "webview2": { "enum": ["download_bootstrapper", "skip"], "default": "download_bootstrapper", "description": "For apps that ship the WebView2 layer: download Microsoft's Evergreen bootstrapper when the runtime is missing or too old, or never check." },
         "webview2_min_version": { "type": "string", "pattern": "^[0-9]{1,9}(\\.[0-9]{1,9}){0,3}$", "description": "Below this WebView2 runtime version the installer updates the runtime, e.g. 110.0.1587.40." },
         "sign_command": { "type": "string", "pattern": "%1", "deprecated": true, "description": "The earlier spelling of signing.windows.command, still accepted; set one or the other." }
+      }
+    },
+    "webview": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Which browser behaviors an app's WebViews keep. The defaults are WebView2's own, except page zoom and swipe navigation, which stay off.",
+      "properties": {
+        "browser_shortcuts": { "type": "boolean", "default": true, "description": "Keep WebView2's browser keys: F5 and Ctrl+R reload, Ctrl+P prints, Ctrl+F finds, Alt+Left goes back. App shortcuts on the same keys still win. Windows only." },
+        "context_menu": { "enum": ["browser", "edit", "none"], "default": "browser", "description": "The right-click menu: the WebView's own (browser), editing and copy items only (edit), or none, leaving the page to draw its own. Windows only." },
+        "zoom": { "type": "boolean", "default": false, "description": "Let the user zoom pages: Ctrl+Plus/Minus/0 (Command on macOS), Ctrl+wheel on Windows and Linux, pinch on Windows and macOS." },
+        "swipe_navigation": { "type": "boolean", "default": false, "description": "Let a horizontal touchpad or touch swipe go back and forward in the WebView's history." }
       }
     },
     "signing": {

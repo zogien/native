@@ -179,7 +179,7 @@ pub fn build(b: *std.Build) void {
     const trace_option = b.option(TraceOption, "trace", "Trace output: off, events, runtime, all") orelse .events;
     _ = b.option(bool, "debug-overlay", "Enable debug overlay output") orelse false;
     _ = b.option(bool, "automation", "Enable Native SDK automation artifacts") orelse false;
-    const webview_inspection = b.option(bool, "webview-inspect", "Enable macOS system WebView inspection (default: Debug builds only)");
+    const webview_inspection = b.option(bool, "webview-inspect", "Allow inspecting the system WebView: Web Inspector on macOS and Linux, DevTools on Windows (default: Debug builds only)");
     _ = b.option(bool, "webview", "Deprecated compatibility flag; native surfaces are always enabled") orelse true;
     const web_engine_override = b.option(WebEngineOption, "web-engine", "Override app.zon web engine: system, chromium");
     const cef_dir_override = b.option([]const u8, "cef-dir", "Override CEF root directory for Chromium builds");
@@ -818,6 +818,14 @@ pub fn build(b: *std.Build) void {
         const process_run = windowsHostHarnessRun(b, process_test, loop_target);
         b.step("test-windows-webview-process", "Verify the Windows host's WebView engine exit reports and recovery").dependOn(&process_run.step);
         test_step.dependOn(&process_run.step);
+
+        // The settings and context menus every WebView gets: DevTools by
+        // build; browser shortcuts, the context menu, zoom and swipe by
+        // manifest (see src/platform/windows/webview_features_test.cpp).
+        const features_test = windowsHostHarness(b, "windows-webview-features-test", "src/platform/windows/webview_features_test.cpp", loop_target, optimize);
+        const features_run = windowsHostHarnessRun(b, features_test, loop_target);
+        b.step("test-windows-webview-features", "Verify the WebView settings and context menus the Windows host applies").dependOn(&features_run.step);
+        test_step.dependOn(&features_run.step);
 
         // Session end (logoff, shutdown, Restart Manager) against the same
         // production host, sent from a second process the way Windows

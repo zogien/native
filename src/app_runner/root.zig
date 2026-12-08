@@ -102,6 +102,10 @@ pub const RunOptions = struct {
                 build_options.webview_inspection orelse (@import("builtin").mode == .Debug)
             else
                 @import("builtin").mode == .Debug,
+            .webview_browser_shortcuts = manifestWebViewSetting("browser_shortcuts", true),
+            .webview_context_menu = manifestWebViewContextMenu(),
+            .webview_zoom = manifestWebViewSetting("zoom", false),
+            .webview_swipe_navigation = manifestWebViewSetting("swipe_navigation", false),
             .declares_tray = manifestDeclaresTrayCapability(),
             .dock_visible = manifestDockVisible(),
             .window_title = self.window_title,
@@ -684,6 +688,23 @@ fn manifestDockVisible() bool {
         @compileError("app.zon dock_visible = false requires the \"tray\" capability: an accessory app has no Dock/app-switcher route back to hidden windows - add \"tray\" to .capabilities and install a status item, or keep dock_visible = true (the default)");
     }
     return visible;
+}
+
+/// app.zon `webview.<name>` (`browser_shortcuts`, `zoom`,
+/// `swipe_navigation`), or its default when the manifest leaves it out.
+fn manifestWebViewSetting(comptime name: []const u8, comptime default_value: bool) bool {
+    if (comptime !@hasField(@TypeOf(app_manifest), "webview")) return default_value;
+    if (comptime !@hasField(@TypeOf(app_manifest.webview), name)) return default_value;
+    return @field(app_manifest.webview, name);
+}
+
+/// app.zon `webview.context_menu`: "browser" (the default), "edit" or
+/// "none".
+fn manifestWebViewContextMenu() native_sdk.platform.WebViewContextMenu {
+    if (comptime !@hasField(@TypeOf(app_manifest), "webview")) return .browser;
+    if (comptime !@hasField(@TypeOf(app_manifest.webview), "context_menu")) return .browser;
+    return comptime std.meta.stringToEnum(native_sdk.platform.WebViewContextMenu, app_manifest.webview.context_menu) orelse
+        @compileError("app manifest webview.context_menu must be \"browser\", \"edit\" or \"none\"");
 }
 
 /// Whether app.zon declares the Tier-2 record store. This is comptime so

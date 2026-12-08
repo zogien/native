@@ -127,6 +127,7 @@ const shortcut_modifier_shift: u32 = 1 << 4;
 extern fn native_sdk_gtk_create(app_name: [*]const u8, app_name_len: usize, window_title: [*]const u8, window_title_len: usize, bundle_id: [*]const u8, bundle_id_len: usize, icon_path: [*]const u8, icon_path_len: usize, window_label: [*]const u8, window_label_len: usize, x: f64, y: f64, width: f64, height: f64, restore_frame: c_int, initial_placement: c_int, restore_policy: c_int, resizable: c_int, titlebar_style: c_int, min_width: f64, min_height: f64, show_policy: c_int, window_flags: u32) ?*GtkHost;
 extern fn native_sdk_gtk_destroy(host: *GtkHost) void;
 extern fn native_sdk_gtk_set_web_profile(host: *GtkHost, path: [*]const u8, path_len: usize, isolated: c_int) void;
+extern fn native_sdk_gtk_set_webview_features(host: *GtkHost, inspection: c_int, zoom: c_int, swipe_navigation: c_int) void;
 extern fn native_sdk_gtk_run(host: *GtkHost, callback: GtkCallback, context: ?*anyopaque) void;
 extern fn native_sdk_gtk_stop(host: *GtkHost) void;
 extern fn native_sdk_gtk_wake(host: *GtkHost) void;
@@ -339,6 +340,8 @@ pub const LinuxPlatform = struct {
             .isolated => |path| native_sdk_gtk_set_web_profile(host, path.ptr, path.len, 1),
             .unresolved, .default => {},
         }
+        // So do the app's WebView settings: inspection, zoom and swipes.
+        native_sdk_gtk_set_webview_features(host, if (app_info.webview_inspection) 1 else 0, if (app_info.webview_zoom) 1 else 0, if (app_info.webview_swipe_navigation) 1 else 0);
         return .{
             .host = host,
             .web_engine = web_engine,

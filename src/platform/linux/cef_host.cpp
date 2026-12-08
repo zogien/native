@@ -166,6 +166,15 @@ void native_sdk_gtk_set_web_profile(Host *host, const char *path, size_t path_le
     (void)isolated;
 }
 
+void native_sdk_gtk_set_webview_features(Host *host, int inspection, int zoom, int swipe_navigation) {
+    /* This host embeds no browser yet, so there is nothing to inspect,
+     * zoom or swipe. */
+    (void)host;
+    (void)inspection;
+    (void)zoom;
+    (void)swipe_navigation;
+}
+
 void native_sdk_gtk_run(Host *host, EventCallback callback, void *context) {
     if (!host) return;
     host->callback = callback;

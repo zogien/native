@@ -158,6 +158,7 @@ const shortcut_modifier_shift: u32 = 1 << 4;
 extern fn native_sdk_windows_create(app_name: [*]const u8, app_name_len: usize, window_title: [*]const u8, window_title_len: usize, bundle_id: [*]const u8, bundle_id_len: usize, icon_path: [*]const u8, icon_path_len: usize, window_label: [*]const u8, window_label_len: usize, x: f64, y: f64, width: f64, height: f64, restore_frame: c_int, initial_placement: c_int, restore_policy: c_int, resizable: c_int, titlebar_style: c_int, min_width: f64, min_height: f64, show_policy: c_int, window_flags: u32) ?*WindowsHost;
 extern fn native_sdk_windows_destroy(host: *WindowsHost) void;
 extern fn native_sdk_windows_set_web_profile(host: *WindowsHost, path: [*]const u8, path_len: usize, isolated: c_int) void;
+extern fn native_sdk_windows_set_webview_features(host: *WindowsHost, inspection: c_int, browser_shortcuts: c_int, context_menu: c_int, zoom: c_int, swipe_navigation: c_int) void;
 extern fn native_sdk_windows_run(host: *WindowsHost, callback: WindowsCallback, context: ?*anyopaque) void;
 extern fn native_sdk_windows_stop(host: *WindowsHost) void;
 extern fn native_sdk_windows_wake(host: *WindowsHost) c_int;
@@ -402,6 +403,9 @@ pub const WindowsPlatform = struct {
         // The WebView2 user data folder rides right after the create:
         // WebView2 environments are created lazily, with the first WebView.
         applyWebProfile(host, web_engine, app_info);
+        // So do the app's WebView settings, applied to each WebView before
+        // its first navigation.
+        native_sdk_windows_set_webview_features(host, if (app_info.webview_inspection) 1 else 0, if (app_info.webview_browser_shortcuts) 1 else 0, @intFromEnum(app_info.webview_context_menu), if (app_info.webview_zoom) 1 else 0, if (app_info.webview_swipe_navigation) 1 else 0);
         // Packet text must use the same Geist metrics the engine planned
         // against. Register both built-in faces directly from their
         // compile-time bytes; custom application fonts keep the public
