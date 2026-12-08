@@ -1004,6 +1004,13 @@ struct WindowIconPair {
     HICON small_icon = nullptr;
 };
 
+/* The manifest's webview.context_menu, as native_sdk_windows_set_webview_
+ * features hands it over (WebViewContextMenu's order). Outside the WebView2
+ * guard: the stub build compiles the setter too. */
+constexpr int kWebViewContextMenuBrowser = 0;
+constexpr int kWebViewContextMenuEdit = 1;
+constexpr int kWebViewContextMenuNone = 2;
+
 struct Host {
     bool window_drag_initialization_failed = false;
     uint64_t next_engine_generation = 1;
@@ -1030,7 +1037,7 @@ struct Host {
      * them on. */
     bool webview_inspection = false;
     bool webview_browser_shortcuts = true;
-    int webview_context_menu = 0; /* kWebViewContextMenuBrowser */
+    int webview_context_menu = kWebViewContextMenuBrowser;
     bool webview_zoom = false;
     bool webview_swipe_navigation = false;
     /* The WebView2 user data folder every environment in this host
@@ -6182,12 +6189,6 @@ static ComPtr<Interface> Callback(Callable callable) {
     handler.Attach(new WebView2Handler<Interface, Callable>(std::move(callable)));
     return handler;
 }
-
-/* The manifest's webview.context_menu, as native_sdk_windows_set_webview_
- * features hands it over (WebViewContextMenu's order). */
-constexpr int kWebViewContextMenuBrowser = 0;
-constexpr int kWebViewContextMenuEdit = 1;
-constexpr int kWebViewContextMenuNone = 2;
 
 /* WebView2 starts as a browser: DevTools, browser shortcuts (F5, Ctrl+R,
  * Ctrl+P, Ctrl+F, F12, Alt+Left, ...), the browser context menu, page zoom
