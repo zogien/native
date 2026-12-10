@@ -209,13 +209,30 @@ const Reader = struct {
                 try self.value(depth + 1);
             }
         }
-        inline for (.{ "true", "false", "string", "data", "integer", "real", "date" }) |tag| {
+        if (self.eat("<integer")) return self.integer();
+        inline for (.{ "true", "false", "string", "data", "real", "date" }) |tag| {
             if (self.eat("<" ++ tag)) {
                 const text = if (try self.endOpeningTag()) "" else try self.scalar(tag);
                 return validateScalar(tag, text, self.arena);
             }
         }
         return error.InvalidPlist;
+    }
+
+    fn integer(self: *Reader) ParseError!void {
+        if (try self.endOpeningTag()) return error.InvalidPlist;
+        // CFPropertyList reads ASCII digits directly from the XML. It skips
+        // whitespace before the sign and digits, then expects the closing tag.
+        _ = self.spaces();
+        const negative = self.eat("-");
+        if (negative or self.eat("+")) _ = self.spaces();
+        const hex = self.eat("0x") or self.eat("0X");
+        const digits = std.mem.sliceTo(self.rest, '<');
+        if (std.mem.indexOfScalar(u8, digits, '_') != null) return error.InvalidPlist;
+        const magnitude = std.fmt.parseUnsigned(u64, digits, if (hex) 16 else 10) catch return error.InvalidPlist;
+        if (negative and magnitude > @abs(std.math.minInt(i64))) return error.InvalidPlist;
+        self.rest = self.rest[digits.len..];
+        try self.close("integer");
     }
 
     fn scalar(self: *Reader, comptime tag: []const u8) ParseError![]const u8 {
@@ -272,13 +289,7 @@ fn entity(name: []const u8) !u21 {
 
 fn validateScalar(comptime tag: []const u8, value: []const u8, arena: std.mem.Allocator) !void {
     const text = std.mem.trim(u8, value, whitespace);
-    if (comptime std.mem.eql(u8, tag, "integer")) {
-        if (std.mem.indexOfScalar(u8, text, '_') != null) return error.InvalidPlist;
-        const unsigned = if (text.len > 0 and (text[0] == '-' or text[0] == '+')) text[1..] else text;
-        const base: u8 = if (std.ascii.startsWithIgnoreCase(unsigned, "0x")) 0 else 10;
-        const n = std.fmt.parseInt(i128, text, base) catch return error.InvalidPlist;
-        if (n < std.math.minInt(i64) or n > std.math.maxInt(u64)) return error.InvalidPlist;
-    } else if (comptime std.mem.eql(u8, tag, "real")) {
+    if (comptime std.mem.eql(u8, tag, "real")) {
         if (std.mem.indexOfAny(u8, text, "_xX") != null) return error.InvalidPlist;
         _ = std.fmt.parseFloat(f64, text) catch return error.InvalidPlist;
     } else if (comptime std.mem.eql(u8, tag, "date")) {
@@ -323,6 +334,20 @@ test "missing or malformed codesign output never returns partial keys" {
         "<plist><dict><key>bad</key><string>&unknown;</string></dict></plist>",
         "<plist><dict/></plist>trailing",
     }) |xml| try std.testing.expectError(error.InvalidPlist, parse(arena.allocator(), xml));
+}
+
+test "integer validation uses the bytes preserved in the plist" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const format = "<plist><dict><key>QAProbe</key><integer>{s}</integer></dict></plist>";
+    for ([_][]const u8{ "\n  7\n", "7 ", "7\t", "7\r", "&#55;", "<![CDATA[7]]>", "7<!--comment-->", "1_0", "-9223372036854775809", "18446744073709551616" }) |invalid| {
+        try std.testing.expectError(error.InvalidPlist, parse(a, try std.fmt.allocPrint(a, format, .{invalid})));
+    }
+    for ([_][]const u8{ "\n  7", "+0007", "-\t0X2a", "-9223372036854775808", "18446744073709551615" }) |valid| {
+        const plist = try parse(a, try std.fmt.allocPrint(a, format, .{valid}));
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "<key>QAProbe</key><integer>{s}</integer>", .{valid}), plist.entries);
+    }
 }
 
 test "XML plist keys and values survive canonical encoding and XML syntax" {

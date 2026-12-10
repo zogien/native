@@ -5870,6 +5870,7 @@ test "Info.plist merges root entries verbatim and replaces all four usage string
     };
     const entries =
         \\<key>Custom</key><dict><key>CFBundleName</key><array><string>A &amp; B</string><true/></array></dict>
+        \\<key>QAProbe</key><integer>  -0x2A</integer>
         \\<key>NSCameraUsageDescription</key><string>Video</string>
         \\<key>NSMicrophoneUsageDescription</key><string>Voice</string>
         \\<key>NSAudioCaptureUsageDescription</key><string>Audio</string>
@@ -5883,6 +5884,35 @@ test "Info.plist merges root entries verbatim and replaces all four usage string
     if (@import("builtin").os.tag == .macos) {
         try tmp.dir.writeFile(io, .{ .sub_path = "Info.plist", .data = plist });
         try std.testing.expect(runArchiveCommandQuiet(io, &.{ "plutil", "-lint", "Info.plist" }, root));
+    }
+}
+
+test "macOS packaging rejects a newline after an overlay integer before signing or staging" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "Info.plist",
+        .data =
+        \\<plist version="1.0"><dict><key>QAProbe</key><integer>
+        \\  7
+        \\</integer></dict></plist>
+        ,
+    });
+    for ([_]SigningMode{ .none, .adhoc, .identity }) |mode| {
+        try std.testing.expectError(error.InvalidPlist, createPackage(a, io, .{
+            .target = .macos,
+            .metadata = .{ .id = "dev.example.test", .name = "test", .version = "1.0.0", .macos_info_plist = "Info.plist" },
+            .project_dir = root,
+            .output_path = try std.fs.path.join(a, &.{ root, "QA.app" }),
+            .no_sign = mode == .none,
+            .signing = .{ .mode = mode },
+        }));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "QA.app", .{}));
     }
 }
 
