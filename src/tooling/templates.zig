@@ -1628,35 +1628,16 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    return if (target.result.cpu.arch == .x86_64) true else null;
         \\}
         \\
+    );
+    try out.appendSlice(allocator, @embedFile("macos_privacy.zig"));
+    try out.appendSlice(allocator,
         \\/// Bare Mach-O dev executables have no bundle Info.plist. Embed launch
         \\/// policy plus capture usage strings so LaunchServices starts accessory
         \\/// apps without a transient Dock tile and macOS can present consent.
         \\/// Packaged apps receive the richer external plist from the package command.
         \\fn addMacosInfoPlist(b: *std.Build, app_mod: *std.Build.Module, target: std.Build.ResolvedTarget, config: AppManifestBuildConfig) void {
         \\    if (target.result.os.tag != .macos) return;
-        \\    if (config.dock_visible and !config.microphone_permission and !config.system_audio_permission) return;
-        \\
-        \\    const launch_policy = if (!config.dock_visible)
-        \\        "  <key>LSUIElement</key>\\n  <true/>\\n"
-        \\    else
-        \\        "";
-        \\    const microphone = if (config.microphone_permission)
-        \\        "  <key>NSMicrophoneUsageDescription</key>\\n  <string>This app captures microphone audio when you start recording.</string>\\n"
-        \\    else
-        \\        "";
-        \\    const system_audio = if (config.system_audio_permission)
-        \\        "  <key>NSAudioCaptureUsageDescription</key>\\n  <string>This app captures system audio when you start recording.</string>\\n" ++
-        \\            "  <key>NSScreenCaptureUsageDescription</key>\\n  <string>This app captures system audio when you start recording.</string>\\n"
-        \\    else
-        \\        "";
-        \\    const source = b.fmt(
-        \\        \\#define NATIVE_SDK_INFO_PLIST "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" "<plist version=\"1.0\">\n<dict>\n{s}{s}{s}</dict>\n</plist>\n"
-        \\        \\__attribute__((used, section("__TEXT,__info_plist")))
-        \\        \\static const unsigned char native_sdk_info_plist[sizeof(NATIVE_SDK_INFO_PLIST) - 1] = NATIVE_SDK_INFO_PLIST;
-        \\        \\
-        \\    , .{ launch_policy, microphone, system_audio });
-        \\    const generated = b.addWriteFiles().add("native_sdk_macos_info_plist.c", source);
-        \\    app_mod.addCSourceFile(.{ .file = generated, .flags = &.{} });
+        \\    config.privacy.embed(b, app_mod, config.dock_visible);
         \\}
         \\
         \\// Resolve the optimize mode for one exe role (mirrors the Native SDK
@@ -2103,8 +2084,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    cef_auto_install: bool = false,
         \\    webview_layer: WebLayerOption = .auto,
         \\    dock_visible: bool = true,
-        \\    microphone_permission: bool = false,
-        \\    system_audio_permission: bool = false,
+        \\    privacy: MacosPrivacy = .{},
         \\    sqlite_capability: bool = false,
         \\    relational_capability: bool = false,
         \\    updates_enabled: bool = false,
@@ -2119,6 +2099,14 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\/// that decide the web layer and the web engine; everything else is
         \\/// ignored. Full schema validation stays with `native validate`.
         \\const InferenceManifest = struct {
+        \\    name: []const u8 = "This app",
+        \\    display_name: ?[]const u8 = null,
+        \\    webview: struct {
+        \\        permissions: struct {
+        \\            camera: []const u8 = "ask",
+        \\            microphone: []const u8 = "ask",
+        \\        } = .{},
+        \\    } = .{},
         \\    capabilities: []const []const u8 = &.{},
         \\    permissions: []const []const u8 = &.{},
         \\    dock_visible: bool = true,
@@ -2164,8 +2152,13 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\        .cef_auto_install = raw.cef.auto_install,
         \\        .webview_layer = parseWebLayer(raw.webview_layer) orelse @panic("app.zon .webview_layer must be \"auto\", \"include\", or \"exclude\""),
         \\        .dock_visible = raw.dock_visible,
-        \\        .microphone_permission = hasManifestPermission(raw.permissions, "microphone"),
-        \\        .system_audio_permission = hasManifestPermission(raw.permissions, "system_audio"),
+        \\        .privacy = .{
+        \\            .display_name = raw.display_name orelse raw.name,
+        \\            .web_camera = !std.mem.eql(u8, raw.webview.permissions.camera, "deny"),
+        \\            .web_microphone = !std.mem.eql(u8, raw.webview.permissions.microphone, "deny"),
+        \\            .microphone = hasManifestPermission(raw.permissions, "microphone"),
+        \\            .system_audio = hasManifestPermission(raw.permissions, "system_audio"),
+        \\        },
         \\        .sqlite_capability = hasManifestCapability(raw.capabilities, "store") or hasManifestCapability(raw.capabilities, "sqlite"),
         \\        .relational_capability = hasManifestCapability(raw.capabilities, "sqlite"),
         \\        .updates_enabled = raw.updates != null,

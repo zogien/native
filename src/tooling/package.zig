@@ -4,6 +4,7 @@ const app_icon_tool = @import("app_icon");
 const assets_tool = @import("assets.zig");
 const buildgraph = @import("buildgraph.zig");
 const cef = @import("cef.zig");
+const MacosPrivacy = @import("macos_privacy.zig").MacosPrivacy;
 const codesign = @import("codesign.zig");
 const dmg_layout = @import("dmg_layout.zig");
 const diagnostics = @import("diagnostics");
@@ -1178,8 +1179,9 @@ fn macosInfoPlist(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata
     defer allocator.free(document_types);
     const url_types = try macosUrlTypes(allocator, metadata);
     defer allocator.free(url_types);
-    const privacy_descriptions = try macosPrivacyUsageDescriptions(allocator, metadata);
-    defer allocator.free(privacy_descriptions);
+    var privacy: std.Io.Writer.Allocating = .init(allocator);
+    defer privacy.deinit();
+    try macosPrivacy(metadata).write(&privacy.writer, false, &.{});
     const launch_policy = if (!metadata.dock_visible)
         "  <key>LSUIElement</key>\n  <true/>\n"
     else
@@ -1224,7 +1226,7 @@ fn macosInfoPlist(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata
         \\</dict>
         \\</plist>
         \\
-    , .{ bundle_id, display_name, display_name, executable, icon, catalog_key, macos_minimum_version, version, version, launch_policy, about_line, privacy_descriptions, document_types, url_types });
+    , .{ bundle_id, display_name, display_name, executable, icon, catalog_key, macos_minimum_version, version, version, launch_policy, about_line, privacy.written(), document_types, url_types });
 }
 
 fn metadataHasPermission(metadata: manifest_tool.Metadata, name: []const u8) bool {
@@ -1234,37 +1236,14 @@ fn metadataHasPermission(metadata: manifest_tool.Metadata, name: []const u8) boo
     return false;
 }
 
-/// Privacy usage strings are generated from the manifest's explicit capture
-/// permissions. ScreenCaptureKit historically uses the screen-recording
-/// consent surface for desktop audio; newer macOS also recognizes the
-/// audio-only usage key, so system capture declares both.
-fn macosPrivacyUsageDescriptions(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata) ![]const u8 {
-    const microphone = metadataHasPermission(metadata, "microphone");
-    const system_audio = metadataHasPermission(metadata, "system_audio");
-    if (!microphone and !system_audio) return allocator.dupe(u8, "");
-    const display_name = try xmlEscapeAlloc(allocator, metadata.displayName());
-    defer allocator.free(display_name);
-    if (microphone and system_audio) return std.fmt.allocPrint(allocator,
-        \\  <key>NSMicrophoneUsageDescription</key>
-        \\  <string>{s} captures microphone audio when you start recording.</string>
-        \\  <key>NSAudioCaptureUsageDescription</key>
-        \\  <string>{s} captures system audio when you start recording.</string>
-        \\  <key>NSScreenCaptureUsageDescription</key>
-        \\  <string>{s} captures system audio when you start recording.</string>
-        \\
-    , .{ display_name, display_name, display_name });
-    if (microphone) return std.fmt.allocPrint(allocator,
-        \\  <key>NSMicrophoneUsageDescription</key>
-        \\  <string>{s} captures microphone audio when you start recording.</string>
-        \\
-    , .{display_name});
-    return std.fmt.allocPrint(allocator,
-        \\  <key>NSAudioCaptureUsageDescription</key>
-        \\  <string>{s} captures system audio when you start recording.</string>
-        \\  <key>NSScreenCaptureUsageDescription</key>
-        \\  <string>{s} captures system audio when you start recording.</string>
-        \\
-    , .{ display_name, display_name });
+fn macosPrivacy(metadata: manifest_tool.Metadata) MacosPrivacy {
+    return .{
+        .display_name = metadata.displayName(),
+        .web_camera = !std.mem.eql(u8, metadata.webview_permissions.camera, "deny"),
+        .web_microphone = !std.mem.eql(u8, metadata.webview_permissions.microphone, "deny"),
+        .microphone = metadataHasPermission(metadata, "microphone"),
+        .system_audio = metadataHasPermission(metadata, "system_audio"),
+    };
 }
 
 /// The optional NSHumanReadableCopyright entry (with trailing newline)
@@ -1669,20 +1648,10 @@ fn isValidIcns(bytes: []const u8) bool {
 }
 
 fn xmlEscapeAlloc(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    for (value) |ch| {
-        switch (ch) {
-            '&' => try out.appendSlice(allocator, "&amp;"),
-            '<' => try out.appendSlice(allocator, "&lt;"),
-            '>' => try out.appendSlice(allocator, "&gt;"),
-            '"' => try out.appendSlice(allocator, "&quot;"),
-            '\'' => try out.appendSlice(allocator, "&apos;"),
-            0...8, 11...12, 14...0x1f => return error.InvalidName,
-            else => try out.append(allocator, ch),
-        }
-    }
-    return out.toOwnedSlice(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try MacosPrivacy.writeEscaped(&out.writer, value);
+    return out.toOwnedSlice();
 }
 
 fn desktopEntryEscapeAlloc(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
@@ -4101,7 +4070,7 @@ test "plist capture usage descriptions follow manifest permissions" {
     const bare: manifest_tool.Metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.0.0" };
     const bare_plist = try macosInfoPlist(std.testing.allocator, bare, "demo", manifest_tool.macos_version.sdk_floor);
     defer std.testing.allocator.free(bare_plist);
-    try std.testing.expect(std.mem.indexOf(u8, bare_plist, "NSMicrophoneUsageDescription") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bare_plist, "demo uses the microphone when a page asks for it.") != null);
     try std.testing.expect(std.mem.indexOf(u8, bare_plist, "NSAudioCaptureUsageDescription") == null);
     try std.testing.expect(std.mem.indexOf(u8, bare_plist, "NSScreenCaptureUsageDescription") == null);
 }
@@ -5767,4 +5736,33 @@ test "an external binary must cover every app architecture" {
     try checkArchitectures("tool", "arm64 x86_64\n", "x86_64 arm64\n");
     try std.testing.expectError(error.MissingMacosArchitecture, checkArchitectures("tool", "arm64 x86_64", "arm64"));
     try std.testing.expectError(error.MissingMacosArchitecture, checkArchitectures("tool", "arm64", "arm64e"));
+}
+
+test "macOS page capture usage follows each permission in bundles and dev builds" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "ask", "allow", "deny" }) |camera| {
+        for ([_][]const u8{ "ask", "allow", "deny" }) |mic| {
+            const metadata: manifest_tool.Metadata = .{
+                .id = "dev.example.test",
+                .name = "test",
+                .version = "1.0.0",
+                .display_name = "R&D",
+                .webview_permissions = .{ .camera = camera, .microphone = mic },
+            };
+            const packaged = try macosInfoPlist(a, metadata, "test", "11.0");
+            defer a.free(packaged);
+            var dev: std.Io.Writer.Allocating = .init(a);
+            defer dev.deinit();
+            try macosPrivacy(metadata).write(&dev.writer, true, &.{});
+            for ([_][]const u8{ packaged, dev.written() }) |text| {
+                try std.testing.expectEqual(!std.mem.eql(u8, camera, "deny"), std.mem.indexOf(u8, text, "R&amp;D uses the camera when a page asks for it.") != null);
+                try std.testing.expectEqual(!std.mem.eql(u8, mic, "deny"), std.mem.indexOf(u8, text, "R&amp;D uses the microphone when a page asks for it.") != null);
+            }
+        }
+    }
+    var dev: std.Io.Writer.Allocating = .init(a);
+    defer dev.deinit();
+    const capture: MacosPrivacy = .{ .web_microphone = false, .microphone = true };
+    try capture.write(&dev.writer, true, &.{});
+    try std.testing.expect(std.mem.indexOf(u8, dev.written(), "This app captures microphone audio when you start recording.") != null);
 }
