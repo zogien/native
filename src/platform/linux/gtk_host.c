@@ -477,6 +477,27 @@ typedef struct {
     int maximized;
 } native_sdk_gtk_placement_t;
 
+/* The manifest's webview.downloads and webview.permissions answers, as
+ * native_sdk_gtk_set_webview_policies hands them over (the orders of
+ * WebViewDownloads and WebViewPermissionPolicy), and the index of each
+ * permission kind in native_sdk_gtk_host::webview_permissions. */
+#define NATIVE_SDK_DOWNLOADS_ASK 0
+#define NATIVE_SDK_DOWNLOADS_FOLDER 1
+#define NATIVE_SDK_DOWNLOADS_DENY 2
+#define NATIVE_SDK_PERMISSION_ASK 0
+#define NATIVE_SDK_PERMISSION_ALLOW 1
+#define NATIVE_SDK_PERMISSION_DENY 2
+#define NATIVE_SDK_PERMISSION_CAMERA 0
+#define NATIVE_SDK_PERMISSION_MICROPHONE 1
+#define NATIVE_SDK_PERMISSION_GEOLOCATION 2
+#define NATIVE_SDK_PERMISSION_NOTIFICATIONS 3
+#define NATIVE_SDK_PERMISSION_CLIPBOARD_READ 4
+/* Wire values shared with platform.WebViewDownloadState. */
+#define NATIVE_SDK_DOWNLOAD_STARTED 0
+#define NATIVE_SDK_DOWNLOAD_COMPLETED 1
+#define NATIVE_SDK_DOWNLOAD_FAILED 2
+#define NATIVE_SDK_DOWNLOAD_CANCELLED 3
+
 struct native_sdk_gtk_host {
     GtkApplication *app;
     /* Display providers are global and the display retains them until
@@ -549,6 +570,20 @@ struct native_sdk_gtk_host {
     gboolean webview_inspection;
     gboolean webview_zoom;
     gboolean webview_swipe_navigation;
+    /* What a page's download does and how its permission requests are
+     * answered (native_sdk_gtk_set_webview_policies): a WebViewDownloads
+     * value, a WebViewPermissionPolicy value per NATIVE_SDK_PERMISSION_*
+     * index, and the app's name for the permission prompt. */
+    int webview_downloads;
+    int webview_permissions[5];
+    char *webview_display_name;
+    uint64_t next_download_id;
+#if NATIVE_SDK_HAS_WEBKITGTK
+    /* The network sessions whose downloads the host follows (one reference
+     * each), and the downloads not yet ended (native_sdk_gtk_download_t). */
+    GPtrArray *download_sessions;
+    GPtrArray *downloads;
+#endif
     native_sdk_gtk_shortcut_t shortcuts[NATIVE_SDK_MAX_SHORTCUTS];
     int shortcut_count;
     GMenuModel *menu_model;
@@ -586,6 +621,10 @@ struct native_sdk_gtk_host {
 };
 
 static void native_sdk_emit(native_sdk_gtk_host_t *host, native_sdk_gtk_event_t event);
+#if NATIVE_SDK_HAS_WEBKITGTK
+static gboolean native_sdk_decide_response(WebKitPolicyDecision *decision);
+static void native_sdk_end_view_downloads(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label);
+#endif
 static void native_sdk_context_menu_free(native_sdk_gtk_context_menu_t *menu);
 static gboolean native_sdk_nudge_chrome_requery(gpointer data);
 static gboolean native_sdk_on_file_drop(GtkDropTarget *target, const GValue *value, double x, double y, gpointer data);
@@ -3105,6 +3144,9 @@ static gboolean on_close_request(GtkWindow *window, gpointer data) {
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
     native_sdk_cancel_dialogs_for_window(host, win->id);
+#if NATIVE_SDK_HAS_WEBKITGTK
+    native_sdk_end_view_downloads(host, win->id, NULL);
+#endif
     int closed_index = -1;
     for (int i = 0; i < host->window_count; i++) {
         if (&host->windows[i] == win) {
@@ -3147,6 +3189,16 @@ static const char *native_sdk_decision_uri(WebKitPolicyDecision *decision, WebKi
     WebKitURIRequest *request = action ? webkit_navigation_action_get_request(action) : NULL;
     return request ? webkit_uri_request_get_uri(request) : NULL;
 }
+
+/* The URL the navigation policy judges. A blob: URL belongs to the
+ * document that made it, so it is judged by the URL inside it: a page's
+ * <a download> of its own blob (blob:zero://app/...) is the page's own
+ * origin, and WebKitGTK turns that navigation into a download only when
+ * it is allowed. */
+static const char *native_sdk_navigation_uri(WebKitPolicyDecision *decision, WebKitPolicyDecisionType type) {
+    const char *uri = native_sdk_decision_uri(decision, type);
+    return uri && g_str_has_prefix(uri, "blob:") ? uri + 5 : uri;
+}
 #endif /* NATIVE_SDK_HAS_WEBKITGTK */
 
 #if GTK_CHECK_VERSION(4, 10, 0)
@@ -3176,9 +3228,10 @@ static void native_sdk_open_external_uri(GtkWindow *parent, const char *uri) {
 #if NATIVE_SDK_HAS_WEBKITGTK
 static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
     (void)web_view;
+    if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return native_sdk_decide_response(decision);
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
-    const char *uri = native_sdk_decision_uri(decision, type);
+    const char *uri = native_sdk_navigation_uri(decision, type);
     if (!uri || !uri[0] || strncmp(uri, "about:", 6) == 0) {
         webkit_policy_decision_use(decision);
         return TRUE;
@@ -3204,9 +3257,10 @@ static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *
 
 static gboolean on_webview_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
     (void)web_view;
+    if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return native_sdk_decide_response(decision);
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
-    const char *uri = native_sdk_decision_uri(decision, type);
+    const char *uri = native_sdk_navigation_uri(decision, type);
     if (!uri || !uri[0] || strncmp(uri, "about:", 6) == 0) {
         webkit_policy_decision_use(decision);
         return TRUE;
@@ -3360,6 +3414,426 @@ static gboolean native_sdk_webview_zoom_key(native_sdk_gtk_window_t *win, guint 
     return TRUE;
 }
 
+/* The view a WebView is to the runtime: its window and label ("main" for a
+ * window's main view), or NULL when it belongs to no window of this host. */
+static const char *native_sdk_webview_identity(native_sdk_gtk_host_t *host, WebKitWebView *web_view, uint64_t *window_id) {
+    if (!host || !web_view) return NULL;
+    for (int w = 0; w < host->window_count; w++) {
+        native_sdk_gtk_window_t *win = &host->windows[w];
+        if (win->web_view == web_view) {
+            *window_id = win->id;
+            return "main";
+        }
+        for (int i = 0; i < win->webview_count; i++) {
+            if (win->webviews[i].web_view == web_view) {
+                *window_id = win->id;
+                return win->webviews[i].label;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* A response to a navigation the host has already allowed. WebKitGTK's own
+ * handler decides it (an attachment downloads, a type it can show is
+ * shown), except that a type it cannot show downloads as well, as it does
+ * in Chromium and Safari, instead of being dropped. */
+static gboolean native_sdk_decide_response(WebKitPolicyDecision *decision) {
+    WebKitResponsePolicyDecision *response = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+    if (webkit_response_policy_decision_is_mime_type_supported(response)) return FALSE;
+    WebKitURIResponse *uri_response = webkit_response_policy_decision_get_response(response);
+    if (uri_response && webkit_uri_response_get_status_code(uri_response) == 204) return FALSE;
+    webkit_policy_decision_download(decision);
+    return TRUE;
+}
+
+/* One download a page started, until it ends. The host keeps it in
+ * host->downloads; once the host is gone, `host` is NULL and nothing more
+ * is reported. A save dialog still open keeps it alive until it answers. */
+typedef struct native_sdk_gtk_download {
+    native_sdk_gtk_host_t *host;
+    WebKitDownload *download;
+    uint64_t id;
+    uint64_t window_id;
+    char *label;
+    char *url;
+    char *path;
+    GtkFileDialog *dialog;
+    GCancellable *cancellable;
+    int ended;
+} native_sdk_gtk_download_t;
+
+static void native_sdk_download_free(native_sdk_gtk_download_t *entry) {
+    g_signal_handlers_disconnect_by_data(entry->download, entry);
+    g_object_unref(entry->download);
+    g_free(entry->label);
+    g_free(entry->url);
+    g_free(entry->path);
+    g_free(entry);
+}
+
+static void native_sdk_download_report(native_sdk_gtk_download_t *entry, int state) {
+    native_sdk_gtk_host_t *host = entry->host;
+    if (!host || host->did_shutdown) return;
+    const char *path = entry->path ? entry->path : "";
+    native_sdk_emit(host, (native_sdk_gtk_event_t){
+        .kind = NATIVE_SDK_GTK_EVENT_WEBVIEW_DOWNLOAD,
+        .window_id = entry->window_id,
+        .view_label = entry->label,
+        .view_label_len = strlen(entry->label),
+        .download_id = entry->id,
+        .download_state = state,
+        .download_url = entry->url,
+        .download_url_len = strlen(entry->url),
+        .download_path = path,
+        .download_path_len = strlen(path),
+    });
+}
+
+/* Report how the download ended, once, and let it go. A download whose
+ * save dialog is still open goes when the dialog answers. */
+static void native_sdk_download_end(native_sdk_gtk_download_t *entry, int state) {
+    if (entry->ended) return;
+    entry->ended = 1;
+    native_sdk_download_report(entry, state);
+    if (entry->host && entry->host->downloads) g_ptr_array_remove(entry->host->downloads, entry);
+    if (entry->dialog) {
+        g_cancellable_cancel(entry->cancellable);
+        return;
+    }
+    native_sdk_download_free(entry);
+}
+
+/* A download's URL as the app sees it: a data: URL without its payload,
+ * which can be megabytes long. */
+static char *native_sdk_download_report_url(const char *uri) {
+    if (!uri) return g_strdup("");
+    if (g_str_has_prefix(uri, "data:")) {
+        const char *comma = strchr(uri, ',');
+        if (comma) return g_strndup(uri, (gsize)(comma - uri));
+    }
+    return g_strdup(uri);
+}
+
+/* dir/name when no file has that name, else the first free
+ * "name (n).ext" beside it, as browsers number a download. */
+static char *native_sdk_unique_download_path(const char *dir, const char *name) {
+    char *path = g_build_filename(dir, name, NULL);
+    if (!g_file_test(path, G_FILE_TEST_EXISTS)) return path;
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot == name) dot = name + strlen(name);
+    char *stem = g_strndup(name, (gsize)(dot - name));
+    for (int number = 1; number < 10000; number++) {
+        char *candidate_name = g_strdup_printf("%s (%d)%s", stem, number, dot);
+        char *candidate = g_build_filename(dir, candidate_name, NULL);
+        g_free(candidate_name);
+        if (!g_file_test(candidate, G_FILE_TEST_EXISTS)) {
+            g_free(stem);
+            g_free(path);
+            return candidate;
+        }
+        g_free(candidate);
+    }
+    g_free(stem);
+    return path;
+}
+
+static const char *native_sdk_downloads_dir(void) {
+    const char *dir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+    return dir ? dir : g_get_home_dir();
+}
+
+static void native_sdk_download_start_writing(native_sdk_gtk_download_t *entry, char *path, gboolean overwrite) {
+    entry->path = path;
+    webkit_download_set_allow_overwrite(entry->download, overwrite);
+    webkit_download_set_destination(entry->download, path);
+    native_sdk_download_report(entry, NATIVE_SDK_DOWNLOAD_STARTED);
+}
+
+static void native_sdk_download_dialog_done(GObject *source, GAsyncResult *result, gpointer data) {
+    native_sdk_gtk_download_t *entry = data;
+    GError *error = NULL;
+    GFile *file = NULL;
+    file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
+    char *path = file ? g_file_get_path(file) : NULL;
+    if (file) g_object_unref(file);
+    if (error) g_error_free(error);
+    g_clear_object(&entry->dialog);
+    g_clear_object(&entry->cancellable);
+    if (entry->ended) {
+        g_free(path);
+        native_sdk_download_free(entry);
+        return;
+    }
+    if (path && entry->host) {
+        /* The dialog already asked before replacing a file. */
+        native_sdk_download_start_writing(entry, path, TRUE);
+        return;
+    }
+    g_free(path);
+    WebKitDownload *download = g_object_ref(entry->download);
+    native_sdk_download_end(entry, NATIVE_SDK_DOWNLOAD_CANCELLED);
+    webkit_download_cancel(download);
+    g_object_unref(download);
+}
+
+/* Where the download goes, from the manifest's webview.downloads: a save
+ * dialog on the download's window, the Downloads folder without asking,
+ * or nowhere. */
+static gboolean native_sdk_download_decide_destination(WebKitDownload *download, const char *suggested_filename, gpointer data) {
+    native_sdk_gtk_download_t *entry = data;
+    native_sdk_gtk_host_t *host = entry->host;
+    if (!host || host->webview_downloads == NATIVE_SDK_DOWNLOADS_DENY) {
+        native_sdk_download_end(entry, NATIVE_SDK_DOWNLOAD_CANCELLED);
+        webkit_download_cancel(download);
+        return TRUE;
+    }
+    char *name = suggested_filename && suggested_filename[0] ? g_path_get_basename(suggested_filename) : g_strdup("download");
+    if (host->webview_downloads == NATIVE_SDK_DOWNLOADS_FOLDER) {
+        native_sdk_download_start_writing(entry, native_sdk_unique_download_path(native_sdk_downloads_dir(), name), FALSE);
+        g_free(name);
+        return TRUE;
+    }
+    native_sdk_gtk_window_t *win = native_sdk_find_window(host, entry->window_id);
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    GFile *folder = g_file_new_for_path(native_sdk_downloads_dir());
+    gtk_file_dialog_set_initial_folder(dialog, folder);
+    g_object_unref(folder);
+    gtk_file_dialog_set_initial_name(dialog, name);
+    g_free(name);
+    entry->dialog = dialog;
+    entry->cancellable = g_cancellable_new();
+    gtk_file_dialog_save(dialog, win ? GTK_WINDOW(win->gtk_window) : NULL, entry->cancellable, native_sdk_download_dialog_done, entry);
+    return TRUE;
+}
+
+static void native_sdk_download_failed(WebKitDownload *download, GError *error, gpointer data) {
+    (void)download;
+    const gboolean cancelled = error && g_error_matches(error, WEBKIT_DOWNLOAD_ERROR, WEBKIT_DOWNLOAD_ERROR_CANCELLED_BY_USER);
+    native_sdk_download_end(data, cancelled ? NATIVE_SDK_DOWNLOAD_CANCELLED : NATIVE_SDK_DOWNLOAD_FAILED);
+}
+
+/* WebKit emits finished after failed too; native_sdk_download_end takes
+ * the first. */
+static void native_sdk_download_finished(WebKitDownload *download, gpointer data) {
+    (void)download;
+    native_sdk_download_end(data, NATIVE_SDK_DOWNLOAD_COMPLETED);
+}
+
+static void native_sdk_download_started(WebKitNetworkSession *session, WebKitDownload *download, gpointer data) {
+    (void)session;
+    native_sdk_gtk_host_t *host = data;
+    if (!host || host->did_shutdown) return;
+    uint64_t window_id = 0;
+    const char *label = native_sdk_webview_identity(host, webkit_download_get_web_view(download), &window_id);
+    native_sdk_gtk_download_t *entry = g_new0(native_sdk_gtk_download_t, 1);
+    entry->host = host;
+    entry->download = g_object_ref(download);
+    entry->id = ++host->next_download_id;
+    entry->window_id = window_id;
+    entry->label = g_strdup(label ? label : "");
+    WebKitURIRequest *request = webkit_download_get_request(download);
+    entry->url = native_sdk_download_report_url(request ? webkit_uri_request_get_uri(request) : NULL);
+    g_ptr_array_add(host->downloads, entry);
+    g_signal_connect(download, "decide-destination", G_CALLBACK(native_sdk_download_decide_destination), entry);
+    g_signal_connect(download, "failed", G_CALLBACK(native_sdk_download_failed), entry);
+    g_signal_connect(download, "finished", G_CALLBACK(native_sdk_download_finished), entry);
+}
+
+/* Follow the downloads of a WebView's network session, once per session. */
+static void native_sdk_follow_downloads(native_sdk_gtk_host_t *host, WebKitWebView *web_view) {
+    WebKitNetworkSession *session = webkit_web_view_get_network_session(web_view);
+    if (!host || !session) return;
+    if (!host->download_sessions) host->download_sessions = g_ptr_array_new();
+    if (!host->downloads) host->downloads = g_ptr_array_new();
+    for (guint i = 0; i < host->download_sessions->len; i++) {
+        if (g_ptr_array_index(host->download_sessions, i) == session) return;
+    }
+    g_ptr_array_add(host->download_sessions, g_object_ref(session));
+    g_signal_connect(session, "download-started", G_CALLBACK(native_sdk_download_started), host);
+}
+
+/* The downloads of a view that is closing (or, with a NULL label, of every
+ * view of a closing window) end with it, as on Windows: an open save dialog
+ * is cancelled, and its download then reports cancelled; a download writing
+ * its file is cancelled. */
+static void native_sdk_end_view_downloads(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label) {
+    if (!host || !host->downloads) return;
+    GPtrArray *ending = g_ptr_array_new();
+    for (guint i = 0; i < host->downloads->len; i++) {
+        native_sdk_gtk_download_t *entry = g_ptr_array_index(host->downloads, i);
+        if (entry->window_id == window_id && (!label || strcmp(entry->label, label) == 0)) g_ptr_array_add(ending, entry);
+    }
+    /* Cancelling can end a download, and drop it from host->downloads, at
+     * once. */
+    for (guint i = 0; i < ending->len; i++) {
+        native_sdk_gtk_download_t *entry = g_ptr_array_index(ending, i);
+        if (entry->cancellable) {
+            g_cancellable_cancel(entry->cancellable);
+        } else {
+            WebKitDownload *download = g_object_ref(entry->download);
+            webkit_download_cancel(download);
+            g_object_unref(download);
+        }
+    }
+    g_ptr_array_free(ending, TRUE);
+}
+
+/* Host teardown: sessions stop reporting to it, and downloads still going
+ * forget it (an open save dialog is cancelled). */
+static void native_sdk_detach_downloads(native_sdk_gtk_host_t *host) {
+    if (host->download_sessions) {
+        for (guint i = 0; i < host->download_sessions->len; i++) {
+            WebKitNetworkSession *session = g_ptr_array_index(host->download_sessions, i);
+            g_signal_handlers_disconnect_by_data(session, host);
+            g_object_unref(session);
+        }
+        g_ptr_array_free(host->download_sessions, TRUE);
+        host->download_sessions = NULL;
+    }
+    if (host->downloads) {
+        GPtrArray *downloads = host->downloads;
+        host->downloads = NULL;
+        for (guint i = 0; i < downloads->len; i++) {
+            native_sdk_gtk_download_t *entry = g_ptr_array_index(downloads, i);
+            entry->host = NULL;
+            if (entry->cancellable) g_cancellable_cancel(entry->cancellable);
+        }
+        g_ptr_array_free(downloads, TRUE);
+    }
+}
+
+/* The permission prompt's words, in English, Simplified or Traditional
+ * Chinese by the user's language; the question takes the name of the page's
+ * site or of the app. */
+typedef enum {
+    NATIVE_SDK_ASK_CAMERA,
+    NATIVE_SDK_ASK_MICROPHONE,
+    NATIVE_SDK_ASK_CAMERA_AND_MICROPHONE,
+    NATIVE_SDK_ASK_LOCATION,
+    NATIVE_SDK_ASK_NOTIFICATIONS,
+    NATIVE_SDK_ASK_CLIPBOARD,
+} native_sdk_permission_question_t;
+
+static int native_sdk_prompt_language(void) {
+    const char *const *languages = g_get_language_names();
+    const char *language = languages && languages[0] ? languages[0] : "C";
+    if (!g_str_has_prefix(language, "zh")) return 0;
+    if (strstr(language, "TW") || strstr(language, "HK") || strstr(language, "MO") || strstr(language, "Hant")) return 2;
+    return 1;
+}
+
+static const char *native_sdk_permission_question(native_sdk_permission_question_t question, int language) {
+    static const char *const questions[][3] = {
+        { "Allow \xe2\x80\x9c%s\xe2\x80\x9d to use your camera?", "\xe5\x85\x81\xe8\xae\xb8\xe2\x80\x9c%s\xe2\x80\x9d\xe4\xbd\xbf\xe7\x94\xa8\xe4\xbd\xa0\xe7\x9a\x84\xe6\x91\x84\xe5\x83\x8f\xe5\xa4\xb4\xe5\x90\x97\xef\xbc\x9f", "\xe5\x85\x81\xe8\xa8\xb1\xe3\x80\x8c%s\xe3\x80\x8d\xe4\xbd\xbf\xe7\x94\xa8\xe4\xbd\xa0\xe7\x9a\x84\xe7\x9b\xb8\xe6\xa9\x9f\xe5\x97\x8e\xef\xbc\x9f" },
+        { "Allow \xe2\x80\x9c%s\xe2\x80\x9d to use your microphone?", "\xe5\x85\x81\xe8\xae\xb8\xe2\x80\x9c%s\xe2\x80\x9d\xe4\xbd\xbf\xe7\x94\xa8\xe4\xbd\xa0\xe7\x9a\x84\xe9\xba\xa6\xe5\x85\x8b\xe9\xa3\x8e\xe5\x90\x97\xef\xbc\x9f", "\xe5\x85\x81\xe8\xa8\xb1\xe3\x80\x8c%s\xe3\x80\x8d\xe4\xbd\xbf\xe7\x94\xa8\xe4\xbd\xa0\xe7\x9a\x84\xe9\xba\xa5\xe5\x85\x8b\xe9\xa2\xa8\xe5\x97\x8e\xef\xbc\x9f" },
+        { "Allow \xe2\x80\x9c%s\xe2\x80\x9d to use your camera and microphone?", "\xe5\x85\x81\xe8\xae\xb8\xe2\x80\x9c%s\xe2\x80\x9d\xe4\xbd\xbf\xe7\x94\xa8\xe4\xbd\xa0\xe7\x9a\x84\xe6\x91\x84\xe5\x83\x8f\xe5\xa4\xb4\xe5\x92\x8c\xe9\xba\xa6\xe5\x85\x8b\xe9\xa3\x8e\xe5\x90\x97\xef\xbc\x9f", "\xe5\x85\x81\xe8\xa8\xb1\xe3\x80\x8c%s\xe3\x80\x8d\xe4\xbd\xbf\xe7\x94\xa8\xe4\xbd\xa0\xe7\x9a\x84\xe7\x9b\xb8\xe6\xa9\x9f\xe5\x92\x8c\xe9\xba\xa5\xe5\x85\x8b\xe9\xa2\xa8\xe5\x97\x8e\xef\xbc\x9f" },
+        { "Allow \xe2\x80\x9c%s\xe2\x80\x9d to use your current location?", "\xe5\x85\x81\xe8\xae\xb8\xe2\x80\x9c%s\xe2\x80\x9d\xe4\xbd\xbf\xe7\x94\xa8\xe4\xbd\xa0\xe5\xbd\x93\xe5\x89\x8d\xe7\x9a\x84\xe4\xbd\x8d\xe7\xbd\xae\xe5\x90\x97\xef\xbc\x9f", "\xe5\x85\x81\xe8\xa8\xb1\xe3\x80\x8c%s\xe3\x80\x8d\xe4\xbd\xbf\xe7\x94\xa8\xe4\xbd\xa0\xe7\x9b\xae\xe5\x89\x8d\xe7\x9a\x84\xe4\xbd\x8d\xe7\xbd\xae\xe5\x97\x8e\xef\xbc\x9f" },
+        { "Allow \xe2\x80\x9c%s\xe2\x80\x9d to show notifications?", "\xe5\x85\x81\xe8\xae\xb8\xe2\x80\x9c%s\xe2\x80\x9d\xe6\x98\xbe\xe7\xa4\xba\xe9\x80\x9a\xe7\x9f\xa5\xe5\x90\x97\xef\xbc\x9f", "\xe5\x85\x81\xe8\xa8\xb1\xe3\x80\x8c%s\xe3\x80\x8d\xe9\xa1\xaf\xe7\xa4\xba\xe9\x80\x9a\xe7\x9f\xa5\xe5\x97\x8e\xef\xbc\x9f" },
+        { "Allow \xe2\x80\x9c%s\xe2\x80\x9d to read your clipboard?", "\xe5\x85\x81\xe8\xae\xb8\xe2\x80\x9c%s\xe2\x80\x9d\xe8\xaf\xbb\xe5\x8f\x96\xe4\xbd\xa0\xe7\x9a\x84\xe5\x89\xaa\xe8\xb4\xb4\xe6\x9d\xbf\xe5\x90\x97\xef\xbc\x9f", "\xe5\x85\x81\xe8\xa8\xb1\xe3\x80\x8c%s\xe3\x80\x8d\xe8\xae\x80\xe5\x8f\x96\xe4\xbd\xa0\xe7\x9a\x84\xe5\x89\xaa\xe8\xb2\xbc\xe7\xb0\xbf\xe5\x97\x8e\xef\xbc\x9f" },
+    };
+    return questions[question][language];
+}
+
+/* The site whose page asks, for http and https pages; the app's own name
+ * for its own pages. */
+static char *native_sdk_permission_subject(native_sdk_gtk_host_t *host, WebKitWebView *web_view) {
+    const char *uri = webkit_web_view_get_uri(web_view);
+    if (uri && (g_str_has_prefix(uri, "https://") || g_str_has_prefix(uri, "http://"))) {
+        GUri *parsed = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL);
+        if (parsed) {
+            char *site = g_strdup(g_uri_get_host(parsed));
+            g_uri_unref(parsed);
+            if (site && site[0]) return site;
+            g_free(site);
+        }
+    }
+    if (host->webview_display_name && host->webview_display_name[0]) return g_strdup(host->webview_display_name);
+    return g_strdup(host->app_name ? host->app_name : "");
+}
+
+static void native_sdk_permission_prompt_done(GObject *source, GAsyncResult *result, gpointer data) {
+    WebKitPermissionRequest *request = data;
+    GError *error = NULL;
+    const int choice = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, &error);
+    if (!error && choice == 1) {
+        webkit_permission_request_allow(request);
+    } else {
+        webkit_permission_request_deny(request);
+    }
+    if (error) g_error_free(error);
+    g_object_unref(request);
+}
+
+/* WebKitGTK has no prompt of its own and denies; "ask" shows the SDK's,
+ * like Safari's: Don't Allow (Escape) and Allow, neither the default. */
+static void native_sdk_ask_permission(native_sdk_gtk_host_t *host, WebKitWebView *web_view, WebKitPermissionRequest *request, native_sdk_permission_question_t question) {
+    static const char *const allow_labels[] = { "Allow", "\xe5\x85\x81\xe8\xae\xb8", "\xe5\x85\x81\xe8\xa8\xb1" };
+    static const char *const deny_labels[] = { "Don\xe2\x80\x99t Allow", "\xe4\xb8\x8d\xe5\x85\x81\xe8\xae\xb8", "\xe4\xb8\x8d\xe5\x85\x81\xe8\xa8\xb1" };
+    const int language = native_sdk_prompt_language();
+    char *subject = native_sdk_permission_subject(host, web_view);
+    char *message = g_strdup_printf(native_sdk_permission_question(question, language), subject);
+    g_free(subject);
+    GtkAlertDialog *dialog = gtk_alert_dialog_new("%s", message);
+    g_free(message);
+    const char *buttons[] = { deny_labels[language], allow_labels[language], NULL };
+    gtk_alert_dialog_set_buttons(dialog, buttons);
+    gtk_alert_dialog_set_cancel_button(dialog, 0);
+    gtk_alert_dialog_set_default_button(dialog, -1);
+    GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(web_view));
+    gtk_alert_dialog_choose(dialog, root && GTK_IS_WINDOW(root) ? GTK_WINDOW(root) : NULL, NULL, native_sdk_permission_prompt_done, g_object_ref(request));
+    g_object_unref(dialog);
+}
+
+/* A page's permission request, answered from the manifest's
+ * webview.permissions. A camera and microphone request is allowed only
+ * when both are, and denied when either is. Device labels follow the
+ * camera and microphone; kinds the manifest does not cover keep WebKitGTK's
+ * default, which denies (except pointer lock). */
+static gboolean native_sdk_permission_request(WebKitWebView *web_view, WebKitPermissionRequest *request, gpointer data) {
+    native_sdk_gtk_host_t *host = data;
+    if (!host) return FALSE;
+    const int *policy = host->webview_permissions;
+    int answer = NATIVE_SDK_PERMISSION_ASK;
+    native_sdk_permission_question_t question = NATIVE_SDK_ASK_CAMERA;
+    if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
+        WebKitUserMediaPermissionRequest *media = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
+        const gboolean audio = webkit_user_media_permission_is_for_audio_device(media);
+        const gboolean video = webkit_user_media_permission_is_for_video_device(media);
+        if (!audio && !video) return FALSE;
+        const int camera = video ? policy[NATIVE_SDK_PERMISSION_CAMERA] : NATIVE_SDK_PERMISSION_ALLOW;
+        const int microphone = audio ? policy[NATIVE_SDK_PERMISSION_MICROPHONE] : NATIVE_SDK_PERMISSION_ALLOW;
+        if (camera == NATIVE_SDK_PERMISSION_DENY || microphone == NATIVE_SDK_PERMISSION_DENY) answer = NATIVE_SDK_PERMISSION_DENY;
+        else if (camera == NATIVE_SDK_PERMISSION_ALLOW && microphone == NATIVE_SDK_PERMISSION_ALLOW) answer = NATIVE_SDK_PERMISSION_ALLOW;
+        question = audio && video ? NATIVE_SDK_ASK_CAMERA_AND_MICROPHONE : (video ? NATIVE_SDK_ASK_CAMERA : NATIVE_SDK_ASK_MICROPHONE);
+    } else if (WEBKIT_IS_DEVICE_INFO_PERMISSION_REQUEST(request)) {
+        if (policy[NATIVE_SDK_PERMISSION_CAMERA] != NATIVE_SDK_PERMISSION_ALLOW && policy[NATIVE_SDK_PERMISSION_MICROPHONE] != NATIVE_SDK_PERMISSION_ALLOW) return FALSE;
+        webkit_permission_request_allow(request);
+        return TRUE;
+    } else if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request)) {
+        answer = policy[NATIVE_SDK_PERMISSION_GEOLOCATION];
+        question = NATIVE_SDK_ASK_LOCATION;
+    } else if (WEBKIT_IS_NOTIFICATION_PERMISSION_REQUEST(request)) {
+        answer = policy[NATIVE_SDK_PERMISSION_NOTIFICATIONS];
+        question = NATIVE_SDK_ASK_NOTIFICATIONS;
+#ifdef WEBKIT_TYPE_CLIPBOARD_PERMISSION_REQUEST
+    } else if (WEBKIT_IS_CLIPBOARD_PERMISSION_REQUEST(request)) {
+        answer = policy[NATIVE_SDK_PERMISSION_CLIPBOARD_READ];
+        question = NATIVE_SDK_ASK_CLIPBOARD;
+#endif
+    } else {
+        return FALSE;
+    }
+    if (answer == NATIVE_SDK_PERMISSION_ALLOW) {
+        webkit_permission_request_allow(request);
+    } else if (answer == NATIVE_SDK_PERMISSION_DENY) {
+        webkit_permission_request_deny(request);
+    } else {
+        native_sdk_ask_permission(host, web_view, request, question);
+    }
+    return TRUE;
+}
+
 /* A new WebView in this host's network session: a data-directory
  * override's own session when one is set (native_sdk_gtk_set_web_profile),
  * WebKit's default session otherwise. The session is construct-only. It
@@ -3386,6 +3860,10 @@ static WebKitWebView *native_sdk_new_web_view(native_sdk_gtk_host_t *host, WebKi
     WebKitSettings *settings = webkit_web_view_get_settings(web_view);
     webkit_settings_set_enable_developer_extras(settings, host && host->webview_inspection);
     webkit_settings_set_enable_back_forward_navigation_gestures(settings, host && host->webview_swipe_navigation);
+    if (host) {
+        g_signal_connect(web_view, "permission-request", G_CALLBACK(native_sdk_permission_request), host);
+        native_sdk_follow_downloads(host, web_view);
+    }
     if (host && host->webview_zoom) {
         GtkEventController *zoom_wheel = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
         gtk_event_controller_set_propagation_phase(zoom_wheel, GTK_PHASE_CAPTURE);
@@ -4009,6 +4487,9 @@ void native_sdk_gtk_destroy(native_sdk_gtk_host_t *host) {
      * anything else goes away; everything runs on this thread. */
     native_sdk_audio_release(host, 1);
     native_sdk_detach_dialogs(host);
+#if NATIVE_SDK_HAS_WEBKITGTK
+    native_sdk_detach_downloads(host);
+#endif
     if (host->dialog_wake_source) g_source_remove(host->dialog_wake_source);
     if (host->frame_timer) g_source_remove(host->frame_timer);
     /* A stop turn still queued at teardown (the loop quit before the
@@ -4053,6 +4534,7 @@ void native_sdk_gtk_destroy(native_sdk_gtk_host_t *host) {
     if (host->network_session) g_object_unref(host->network_session);
 #endif
     free(host->web_profile_root);
+    free(host->webview_display_name);
     free(host->app_name);
     free(host->window_title);
     free(host->bundle_id);
@@ -4084,6 +4566,21 @@ void native_sdk_gtk_set_webview_features(native_sdk_gtk_host_t *host, int inspec
     host->webview_inspection = inspection != 0;
     host->webview_zoom = zoom != 0;
     host->webview_swipe_navigation = swipe_navigation != 0;
+}
+
+/* The manifest's webview.downloads and webview.permissions, handed over
+ * with the features, and the app's name for the permission prompt. An
+ * unknown value asks. */
+void native_sdk_gtk_set_webview_policies(native_sdk_gtk_host_t *host, int downloads, int camera, int microphone, int geolocation, int notifications, int clipboard_read, const char *display_name, size_t display_name_len) {
+    if (!host) return;
+    host->webview_downloads = downloads == NATIVE_SDK_DOWNLOADS_FOLDER || downloads == NATIVE_SDK_DOWNLOADS_DENY ? downloads : NATIVE_SDK_DOWNLOADS_ASK;
+    const int permissions[] = { camera, microphone, geolocation, notifications, clipboard_read };
+    for (int i = 0; i < 5; i++) {
+        const int value = permissions[i];
+        host->webview_permissions[i] = value == NATIVE_SDK_PERMISSION_ALLOW || value == NATIVE_SDK_PERMISSION_DENY ? value : NATIVE_SDK_PERMISSION_ASK;
+    }
+    free(host->webview_display_name);
+    host->webview_display_name = display_name && display_name_len > 0 ? native_sdk_strndup(display_name, display_name_len) : NULL;
 }
 
 void native_sdk_gtk_run(native_sdk_gtk_host_t *host, native_sdk_gtk_event_callback_t callback, void *context) {
@@ -5623,6 +6120,9 @@ int native_sdk_gtk_close_webview(native_sdk_gtk_host_t *host, uint64_t window_id
     }
     for (int i = 0; i < win->webview_count; i++) {
         if (win->webviews[i].label && strcmp(win->webviews[i].label, label_copy) == 0) {
+#if NATIVE_SDK_HAS_WEBKITGTK
+            native_sdk_end_view_downloads(host, window_id, label_copy);
+#endif
             free(label_copy);
             native_sdk_remove_webview_at(win, i);
             return 1;

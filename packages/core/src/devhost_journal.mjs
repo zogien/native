@@ -9,7 +9,8 @@ import fs from "node:fs";
 // Complete widget menu invocations identify their pending-request owner.
 // Renderer exits include a per-view identity, optional signed code and monotonic timestamp.
 // App reopen events carry the original window visibility flag.
-export const journalFormatFingerprint = 0x3b306d6f64eb95d4n;
+// WebView download steps carry their view, id, state, URL and destination.
+export const journalFormatFingerprint = 0x7b4be9bade8f0968n;
 export const automationProtocolFingerprint = 0x51f7889bbe3305e7n;
 
 const requestKeyBase = 0x5453525100000000n;

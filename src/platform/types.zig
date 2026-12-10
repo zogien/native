@@ -1414,6 +1414,38 @@ pub const WebViewContextMenu = enum(u8) {
     none = 2,
 };
 
+/// What happens when a page starts a download (the manifest's
+/// `webview.downloads`). Hosts take it by these values.
+pub const WebViewDownloads = enum(u8) {
+    /// A save dialog asks where to save; cancelling it cancels the download.
+    ask = 0,
+    /// Saved to the user's Downloads folder without asking; a name already
+    /// taken there gets a " (1)", " (2)", ... suffix.
+    downloads_folder = 1,
+    /// Every download is cancelled.
+    deny = 2,
+};
+
+/// How a page's request for one permission is answered (an entry of the
+/// manifest's `webview.permissions`). Hosts take it by these values.
+pub const WebViewPermissionPolicy = enum(u8) {
+    /// The user is asked: in the engine's own prompt where it has one,
+    /// otherwise in one the SDK shows.
+    ask = 0,
+    allow = 1,
+    deny = 2,
+};
+
+/// The manifest's `webview.permissions`: one policy per permission a page
+/// can request. Requests outside these kinds keep the engine's default.
+pub const WebViewPermissions = struct {
+    camera: WebViewPermissionPolicy = .ask,
+    microphone: WebViewPermissionPolicy = .ask,
+    geolocation: WebViewPermissionPolicy = .ask,
+    notifications: WebViewPermissionPolicy = .ask,
+    clipboard_read: WebViewPermissionPolicy = .ask,
+};
+
 /// Where the web engine keeps cookies, storage and caches, as resolved at
 /// startup (`app_dirs.AppData.web_profile`).
 pub const WebProfile = union(enum) {
@@ -1478,6 +1510,12 @@ pub const AppInfo = struct {
     /// or touch swipe goes back and forward in the WebView's history. Off
     /// by default on every platform.
     webview_swipe_navigation: bool = false,
+    /// The manifest's `webview.downloads`: ask where to save (the default),
+    /// save to Downloads without asking, or cancel every download.
+    webview_downloads: WebViewDownloads = .ask,
+    /// The manifest's `webview.permissions`: how page permission requests
+    /// are answered, per kind. Every kind asks by default.
+    webview_permissions: WebViewPermissions = .{},
     /// Whether the manifest declares the "tray" capability (a status
     /// item). Close policy `.hide` leans on it where the OS has no
     /// built-in re-show affordance: hiding a window on windows removes
@@ -2892,6 +2930,33 @@ pub const AppReopenEvent = struct {
     has_visible_windows: bool,
 };
 
+pub const WebViewDownloadState = enum(u8) {
+    /// The download has a destination and is writing to `path`.
+    started,
+    /// The file at `path` is complete.
+    completed,
+    /// The download stopped on an error (network, disk, ...).
+    failed,
+    /// The download ended unsaved: the save dialog was cancelled, the
+    /// manifest denies downloads, or the user or page cancelled it.
+    cancelled,
+};
+
+/// One step of a download a page started in a WebView. Every download
+/// ends with exactly one `completed`, `failed` or `cancelled`; `started`
+/// comes first only when the download got a destination.
+pub const WebViewDownloadEvent = struct {
+    window_id: WindowId,
+    /// The WebView the download came from.
+    label: []const u8,
+    /// Distinguishes downloads in flight; the same for every step of one.
+    id: u64,
+    state: WebViewDownloadState,
+    url: []const u8,
+    /// The destination file; empty when the download never got one.
+    path: []const u8 = "",
+};
+
 pub const Event = union(enum) {
     app_start,
     app_activated,
@@ -2904,6 +2969,7 @@ pub const Event = union(enum) {
     window_frame_changed: WindowState,
     window_focused: WindowId,
     webview_process_gone: WebViewProcessGoneEvent,
+    webview_download: WebViewDownloadEvent,
     view_focused: ViewFocusEvent,
     bridge_message: BridgeMessage,
     tray_action: TrayActionEvent,
@@ -2948,6 +3014,7 @@ pub const Event = union(enum) {
             .window_frame_changed => "window_frame_changed",
             .window_focused => "window_focused",
             .webview_process_gone => "webview_process_gone",
+            .webview_download => "webview_download",
             .update_check_failed => "update_check_failed",
             .view_focused => "view_focused",
             .bridge_message => "bridge_message",

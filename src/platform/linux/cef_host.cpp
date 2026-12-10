@@ -175,6 +175,19 @@ void native_sdk_gtk_set_webview_features(Host *host, int inspection, int zoom, i
     (void)swipe_navigation;
 }
 
+void native_sdk_gtk_set_webview_policies(Host *host, int downloads, int camera, int microphone, int geolocation, int notifications, int clipboard_read, const char *display_name, size_t display_name_len) {
+    /* This host embeds no browser yet, so no page downloads or asks. */
+    (void)host;
+    (void)downloads;
+    (void)camera;
+    (void)microphone;
+    (void)geolocation;
+    (void)notifications;
+    (void)clipboard_read;
+    (void)display_name;
+    (void)display_name_len;
+}
+
 void native_sdk_gtk_run(Host *host, EventCallback callback, void *context) {
     if (!host) return;
     host->callback = callback;

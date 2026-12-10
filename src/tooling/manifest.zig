@@ -46,9 +46,13 @@ pub const Metadata = struct {
     /// "exclude". See `webLayer` for the inference.
     webview_layer: []const u8 = "auto",
     /// `webview.context_menu`: "browser" (default), "edit" or "none".
-    /// The runner reads the manifest's other `webview` settings itself;
-    /// this one is kept to refuse a misspelled menu before the build.
+    /// The runner reads the manifest's `webview` settings itself; the
+    /// string ones are kept here to refuse a misspelling before the build.
     webview_context_menu: []const u8 = "browser",
+    /// `webview.downloads`: "ask" (default), "downloads_folder" or "deny".
+    webview_downloads: []const u8 = "ask",
+    /// `webview.permissions`: "ask" (default), "allow" or "deny" per kind.
+    webview_permissions: raw_manifest.RawWebViewPermissions = .{},
     /// How a TypeScript core compiles: "external" (the default and only
     /// lane — the external core compiler). The removed transpiled
     /// lane's spelling is refused with a teaching at validation.
@@ -104,6 +108,8 @@ pub const Metadata = struct {
         allocator.free(self.web_engine);
         allocator.free(self.webview_layer);
         allocator.free(self.webview_context_menu);
+        allocator.free(self.webview_downloads);
+        inline for (std.meta.fields(raw_manifest.RawWebViewPermissions)) |field| allocator.free(@field(self.webview_permissions, field.name));
         allocator.free(self.core_compiler);
         allocator.free(self.service_carrier);
         allocator.free(self.cef.dir);
@@ -796,6 +802,8 @@ pub fn validateFileWithEngine(allocator: std.mem.Allocator, io: std.Io, path: []
     const manifest_web_engine = parseWebEngine(metadata.web_engine) catch return .{ .ok = false, .message = "app manifest web engine is invalid" };
     const manifest_webview_layer = parseWebViewLayer(metadata.webview_layer) catch return .{ .ok = false, .message = "app manifest webview_layer is invalid - expected \"auto\", \"include\", or \"exclude\"" };
     if (!isWebViewContextMenu(metadata.webview_context_menu)) return .{ .ok = false, .message = webview_context_menu_message };
+    if (!isWebViewDownloads(metadata.webview_downloads)) return .{ .ok = false, .message = webview_downloads_message };
+    if (webViewPermissionsMessage(metadata.webview_permissions)) |message| return .{ .ok = false, .message = message };
     if (!std.mem.eql(u8, metadata.core_compiler, "external")) {
         if (std.mem.eql(u8, metadata.core_compiler, "transpiler")) {
             return .{ .ok = false, .message = "app manifest core_compiler = \"transpiler\" names the removed TS-to-Zig transpiled lane (v0.7.0 removed it) - TypeScript cores compile through the external core compiler now; delete the setting (or spell it \"external\")" };
@@ -939,6 +947,8 @@ fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
         .web_engine = try allocator.dupe(u8, raw.web_engine),
         .webview_layer = try allocator.dupe(u8, raw.webview_layer),
         .webview_context_menu = try allocator.dupe(u8, raw.webview.context_menu),
+        .webview_downloads = try allocator.dupe(u8, raw.webview.downloads),
+        .webview_permissions = try duplicateWebViewPermissions(allocator, raw.webview.permissions),
         .core_compiler = try allocator.dupe(u8, raw.core_compiler),
         .cef = .{
             .dir = try allocator.dupe(u8, raw.cef.dir),
@@ -2071,6 +2081,40 @@ fn isWebViewContextMenu(value: []const u8) bool {
         if (std.mem.eql(u8, value, name)) return true;
     }
     return false;
+}
+
+pub const webview_downloads_message = "app manifest webview.downloads is invalid - expected \"ask\" (a save dialog, the default), \"downloads_folder\" (saved to Downloads without asking), or \"deny\"";
+
+fn isWebViewDownloads(value: []const u8) bool {
+    inline for (.{ "ask", "downloads_folder", "deny" }) |name| {
+        if (std.mem.eql(u8, value, name)) return true;
+    }
+    return false;
+}
+
+/// The message for the first `webview.permissions` entry that is not
+/// "ask", "allow" or "deny", or null when every entry is one of them.
+fn webViewPermissionsMessage(permissions: raw_manifest.RawWebViewPermissions) ?[]const u8 {
+    inline for (std.meta.fields(raw_manifest.RawWebViewPermissions)) |field| {
+        const value = @field(permissions, field.name);
+        if (!std.mem.eql(u8, value, "ask") and !std.mem.eql(u8, value, "allow") and !std.mem.eql(u8, value, "deny")) {
+            return "app manifest webview.permissions." ++ field.name ++ " is invalid - expected \"ask\" (the user decides, the default), \"allow\", or \"deny\"";
+        }
+    }
+    return null;
+}
+
+fn duplicateWebViewPermissions(allocator: std.mem.Allocator, permissions: raw_manifest.RawWebViewPermissions) !raw_manifest.RawWebViewPermissions {
+    var copy: raw_manifest.RawWebViewPermissions = .{};
+    var done: usize = 0;
+    errdefer inline for (std.meta.fields(raw_manifest.RawWebViewPermissions), 0..) |field, index| {
+        if (index < done) allocator.free(@field(copy, field.name));
+    };
+    inline for (std.meta.fields(raw_manifest.RawWebViewPermissions)) |field| {
+        @field(copy, field.name) = try allocator.dupe(u8, @field(permissions, field.name));
+        done += 1;
+    }
+    return copy;
 }
 
 /// The teaching message every boundary prints for the same
@@ -4548,17 +4592,25 @@ test "the installer object refuses unknown keys and values" {
     }
 }
 
-test "the webview object takes its four settings, and nothing else" {
+test "the webview object takes its settings, and nothing else" {
     const allocator = std.testing.allocator;
     const json = try parseJsonText(allocator,
-        \\{"id":"dev.example.notes","name":"notes","version":"1.2.3","webview":{"browser_shortcuts":false,"context_menu":"edit","zoom":true,"swipe_navigation":true}}
+        \\{"id":"dev.example.notes","name":"notes","version":"1.2.3","webview":{"browser_shortcuts":false,"context_menu":"edit","zoom":true,"swipe_navigation":true,"downloads":"downloads_folder","permissions":{"camera":"allow","clipboard_read":"deny"}}}
     );
     defer json.deinit(allocator);
     try std.testing.expectEqualStrings("edit", json.webview_context_menu);
-    const zon = try parseText(allocator, ".{ .id = \"dev.example.notes\", .name = \"notes\", .version = \"1.2.3\", .webview = .{ .zoom = true } }");
+    try std.testing.expectEqualStrings("downloads_folder", json.webview_downloads);
+    try std.testing.expectEqualStrings("allow", json.webview_permissions.camera);
+    try std.testing.expectEqualStrings("ask", json.webview_permissions.microphone);
+    try std.testing.expectEqualStrings("deny", json.webview_permissions.clipboard_read);
+    const zon = try parseText(allocator, ".{ .id = \"dev.example.notes\", .name = \"notes\", .version = \"1.2.3\", .webview = .{ .zoom = true, .permissions = .{ .geolocation = \"deny\" } } }");
     defer zon.deinit(allocator);
     try std.testing.expectEqualStrings("browser", zon.webview_context_menu);
+    try std.testing.expectEqualStrings("ask", zon.webview_downloads);
+    try std.testing.expectEqualStrings("deny", zon.webview_permissions.geolocation);
+    try std.testing.expectEqualStrings("ask", zon.webview_permissions.notifications);
     try std.testing.expectError(error.UnknownField, parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\",\"webview\":{\"devtools\":true}}"));
+    try std.testing.expectError(error.UnknownField, parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\",\"webview\":{\"permissions\":{\"midi\":\"allow\"}}}"));
     if (parseJsonText(allocator, "{\"id\":\"dev.example.notes\",\"name\":\"notes\",\"version\":\"1.2.3\",\"webview\":{\"zoom\":\"yes\"}}")) |accepted| {
         accepted.deinit(allocator);
         return error.TestExpectedError;
@@ -4582,6 +4634,31 @@ test "file validation refuses an unknown webview context menu" {
     const refused = try validateFile(std.testing.allocator, std.testing.io, root ++ "/app.json");
     try std.testing.expect(!refused.ok);
     try std.testing.expectEqualStrings(webview_context_menu_message, refused.message);
+}
+
+test "file validation refuses unknown webview download and permission answers" {
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-validate-webview-downloads";
+    try cwd.deleteTree(std.testing.io, root);
+    defer cwd.deleteTree(std.testing.io, root) catch {};
+    try cwd.createDirPath(std.testing.io, root);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = root ++ "/app.json", .data =
+        \\{ "id": "com.example.files", "name": "files", "version": "1.2.3", "webview": { "downloads": "deny", "permissions": { "camera": "allow", "microphone": "deny" } } }
+    });
+    const accepted = try validateFile(std.testing.allocator, std.testing.io, root ++ "/app.json");
+    try std.testing.expect(accepted.ok);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = root ++ "/app.json", .data =
+        \\{ "id": "com.example.files", "name": "files", "version": "1.2.3", "webview": { "downloads": "save" } }
+    });
+    const bad_downloads = try validateFile(std.testing.allocator, std.testing.io, root ++ "/app.json");
+    try std.testing.expect(!bad_downloads.ok);
+    try std.testing.expectEqualStrings(webview_downloads_message, bad_downloads.message);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = root ++ "/app.json", .data =
+        \\{ "id": "com.example.files", "name": "files", "version": "1.2.3", "webview": { "permissions": { "geolocation": "prompt" } } }
+    });
+    const bad_permission = try validateFile(std.testing.allocator, std.testing.io, root ++ "/app.json");
+    try std.testing.expect(!bad_permission.ok);
+    try std.testing.expect(std.mem.indexOf(u8, bad_permission.message, "webview.permissions.geolocation") != null);
 }
 
 test "the Windows sign command parses from signing.windows and from the earlier installer key, once" {

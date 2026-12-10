@@ -546,14 +546,28 @@
     "webview": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Which browser behaviors an app's WebViews keep. The defaults are WebView2's own, except page zoom and swipe navigation, which stay off.",
+      "description": "Which browser behaviors an app's WebViews keep. The defaults are WebView2's own, except page zoom and swipe navigation, which stay off, and downloads and permission requests, which ask the user.",
       "properties": {
         "browser_shortcuts": { "type": "boolean", "default": true, "description": "Keep WebView2's browser keys: F5 and Ctrl+R reload, Ctrl+P prints, Ctrl+F finds, Alt+Left goes back. App shortcuts on the same keys still win. Windows only." },
         "context_menu": { "enum": ["browser", "edit", "none"], "default": "browser", "description": "The right-click menu: the WebView's own (browser), editing and copy items only (edit), or none, leaving the page to draw its own. Windows only." },
         "zoom": { "type": "boolean", "default": false, "description": "Let the user zoom pages: Ctrl+Plus/Minus/0 (Command on macOS), Ctrl+wheel on Windows and Linux, pinch on Windows and macOS." },
-        "swipe_navigation": { "type": "boolean", "default": false, "description": "Let a horizontal touchpad or touch swipe go back and forward in the WebView's history." }
+        "swipe_navigation": { "type": "boolean", "default": false, "description": "Let a horizontal touchpad or touch swipe go back and forward in the WebView's history." },
+        "downloads": { "enum": ["ask", "downloads_folder", "deny"], "default": "ask", "description": "What a download a page starts does: a save dialog asks where to save it (ask), it is saved to the Downloads folder without asking, with a numbered name when the name is taken (downloads_folder), or it is cancelled (deny). Each download is reported to the app and to the page's window as the download event. Windows and Linux." },
+        "permissions": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "How a page's permission requests are answered, per kind: ask the user (ask), allow or deny. Requests of other kinds keep the engine's default. Windows and Linux.",
+          "properties": {
+            "camera": { "$ref": "#/$defs/webviewPermission" },
+            "microphone": { "$ref": "#/$defs/webviewPermission" },
+            "geolocation": { "$ref": "#/$defs/webviewPermission" },
+            "notifications": { "$ref": "#/$defs/webviewPermission" },
+            "clipboard_read": { "$ref": "#/$defs/webviewPermission" }
+          }
+        }
       }
     },
+    "webviewPermission": { "enum": ["ask", "allow", "deny"], "default": "ask", "description": "ask: the user decides, in the engine's own prompt where it has one (WebView2), otherwise in one the SDK shows (Linux). allow or deny answer without asking." },
     "signing": {
       "type": "object",
       "additionalProperties": false,

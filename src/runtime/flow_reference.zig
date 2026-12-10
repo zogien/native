@@ -388,6 +388,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 },
                 .update_check_failed => unreachable, // traced before session recording
                 .webview_process_gone => |gone| try self.handleWebViewProcessGone(app, gone),
+                .webview_download => |download| try self.handleWebViewDownload(app, download),
                 .view_focused => |focus| {
                     // Native children (notably embedded webviews) own
                     // their pointer stream, so the host reports the
@@ -592,7 +593,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 .effects_wake => {},
                 .audio => {},
                 .video => {},
-                .files_dropped, .webview_process_gone, .app_reopened => {},
+                .files_dropped, .webview_process_gone, .webview_download, .app_reopened => {},
                 .gpu_surface_frame => {},
                 .gpu_surface_resized => {},
                 .gpu_surface_input => {},

@@ -261,6 +261,12 @@ jobs:
       # zoom and swipe navigation by manifest, with the "browser" and
       # "edit" menus right-clicked through DevTools Protocol input.
       - run: zig build test-windows-webview-features
+      # Page downloads and permission requests by manifest in the same
+      # host, started by clicks sent through DevTools Protocol input: saved
+      # to the download folder with numbered names, denied, or placed by a
+      # (replaced) save dialog, each step reported; notifications denied,
+      # then allowed without the denial kept in the profile.
+      - run: zig build test-windows-webview-downloads
       # Session end against the same host, sent from a second process:
       # logoff and Restart Manager reach a tray-hidden window, run the
       # stop hook once, and unwind a dialog the app has open first.

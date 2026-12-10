@@ -735,6 +735,7 @@ pub const Runtime = struct {
     pub const traceWindowStateLoadFailure = FlowMethods.traceWindowStateLoadFailure;
     pub const tracePlatformEvent = FlowMethods.tracePlatformEvent;
     pub const handleWebViewProcessGone = FlowMethods.handleWebViewProcessGone;
+    pub const handleWebViewDownload = FlowMethods.handleWebViewDownload;
     pub const dispatchPlatformEvent = FlowMethods.dispatchPlatformEvent;
     pub const dispatchEvent = FlowMethods.dispatchEvent;
     pub const recordDispatchError = FlowMethods.recordDispatchError;

@@ -39,6 +39,7 @@ const GtkEventKind = enum(c_int) {
     /// and `notification_activation` the click kind.
     notification_activation = 20,
     webview_process_gone = 21,
+    webview_download = 22,
 };
 
 const GtkEvent = extern struct {
@@ -113,6 +114,14 @@ const GtkEvent = extern struct {
     notification_activation: c_int,
     /// webview_process_gone: the `platform.WebViewProcessGoneReason` value.
     process_gone_reason: c_int,
+    /// webview_download: the download's id, its `platform.WebViewDownloadState`
+    /// value, its URL and its destination (empty until it has one).
+    download_id: u64,
+    download_state: c_int,
+    download_url: [*]const u8,
+    download_url_len: usize,
+    download_path: [*]const u8,
+    download_path_len: usize,
 };
 
 const GtkCallback = *const fn (context: ?*anyopaque, event: *const GtkEvent) callconv(.c) void;
@@ -128,6 +137,7 @@ extern fn native_sdk_gtk_create(app_name: [*]const u8, app_name_len: usize, wind
 extern fn native_sdk_gtk_destroy(host: *GtkHost) void;
 extern fn native_sdk_gtk_set_web_profile(host: *GtkHost, path: [*]const u8, path_len: usize, isolated: c_int) void;
 extern fn native_sdk_gtk_set_webview_features(host: *GtkHost, inspection: c_int, zoom: c_int, swipe_navigation: c_int) void;
+extern fn native_sdk_gtk_set_webview_policies(host: *GtkHost, downloads: c_int, camera: c_int, microphone: c_int, geolocation: c_int, notifications: c_int, clipboard_read: c_int, display_name: [*]const u8, display_name_len: usize) void;
 extern fn native_sdk_gtk_run(host: *GtkHost, callback: GtkCallback, context: ?*anyopaque) void;
 extern fn native_sdk_gtk_stop(host: *GtkHost) void;
 extern fn native_sdk_gtk_wake(host: *GtkHost) void;
@@ -342,6 +352,8 @@ pub const LinuxPlatform = struct {
         }
         // So do the app's WebView settings: inspection, zoom and swipes.
         native_sdk_gtk_set_webview_features(host, if (app_info.webview_inspection) 1 else 0, if (app_info.webview_zoom) 1 else 0, if (app_info.webview_swipe_navigation) 1 else 0);
+        const display_name = app_info.resolvedDisplayName();
+        native_sdk_gtk_set_webview_policies(host, @intFromEnum(app_info.webview_downloads), @intFromEnum(app_info.webview_permissions.camera), @intFromEnum(app_info.webview_permissions.microphone), @intFromEnum(app_info.webview_permissions.geolocation), @intFromEnum(app_info.webview_permissions.notifications), @intFromEnum(app_info.webview_permissions.clipboard_read), display_name.ptr, display_name.len);
         return .{
             .host = host,
             .web_engine = web_engine,
@@ -660,6 +672,14 @@ fn gtkCallback(context: ?*anyopaque, event: *const GtkEvent) callconv(.c) void {
             .process = .content,
             .reason = @enumFromInt(event.process_gone_reason),
             .timestamp_ns = event.timestamp_ns,
+        } }),
+        .webview_download => state.emit(.{ .webview_download = .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .id = event.download_id,
+            .state = @enumFromInt(event.download_state),
+            .url = event.download_url[0..event.download_url_len],
+            .path = event.download_path[0..event.download_path_len],
         } }),
         .shortcut => state.emit(.{ .shortcut = .{
             .id = event.shortcut_id[0..event.shortcut_id_len],
