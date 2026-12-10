@@ -877,6 +877,7 @@ fn zonParseFailureMessage(allocator: std.mem.Allocator, source: []const u8) ?[]c
 
 fn parseFailureMessage(allocator: std.mem.Allocator, path: []const u8, source: []const u8, err: anyerror) []const u8 {
     switch (err) {
+        error.InvalidInfoPlistType => return "info_plist.macos must be a string",
         error.InvalidInfoPlistPath => return "info_plist.macos must be a project-relative path",
         error.WindowsMinimum, error.LinuxMinimum, error.IosMinimum, error.AndroidMinimum => return macos_version.message(@errorCast(err)),
         else => {},
@@ -900,8 +901,7 @@ pub fn parseText(allocator: std.mem.Allocator, source: []const u8) !Metadata {
     defer arena.deinit();
     const scratch = arena.allocator();
     const source_z = try scratch.dupeZ(u8, source);
-    @setEvalBranchQuota(4000);
-    const raw = try std.zon.parse.fromSliceAlloc(RawManifest, scratch, source_z, null, .{});
+    const raw = try raw_manifest.parseZon(scratch, source_z);
     return metadataFromRaw(allocator, raw);
 }
 
@@ -4941,6 +4941,9 @@ test "info_plist.macos accepts a project-relative file in JSON and ZON" {
     try std.testing.expectError(error.ParseZon, parseText(a, zon ++ ".{ .ios=\"a\" }}"));
     try std.testing.expectError(error.UnexpectedToken, parseJsonText(a, json ++ "{\"macos\":true}}"));
     try std.testing.expectError(error.ParseZon, parseText(a, zon ++ ".{ .macos=true }}"));
+    try std.testing.expectError(error.UnexpectedToken, parseJsonText(a, json ++ "{\"macos\":[65]}}"));
+    try std.testing.expectError(error.InvalidInfoPlistType, parseText(a, zon ++ ".{ .macos=.{65} }}"));
+    try std.testing.expectError(error.InvalidInfoPlistType, parseText(a, zon ++ ".{ .macos=null }}"));
     try std.testing.expectError(error.InvalidInfoPlistPath, parseJsonText(a, json ++ "{\"macos\":\"/Info.plist\"}}"));
     try std.testing.expectError(error.InvalidInfoPlistPath, parseText(a, zon ++ ".{ .macos=\"../Info.plist\" }}"));
 }
