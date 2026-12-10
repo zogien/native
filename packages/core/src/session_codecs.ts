@@ -36,6 +36,7 @@ function nscjEventTag(name: string): number {
     case "audio": return 24;
     case "video": return 25;
     case "webview_process_gone": return 30;
+    case "webview_download": return 32;
     case "view_focused": return 26;
     case "tray_command": return 27;
     case "notification_command": return 28;
@@ -72,6 +73,7 @@ function nscjEventName(tag: number): string {
     case 24: return "audio";
     case 25: return "video";
     case 30: return "webview_process_gone";
+    case 32: return "webview_download";
     case 26: return "view_focused";
     case 27: return "tray_command";
     case 28: return "notification_command";
@@ -109,6 +111,7 @@ function nscjSchema(record: number, name: string): NscJournalField[] {
     case "app_activated": return nscjFields([]);
     case "app_deactivated": return nscjFields([]);
     case "app_reopened": return nscjFields([["has_visible_windows", "bool", ""]]);
+    case "webview_download": return nscjFields([["window_id", "u64", ""], ["label", "str", ""], ["id", "u64", ""], ["state", "enum", "WebViewDownloadState"], ["url", "str", ""], ["path", "str", ""]]);
     case "frame_requested": return nscjFields([]);
     case "app_shutdown": return nscjFields([]);
     case "wake": return nscjFields([]);
@@ -128,6 +131,7 @@ function nscjEnumValid(domain: string, value: number): boolean {
   switch (domain) {
     case "WebViewProcess": return value >= 0 && value <= 1;
     case "WebViewProcessGoneReason": return value >= 0 && value <= 5;
+    case "WebViewDownloadState": return value >= 0 && value <= 3;
     case "ColorScheme": return value >= 0 && value <= 1;
     case "AudioEventKind": return value >= 0 && value <= 4;
     case "VideoEventKind": return value >= 0 && value <= 3;

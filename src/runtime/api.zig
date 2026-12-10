@@ -342,6 +342,9 @@ pub const Event = union(enum) {
     /// texture channel platform-side.
     video: platform.VideoEvent,
     webview_process_gone: platform.WebViewProcessGoneEvent,
+    /// One step of a download a page started; the page's own WebView also
+    /// gets it as the `download` window event.
+    webview_download: platform.WebViewDownloadEvent,
     files_dropped: platform.FileDropEvent,
     gpu_surface_frame: GpuSurfaceFrameEvent,
     gpu_surface_resized: GpuSurfaceResizeEvent,
@@ -374,6 +377,7 @@ pub const Event = union(enum) {
             .audio => "audio",
             .video => "video",
             .webview_process_gone => "webview_process_gone",
+            .webview_download => "webview_download",
             .files_dropped => "files_dropped",
             .gpu_surface_frame => "gpu_surface_frame",
             .gpu_surface_resized => "gpu_surface_resized",

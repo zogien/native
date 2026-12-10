@@ -41,7 +41,7 @@ test("all stable event tags map independently of native union order", () => {
     assert.deepEqual(run(request(2, false, new Uint8Array(0), [], name)).body, scalar(BigInt(tag), 1));
     const out = run(request(2, true, scalar(BigInt(tag), 1))); assert.equal(out.status, 0); assert.equal(out.name, name);
   }
-  for (const tag of [0, 32, 127, 255]) assert.equal(run(request(2, true, scalar(BigInt(tag), 1))).status, 1);
+  for (const tag of [0, 33, 127, 255]) assert.equal(run(request(2, true, scalar(BigInt(tag), 1))).status, 1);
 });
 test("reopen retains the original visibility flag", () => {
   for (const visible of [0, 1]) {

@@ -2480,6 +2480,8 @@ fn runnerZig() []const u8 {
     \\            .webview_context_menu = manifestWebViewContextMenu(),
     \\            .webview_zoom = manifestWebViewSetting("zoom", false),
     \\            .webview_swipe_navigation = manifestWebViewSetting("swipe_navigation", false),
+    \\            .webview_downloads = manifestWebViewDownloads(),
+    \\            .webview_permissions = manifestWebViewPermissions(),
     \\            .declares_tray = manifestDeclaresTrayCapability(),
     \\            .dock_visible = manifestDockVisible(),
     \\            .window_title = self.window_title,
@@ -2962,6 +2964,26 @@ fn runnerZig() []const u8 {
     \\    if (comptime !@hasField(@TypeOf(app_manifest.webview), "context_menu")) return .browser;
     \\    return comptime std.meta.stringToEnum(native_sdk.platform.WebViewContextMenu, app_manifest.webview.context_menu) orelse
     \\        @compileError("app manifest webview.context_menu must be \"browser\", \"edit\" or \"none\"");
+    \\}
+    \\
+    \\fn manifestWebViewDownloads() native_sdk.platform.WebViewDownloads {
+    \\    if (comptime !@hasField(@TypeOf(app_manifest), "webview")) return .ask;
+    \\    if (comptime !@hasField(@TypeOf(app_manifest.webview), "downloads")) return .ask;
+    \\    return comptime std.meta.stringToEnum(native_sdk.platform.WebViewDownloads, app_manifest.webview.downloads) orelse
+    \\        @compileError("app manifest webview.downloads must be \"ask\", \"downloads_folder\" or \"deny\"");
+    \\}
+    \\
+    \\fn manifestWebViewPermissions() native_sdk.platform.WebViewPermissions {
+    \\    comptime var permissions: native_sdk.platform.WebViewPermissions = .{};
+    \\    if (comptime !@hasField(@TypeOf(app_manifest), "webview")) return permissions;
+    \\    if (comptime !@hasField(@TypeOf(app_manifest.webview), "permissions")) return permissions;
+    \\    inline for (comptime std.meta.fields(native_sdk.platform.WebViewPermissions)) |field| {
+    \\        if (comptime @hasField(@TypeOf(app_manifest.webview.permissions), field.name)) {
+    \\            @field(permissions, field.name) = comptime std.meta.stringToEnum(native_sdk.platform.WebViewPermissionPolicy, @field(app_manifest.webview.permissions, field.name)) orelse
+    \\                @compileError("app manifest webview.permissions." ++ field.name ++ " must be \"ask\", \"allow\" or \"deny\"");
+    \\        }
+    \\    }
+    \\    return permissions;
     \\}
     \\
     \\fn manifestDeclaresStore() bool {
@@ -4488,6 +4510,8 @@ test "writeDefaultApp emits Vite project files" {
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_context_menu = manifestWebViewContextMenu()") != null);
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_zoom = manifestWebViewSetting(\"zoom\", false)") != null);
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_swipe_navigation = manifestWebViewSetting(\"swipe_navigation\", false)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_downloads = manifestWebViewDownloads()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_permissions = manifestWebViewPermissions()") != null);
     try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "dock_visible = false requires the \\\"tray\\\" capability") != null);
     // The scene-first twin: an app.zon that declares its one window under
     // `.shell.windows` (the default `native init` shape) hits the
