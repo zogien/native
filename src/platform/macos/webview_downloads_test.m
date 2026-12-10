@@ -54,7 +54,7 @@ static id eval(WKWebView *view, NSString *script) {
     __block BOOL done = NO;
     __block id value;
     [view evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
-        if (error) NSLog(@"%@: %@", script, error);
+        if (error) NSLog(@"%@ in %@: %@", script, view.URL, error);
         assert(!error);
         value = result;
         done = YES;
@@ -262,8 +262,14 @@ static void checkDownloads(NativeSdkAppKitHost *host, WKWebView *view) API_AVAIL
     eval(view, @"link('/attachment')");
     expect(6, @"main", attachment, nil, NativeSdkDownloadCancelled);
     eval(view, @"link(location.origin.replace('127.0.0.1','localhost')+'/blocked','blocked.txt')");
-    eval(view, @"link('/empty')");
-    waitFor(@"204", ^BOOL{ return atomic_load(&noContentRequests) == 1; });
+    // macOS 15 WebKit can commit an empty document for a 204 response.
+    // Exercise that main-frame navigation in its own view so the save-panel
+    // cases below still click links on the original HTTP fixture.
+    WKWebView *noContentView = loadView(host, @"no-content");
+    eval(noContentView, @"link('/empty')");
+    waitFor(@"204 navigation to finish", ^BOOL{ return atomic_load(&noContentRequests) == 1 && !noContentView.loading; });
+    assert(host.lastDownloadId == 6 && events.count == 0);
+    assert([host closeWebViewInWindow:1 label:@"no-content"]);
 
     setPolicies(host, 0, 0, 0);
     eval(view, @"link('/attachment')");
