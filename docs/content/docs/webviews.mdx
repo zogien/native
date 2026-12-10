@@ -90,6 +90,16 @@ Some behaviors don't depend on these settings:
   both.
 - On Linux, WebKitGTK's pinch zoom stays on, whatever `zoom` says.
 
+## Page dialogs, file selection, and printing
+
+System WebViews support `alert()`, `confirm()`, `prompt()`, file inputs, and
+`window.print()`. Windows and Linux use their web engine’s built-in dialogs.
+On macOS, the SDK presents native dialogs for both main and child WebViews.
+
+On macOS, the file picker ignores the input’s `accept` attribute.
+`window.print()` returns immediately, while the print panel is open. Calling
+`print()` inside an iframe has no effect.
+
 ## JavaScript API
 
 Enable the built-in WebView helpers from an allowed origin:
