@@ -174,8 +174,12 @@ A fuller manifest for an app that also [embeds web content](/docs/frontend) and 
       <td>Optional code signing. <code>signing.windows.command</code> signs the Windows package's executables before any ZIP, update archive or installer is built (see <a href="/docs/packaging#signing">Signing</a>). <code>installer.sign_command</code> is its earlier spelling and still works.</td>
     </tr>
     <tr>
+      <td><code>info_plist.macos</code></td>
+      <td>Path to an XML property-list dictionary, relative to the manifest directory. macOS packaging merges its top-level entries into the app bundle. See <a href="/docs/packaging#customizing-infoplist">Customizing Info.plist</a>.</td>
+    </tr>
+    <tr>
       <td><code>permissions</code></td>
-      <td>Runtime permissions (see <a href="/docs/security">Security</a>). Audio capture uses <code>microphone</code> and <code>system_audio</code>; macOS packaging emits the matching microphone, audio-capture, and screen-capture usage descriptions only when declared</td>
+      <td>Runtime permissions (see <a href="/docs/security">Security</a>). On macOS, <code>microphone</code> supplies the recording usage description and <code>system_audio</code> supplies the audio- and screen-capture descriptions. Page camera and microphone access each get a default description when their <code>webview.permissions</code> policy is <code>ask</code> or <code>allow</code>.</td>
     </tr>
     <tr>
       <td><code>capabilities</code></td>

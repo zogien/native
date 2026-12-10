@@ -232,6 +232,32 @@ See [Code Signing](/docs/packaging/signing) for signing, notarization, and DMG c
 
 Apps using [native updates](/docs/updates) add `--update-archive` to emit the ZIP consumed by the updater. The updater ZIP contains exactly the packaged `.app`; it is separate from the user-facing DMG.
 
+### Customizing Info.plist
+
+To add a bundle key or provide your own consent text, point `info_plist.macos` at an XML plist relative to the manifest directory.
+
+```json:app.json
+"info_plist": { "macos": "macos/Info.plist" }
+```
+
+```xml:macos/Info.plist
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>NSCameraUsageDescription</key>
+  <string>Use the camera to scan a receipt.</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.productivity</string>
+</dict></plist>
+```
+
+The packager reads the file when it builds the macOS bundle. It appends the root dictionary's entries in file order, including whole nested dictionaries and arrays. A custom camera, microphone, audio-capture or screen-capture description takes precedence over the generated text. A duplicate key, unreadable file or malformed plist stops packaging and identifies the file. Convert a binary plist with `plutil -convert xml1 macos/Info.plist`.
+
+Set bundle identity, names, icon, version, minimum OS, Dock visibility, copyright text, document types and URL types through their manifest fields. An overlay that supplies one of those keys produces an error naming the field to edit. The SDK fixes `CFBundlePackageType` to `APPL`.
+
+With either web engine, the default `ask` policy and the `allow` policy generate a usage description for the corresponding device. For an app named Notes, the camera text is “Notes uses the camera when a page asks for it.” The microphone follows the same pattern. Setting a device to `deny` omits its page description. The native `microphone` permission always supplies its recording-specific description, and `system_audio` supplies both audio- and screen-capture descriptions.
+
+Development executables embed the generated defaults in their Mach-O `__TEXT,__info_plist` section. Package the app to test custom entries and consent text from your file.
+
 ### DMG archives
 
 Add <code>--archive</code> to turn the packaged app into the disk image users download:

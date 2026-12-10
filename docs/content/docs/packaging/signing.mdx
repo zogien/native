@@ -151,4 +151,8 @@ This creates the conventional drag-to-Applications presentation by default: a ge
 
 ## Entitlements
 
-The project includes `assets/native-sdk.entitlements` as a starting point. Customize it for your app's needs (e.g. network access, file system access, camera).
+A Developer ID signature enables the hardened runtime. In a WKWebView capture test on macOS 27.0.1, camera and microphone requests returned `NotAllowedError` before either consent prompt when their device entitlements were absent. With the entitlements present, granting macOS and WebKit consent produced a live track for each device. An ad-hoc build also obtained both tracks after consent.
+
+For identity signing, `native package` adds `com.apple.security.device.camera` when `webview.permissions.camera` is `ask` or `allow`, and `com.apple.security.device.audio-input` under the same microphone policy. Both policies default to `ask`. These entitlements apply to the outer application.
+
+To customize entitlements, pass an XML dictionary with `--entitlements <path>`. The packager uses a temporary copy and preserves every explicit value, including `<false/>` for either device. If you omit the file, the packager generates the applicable device entitlements. The repository includes `assets/native-sdk.entitlements` as a starting point for additional permissions.
