@@ -998,6 +998,7 @@ pub fn build(b: *std.Build) void {
             .{ .file = "widget_focus_test.m", .step = "test-macos-widget-focus", .description = "Verify native accessibility publication preserves keyboard focus without assistive feedback" },
             .{ .file = "scroll_driver_test.m", .step = "test-macos-scroll-drivers", .description = "Verify native scroll resize reports settle after driver reconciliation" },
             .{ .file = "pointer_motion_test.m", .step = "test-macos-pointer-motion", .description = "Verify coalesced native pointer drags preserve geometry deltas" },
+            .{ .file = "webview_page_ui_test.m", .step = "test-macos-webview-page-ui", .description = "Exercise page dialogs, file pickers and printing in system WebViews" },
             .{ .file = "webview_inspection_test.m", .step = "test-macos-webview-inspection", .description = "Verify inspection capability for primary, lazy, secondary and child WebViews" },
             .{ .file = "text_keyboard_test.m", .step = "test-macos-text-keyboard", .description = "Verify native Enter modifiers survive AppKit text interpretation" },
         }) |probe| {
@@ -1005,6 +1006,7 @@ pub fn build(b: *std.Build) void {
             for ([_][]const u8{ "AppKit", "AVFoundation", "ScreenCaptureKit", "MediaToolbox", "CoreMedia", "Accelerate", "Metal", "QuartzCore", "WebKit", "CoreFoundation", "CoreText", "ImageIO", "Security", "UniformTypeIdentifiers" }) |framework| {
                 probe_run.addArgs(&.{ "-framework", framework });
             }
+            if (std.mem.eql(u8, probe.file, "webview_page_ui_test.m")) probe_run.addArgs(&.{ "-framework", "PDFKit" });
             probe_run.addArgs(&.{ "-cflags", "-fobjc-arc", "-fno-sanitize=builtin", "-mmacosx-version-min=11.0" });
             if (b.sysroot) |sysroot| probe_run.addArgs(&.{ "-isysroot", sysroot });
             probe_run.addArg("--");

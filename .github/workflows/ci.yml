@@ -116,6 +116,7 @@ jobs:
       # live-resize check of an animated frame needs AppKit to animate it;
       # each is skipped loudly when the runner's session does not.
       - run: zig build test-macos-window-placement
+      - run: zig build test-macos-webview-page-ui
       - run: zig build test-macos-open-path
       - name: Hand off a second launch to its owning core
         run: python3 tests/single-instance/probe.py
