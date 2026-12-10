@@ -1007,6 +1007,7 @@ pub fn build(b: *std.Build) void {
             .{ .file = "widget_focus_test.m", .step = "test-macos-widget-focus", .description = "Verify native accessibility publication preserves keyboard focus without assistive feedback" },
             .{ .file = "scroll_driver_test.m", .step = "test-macos-scroll-drivers", .description = "Verify native scroll resize reports settle after driver reconciliation" },
             .{ .file = "pointer_motion_test.m", .step = "test-macos-pointer-motion", .description = "Verify coalesced native pointer drags preserve geometry deltas" },
+            .{ .file = "webview_downloads_test.m", .step = "test-macos-webview-downloads", .description = "Exercise WKWebView downloads and media permission policies" },
             .{ .file = "webview_page_ui_test.m", .step = "test-macos-webview-page-ui", .description = "Exercise page dialogs, file pickers and printing in system WebViews" },
             .{ .file = "webview_inspection_test.m", .step = "test-macos-webview-inspection", .description = "Verify inspection capability for primary, lazy, secondary and child WebViews" },
             .{ .file = "text_keyboard_test.m", .step = "test-macos-text-keyboard", .description = "Verify native Enter modifiers survive AppKit text interpretation" },
