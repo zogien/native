@@ -14340,9 +14340,11 @@ static void NativeSdkCancelDialog(NativeSdkDialog *dialog) {
 
 static NSString *NativeSdkPageButtonTitle(NSString *key) {
     NSBundle *bundle = [NSBundle bundleForClass:NSAlert.class];
+#if defined(__MAC_15_4) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_4
     if (@available(macOS 15.4, *)) {
         return [bundle localizedStringForKey:key value:key table:@"Common" localizations:NSLocale.preferredLanguages];
     }
+#endif
     NSString *language = [NSBundle preferredLocalizationsFromArray:bundle.localizations
                                                     forPreferences:NSLocale.preferredLanguages].firstObject;
     NSString *path = [bundle pathForResource:language ofType:@"lproj"];
