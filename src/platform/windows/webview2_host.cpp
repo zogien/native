@@ -184,6 +184,9 @@ enum EventKind {
      * the process_gone_* fields carry the platform.WebViewProcessGoneEvent
      * payload. */
     kWebViewProcessGone = 23,
+    /* One step of a page's download: view_label names the view, and the
+     * download_* fields carry the platform.WebViewDownloadEvent payload. */
+    kWebViewDownload = 24,
 };
 
 /* Wire values shared with platform.WebViewProcess and
@@ -238,6 +241,9 @@ constexpr UINT kDeliverWebViewEventsMessage = WM_APP + 48;
 /* Posted by toast activation (a WinRT pool thread or the COM activator);
  * lparam owns a native_sdk_toast::Activation the loop window consumes. */
 constexpr UINT kToastActivationMessage = WM_APP + 49;
+/* Posted by a download's save-dialog thread when the user answered; the
+ * loop window finishes the waiting downloads (finishDownloadPrompts). */
+constexpr UINT kDownloadPromptMessage = WM_APP + 50;
 constexpr const char *kAssetVirtualOrigin = "https://native-sdk-app.localhost";
 
 constexpr int kViewWebView = 0;
@@ -352,6 +358,14 @@ struct WindowsEvent {
     int process_gone_reason;
     int has_process_code;
     int64_t process_code;
+    /* kWebViewDownload: the download's id, its kWebViewDownload* state,
+     * its URL and its destination (empty until it has one). */
+    uint64_t download_id;
+    int download_state;
+    const char *download_url;
+    size_t download_url_len;
+    const char *download_path;
+    size_t download_path_len;
 };
 
 /* One context-menu entry crossing the C ABI (the same shape the macOS
@@ -977,7 +991,7 @@ struct DeferredWebViewEvent {
      * data folder, and reports the engine lost if the view still held its
      * controller. Both name the view by key and engine generation, so a
      * report about an engine the view has since replaced is dropped. */
-    enum class Kind { Bridge, Focus, Shortcut, OpenExternal, ProcessGone, BrowserReleased };
+    enum class Kind { Bridge, Focus, Shortcut, OpenExternal, ProcessGone, BrowserReleased, Download };
     Kind kind = Kind::Bridge;
     uint64_t window_id = 0;
     std::string view_key;
@@ -997,6 +1011,12 @@ struct DeferredWebViewEvent {
     bool failed_launch = false;
     /* BrowserReleased: the browser process that exited, 0 if unknown. */
     uint32_t browser_pid = 0;
+    /* Download: one step of a download, reported even if the view has
+     * closed since. */
+    uint64_t download_id = 0;
+    int download_state = 0;
+    std::string download_url;
+    std::string download_path;
 };
 
 struct WindowIconPair {
@@ -1010,6 +1030,79 @@ struct WindowIconPair {
 constexpr int kWebViewContextMenuBrowser = 0;
 constexpr int kWebViewContextMenuEdit = 1;
 constexpr int kWebViewContextMenuNone = 2;
+
+/* The manifest's webview.downloads and webview.permissions answers, as
+ * native_sdk_windows_set_webview_policies hands them over (the orders of
+ * WebViewDownloads and WebViewPermissionPolicy). */
+constexpr int kWebViewDownloadsAsk = 0;
+constexpr int kWebViewDownloadsFolder = 1;
+constexpr int kWebViewDownloadsDeny = 2;
+constexpr int kWebViewPermissionAsk = 0;
+constexpr int kWebViewPermissionAllow = 1;
+constexpr int kWebViewPermissionDeny = 2;
+/* Indices into Host::webview_permissions, in WebViewPermissions' order. */
+constexpr size_t kPermissionCamera = 0;
+constexpr size_t kPermissionMicrophone = 1;
+constexpr size_t kPermissionGeolocation = 2;
+constexpr size_t kPermissionNotifications = 3;
+constexpr size_t kPermissionClipboardRead = 4;
+constexpr size_t kPermissionKinds = 5;
+/* Wire values shared with platform.WebViewDownloadState. */
+constexpr int kWebViewDownloadStarted = 0;
+constexpr int kWebViewDownloadCompleted = 1;
+constexpr int kWebViewDownloadFailed = 2;
+constexpr int kWebViewDownloadCancelled = 3;
+
+/* A save dialog asking where one download goes (webview.downloads "ask").
+ * Like an app dialog it runs modally on a thread of its own, owned by the
+ * download's window, so the loop keeps running; the thread holds only this
+ * and its queue, never the Host or a WebView2 object, and the loop thread
+ * finishes the download when the answer is back (finishDownloadPrompts). */
+struct DownloadPrompt {
+    uint64_t id = 0;
+    uint64_t window_id = 0;
+    HWND owner = nullptr;
+    std::wstring folder;
+    std::wstring name;
+    /* Under DownloadPromptQueue::mutex: the dialog's thread while it runs,
+     * and whether the window closed or the host is going away. */
+    DWORD thread_id = 0;
+    bool cancel_requested = false;
+    /* Written by the thread before it queues the prompt; empty when the
+     * user cancelled, the prompt was cancelled, or the dialog failed. */
+    std::wstring chosen;
+};
+
+struct DownloadPromptQueue {
+    std::mutex mutex;
+    std::deque<std::shared_ptr<DownloadPrompt>> finished;
+    /* The wake target, cleared when the host retires its loop window. */
+    HWND loop_window = nullptr;
+};
+
+#if NATIVE_SDK_HAS_WEBVIEW2
+/* A download held by its deferral until its save dialog answers (loop
+ * thread only). */
+struct PendingDownload {
+    std::shared_ptr<DownloadPrompt> prompt;
+    ComPtr<ICoreWebView2DownloadStartingEventArgs> args;
+    ComPtr<ICoreWebView2Deferral> deferral;
+    ComPtr<ICoreWebView2DownloadOperation> operation;
+    uint64_t window_id = 0;
+    std::string label;
+    std::string url;
+};
+
+/* A download writing to its destination, until it completes or stops. */
+struct ActiveDownload {
+    ComPtr<ICoreWebView2DownloadOperation> operation;
+    EventRegistrationToken state_token = {};
+    uint64_t window_id = 0;
+    std::string label;
+    std::string url;
+    std::string path;
+};
+#endif
 
 struct Host {
     bool window_drag_initialization_failed = false;
@@ -1040,6 +1133,22 @@ struct Host {
     int webview_context_menu = kWebViewContextMenuBrowser;
     bool webview_zoom = false;
     bool webview_swipe_navigation = false;
+    /* What a page's download does and how its permission requests are
+     * answered (native_sdk_windows_set_webview_policies): kWebViewDownloads*
+     * and, per kPermission* index, kWebViewPermission*. */
+    int webview_downloads = kWebViewDownloadsAsk;
+    int webview_permissions[kPermissionKinds] = {};
+    /* Downloads by the id the app sees (loop thread only): those whose save
+     * dialog has not answered and those writing to their destination. */
+    uint64_t next_download_id = 1;
+    /* Whether the first WebView has cleared the profile's saved states for
+     * the kinds the manifest answers (resetSavedPermissionStates). */
+    bool permission_states_reset = false;
+    std::shared_ptr<DownloadPromptQueue> download_prompt_queue = std::make_shared<DownloadPromptQueue>();
+#if NATIVE_SDK_HAS_WEBVIEW2
+    std::map<uint64_t, PendingDownload> pending_downloads;
+    std::map<uint64_t, ActiveDownload> active_downloads;
+#endif
     /* The WebView2 user data folder every environment in this host
      * shares, resolved once on first use (webViewUserDataFolder). Empty
      * means WebView2's own default. */
@@ -1142,6 +1251,9 @@ struct Host {
 static std::string webViewKey(uint64_t window_id, const std::string &label);
 static void cancelDialogsForWindow(Host *host, uint64_t window_id);
 static void cancelAllDialogs(Host *host);
+static void endViewDownloads(Host *host, uint64_t window_id, const std::string &label, int state);
+static void cancelAllDownloads(Host *host);
+static void finishDownloadPrompts(Host *host);
 static void gpuSurfaceRefreshFrameWakeTimer(Host *host);
 static void gpuSurfaceDestroyFrameWakeTimer(Host *host);
 
@@ -2339,7 +2451,10 @@ static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
             auto view = host->webviews.find(event.view_key);
             if (view == host->webviews.end() || view->second.engine_generation != event.generation) return;
             if (!event.failed_launch && !holdsWebViewEngine(view->second)) return;
-            if (event.process == kWebViewProcessBrowser) loseChildWebViewEngine(view->second);
+            if (event.process == kWebViewProcessBrowser) {
+                endViewDownloads(host, view->second.window_id, view->second.label, kWebViewDownloadFailed);
+                loseChildWebViewEngine(view->second);
+            }
             if (!host->callback) return;
             WindowsEvent gone = {};
             gone.kind = kWebViewProcessGone;
@@ -2424,7 +2539,38 @@ static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
              * NavigationStarting. */
             ShellExecuteW(nullptr, L"open", event.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return;
+        case DeferredWebViewEvent::Kind::Download: {
+            /* Reported even after its view closed: the download goes on in
+             * the browser process, and the app hears how it ended. */
+            if (!host->callback) return;
+            WindowsEvent download = {};
+            download.kind = kWebViewDownload;
+            download.window_id = event.window_id;
+            download.view_label = event.label.c_str();
+            download.view_label_len = event.label.size();
+            download.download_id = event.download_id;
+            download.download_state = event.download_state;
+            download.download_url = event.download_url.c_str();
+            download.download_url_len = event.download_url.size();
+            download.download_path = event.download_path.c_str();
+            download.download_path_len = event.download_path.size();
+            host->callback(host->callback_context, &download);
+            return;
+        }
     }
+}
+
+/* Queue one step of a download for the app. */
+[[maybe_unused]] static void reportDownload(Host *host, uint64_t id, uint64_t window_id, const std::string &label, int state, const std::string &url, const std::string &path) {
+    DeferredWebViewEvent event;
+    event.kind = DeferredWebViewEvent::Kind::Download;
+    event.window_id = window_id;
+    event.label = label;
+    event.download_id = id;
+    event.download_state = state;
+    event.download_url = url;
+    event.download_path = path;
+    queueWebViewEvent(host, std::move(event));
 }
 
 /* The loop window's kDeliverWebViewEventsMessage. A delivery that starts
@@ -6061,6 +6207,7 @@ static void destroyChildWebViewsForWindow(Host *host, uint64_t window_id) {
     if (!host) return;
     for (auto it = host->webviews.begin(); it != host->webviews.end();) {
         if (it->second.window_id == window_id) {
+            endViewDownloads(host, window_id, it->second.label, kWebViewDownloadCancelled);
 #if NATIVE_SDK_HAS_WEBVIEW2
             if (it->second.controller) it->second.controller->Close();
 #endif
@@ -6138,6 +6285,18 @@ template <> struct WebView2HandlerIid<ICoreWebView2BrowserProcessExitedEventHand
 };
 template <> struct WebView2HandlerIid<ICoreWebView2ContextMenuRequestedEventHandler> {
     static const GUID &value() { return IID_ICoreWebView2ContextMenuRequestedEventHandler; }
+};
+template <> struct WebView2HandlerIid<ICoreWebView2PermissionRequestedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2PermissionRequestedEventHandler; }
+};
+template <> struct WebView2HandlerIid<ICoreWebView2DownloadStartingEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2DownloadStartingEventHandler; }
+};
+template <> struct WebView2HandlerIid<ICoreWebView2StateChangedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2StateChangedEventHandler; }
+};
+template <> struct WebView2HandlerIid<ICoreWebView2GetNonDefaultPermissionSettingsCompletedHandler> {
+    static const GUID &value() { return IID_ICoreWebView2GetNonDefaultPermissionSettingsCompletedHandler; }
 };
 
 /* Every handler interface above declares a two-argument Invoke; this
@@ -6218,6 +6377,334 @@ static void applyAppWebViewSettings(const Host *host, ICoreWebView2 *webview) {
     ComPtr<ICoreWebView2Settings6> swipe;
     if (SUCCEEDED(settings->QueryInterface(IID_ICoreWebView2Settings6, reinterpret_cast<void **>(swipe.GetAddressOf()))) && swipe)
         swipe->put_IsSwipeNavigationEnabled(host->webview_swipe_navigation ? TRUE : FALSE);
+}
+
+/* The manifest's answer for one WebView2 permission kind, or ask for the
+ * kinds it does not cover, which keeps WebView2's default for them. */
+static int webViewPermissionPolicy(const Host *host, COREWEBVIEW2_PERMISSION_KIND kind) {
+    switch (kind) {
+        case COREWEBVIEW2_PERMISSION_KIND_CAMERA: return host->webview_permissions[kPermissionCamera];
+        case COREWEBVIEW2_PERMISSION_KIND_MICROPHONE: return host->webview_permissions[kPermissionMicrophone];
+        case COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION: return host->webview_permissions[kPermissionGeolocation];
+        case COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS: return host->webview_permissions[kPermissionNotifications];
+        case COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ: return host->webview_permissions[kPermissionClipboardRead];
+        default: return kWebViewPermissionAsk;
+    }
+}
+
+/* A page's permission request. "ask" leaves the state at its default, so
+ * WebView2 shows its own prompt; "allow" and "deny" answer at once and are
+ * not saved in the profile, so a later manifest change takes effect. */
+static void answerPermissionRequest(const Host *host, ICoreWebView2PermissionRequestedEventArgs *args) {
+    COREWEBVIEW2_PERMISSION_KIND kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+    if (FAILED(args->get_PermissionKind(&kind))) return;
+    const int policy = webViewPermissionPolicy(host, kind);
+    if (policy != kWebViewPermissionAllow && policy != kWebViewPermissionDeny) return;
+    ComPtr<ICoreWebView2PermissionRequestedEventArgs3> saved;
+    if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2PermissionRequestedEventArgs3, reinterpret_cast<void **>(saved.GetAddressOf()))) && saved)
+        saved->put_SavesInProfile(FALSE);
+    args->put_State(policy == kWebViewPermissionAllow ? COREWEBVIEW2_PERMISSION_STATE_ALLOW : COREWEBVIEW2_PERMISSION_STATE_DENY);
+}
+
+/* SetPermissionState's completion: nothing to do with the result. It is a
+ * one-argument handler, which Callback above does not make. */
+class PermissionStateSet final : public ICoreWebView2SetPermissionStateCompletedHandler {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override {
+        if (!object) return E_POINTER;
+        if (IsEqualIID(riid, IID_ICoreWebView2SetPermissionStateCompletedHandler) || IsEqualIID(riid, IID_IUnknown)) {
+            *object = static_cast<ICoreWebView2SetPermissionStateCompletedHandler *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *object = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG refs = --refs_;
+        if (refs == 0) delete this;
+        return refs;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT) override { return S_OK; }
+
+private:
+    std::atomic<ULONG> refs_{1};
+};
+
+/* Once per host, at its first WebView: forget the states the profile saved
+ * for the kinds the manifest answers itself ("allow" or "deny"), such as a
+ * user's answer to WebView2's prompt from when the manifest still asked.
+ * With a saved state WebView2 may stop raising PermissionRequested for that
+ * site, and the manifest's answer would never be given. */
+static void resetSavedPermissionStates(Host *host, ICoreWebView2 *webview) {
+    if (host->permission_states_reset) return;
+    host->permission_states_reset = true;
+    bool answers = false;
+    for (int policy : host->webview_permissions) answers = answers || policy == kWebViewPermissionAllow || policy == kWebViewPermissionDeny;
+    if (!answers) return;
+    ComPtr<ICoreWebView2_13> with_profile;
+    ComPtr<ICoreWebView2Profile> profile;
+    ComPtr<ICoreWebView2Profile4> permissions;
+    if (FAILED(webview->QueryInterface(IID_ICoreWebView2_13, reinterpret_cast<void **>(with_profile.GetAddressOf()))) || !with_profile) return;
+    if (FAILED(with_profile->get_Profile(&profile)) || !profile) return;
+    if (FAILED(profile->QueryInterface(IID_ICoreWebView2Profile4, reinterpret_cast<void **>(permissions.GetAddressOf()))) || !permissions) return;
+    std::weak_ptr<HostLifetime> lifetime = host->lifetime;
+    permissions->GetNonDefaultPermissionSettings(Callback<ICoreWebView2GetNonDefaultPermissionSettingsCompletedHandler>(
+        [host, lifetime, permissions](HRESULT result, ICoreWebView2PermissionSettingCollectionView *settings) -> HRESULT {
+            auto token = lifetime.lock();
+            if (!token || !token->alive || FAILED(result) || !settings) return S_OK;
+            UINT32 count = 0;
+            if (FAILED(settings->get_Count(&count))) return S_OK;
+            for (UINT32 index = 0; index < count; ++index) {
+                ComPtr<ICoreWebView2PermissionSetting> setting;
+                if (FAILED(settings->GetValueAtIndex(index, &setting)) || !setting) continue;
+                COREWEBVIEW2_PERMISSION_KIND kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                if (FAILED(setting->get_PermissionKind(&kind))) continue;
+                const int policy = webViewPermissionPolicy(host, kind);
+                if (policy != kWebViewPermissionAllow && policy != kWebViewPermissionDeny) continue;
+                LPWSTR origin = nullptr;
+                if (FAILED(setting->get_PermissionOrigin(&origin)) || !origin) continue;
+                ComPtr<ICoreWebView2SetPermissionStateCompletedHandler> done;
+                done.Attach(new PermissionStateSet());
+                permissions->SetPermissionState(kind, origin, COREWEBVIEW2_PERMISSION_STATE_DEFAULT, done.Get());
+                CoTaskMemFree(origin);
+            }
+            return S_OK;
+        }).Get());
+}
+
+/* A download's URL as the app sees it: a data: URL without its payload,
+ * which can be megabytes long. */
+static std::string downloadReportUrl(const std::wstring &uri) {
+    if (uri.compare(0, 5, L"data:") == 0) {
+        const size_t comma = uri.find(L',');
+        if (comma != std::wstring::npos) return narrow(uri.substr(0, comma));
+    }
+    return narrow(uri);
+}
+
+/* path itself when no file has that name, else the first free
+ * "name (n).ext" beside it, as browsers number a download. */
+static std::wstring uniqueDownloadPath(const std::wstring &path) {
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return path;
+    const size_t slash = path.find_last_of(L"\\/");
+    const size_t name_start = slash == std::wstring::npos ? 0 : slash + 1;
+    size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos || dot <= name_start) dot = path.size();
+    const std::wstring stem = path.substr(0, dot);
+    const std::wstring extension = path.substr(dot);
+    for (int number = 1; number < 10000; ++number) {
+        std::wstring candidate = stem + L" (" + std::to_wstring(number) + L")" + extension;
+        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) return candidate;
+    }
+    return path;
+}
+
+/* Follow a download that has its destination until it completes or
+ * stops, reporting started now and how it ended later. */
+static void trackDownload(Host *host, uint64_t id, ComPtr<ICoreWebView2DownloadOperation> operation, uint64_t window_id, const std::string &label, const std::string &url, const std::string &path) {
+    reportDownload(host, id, window_id, label, kWebViewDownloadStarted, url, path);
+    ActiveDownload active;
+    active.operation = operation;
+    active.window_id = window_id;
+    active.label = label;
+    active.url = url;
+    active.path = path;
+    std::weak_ptr<HostLifetime> lifetime = host->lifetime;
+    operation->add_StateChanged(Callback<ICoreWebView2StateChangedEventHandler>(
+        [host, id, lifetime](ICoreWebView2DownloadOperation *changed, IUnknown *) -> HRESULT {
+            auto token = lifetime.lock();
+            if (!token || !token->alive || !changed) return S_OK;
+            WebViewCallbackScope scope(host);
+            COREWEBVIEW2_DOWNLOAD_STATE state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+            if (FAILED(changed->get_State(&state)) || state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS) return S_OK;
+            auto found = host->active_downloads.find(id);
+            if (found == host->active_downloads.end()) return S_OK;
+            int ended = kWebViewDownloadCompleted;
+            if (state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) {
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+                changed->get_InterruptReason(&reason);
+                ended = reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN
+                    ? kWebViewDownloadCancelled
+                    : kWebViewDownloadFailed;
+            }
+            reportDownload(host, id, found->second.window_id, found->second.label, ended, found->second.url, found->second.path);
+            changed->remove_StateChanged(found->second.state_token);
+            host->active_downloads.erase(found);
+            return S_OK;
+        }).Get(), &active.state_token);
+    host->active_downloads[id] = std::move(active);
+}
+
+/* The save dialog of one download's thread: the default folder and name,
+ * and Windows' own overwrite prompt. */
+static void showDownloadSaveDialog(DownloadPrompt &prompt) {
+    IFileSaveDialog *dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) || !dialog) return;
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options))) dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT);
+    IShellItem *folder = nullptr;
+    if (!prompt.folder.empty() && SUCCEEDED(SHCreateItemFromParsingName(prompt.folder.c_str(), nullptr, IID_PPV_ARGS(&folder))) && folder) {
+        dialog->SetFolder(folder);
+        folder->Release();
+    }
+    if (!prompt.name.empty()) dialog->SetFileName(prompt.name.c_str());
+    if (SUCCEEDED(dialog->Show(prompt.owner))) {
+        IShellItem *item = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item)) && item) {
+            PWSTR chosen = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &chosen)) && chosen) {
+                prompt.chosen = chosen;
+                CoTaskMemFree(chosen);
+            }
+            item->Release();
+        }
+    }
+    dialog->Release();
+}
+
+/* The prompt a download prompt's thread is running, for
+ * downloadPromptCreateHook. */
+thread_local DownloadPrompt *t_download_prompt = nullptr;
+thread_local DownloadPromptQueue *t_download_prompt_queue = nullptr;
+
+/* A download prompt thread's WH_CALLWNDPROC hook, as dialogCreateHook is
+ * for app dialogs: a prompt cancelled before its window existed closes as
+ * soon as that window is set up. A cancel after this point finds the
+ * window (cancelDownloadPrompt). */
+static LRESULT CALLBACK downloadPromptCreateHook(int code, WPARAM wparam, LPARAM lparam) {
+    if (code == HC_ACTION && t_download_prompt && t_download_prompt_queue) {
+        const CWPSTRUCT *sent = reinterpret_cast<const CWPSTRUCT *>(lparam);
+        if (sent->message == WM_INITDIALOG && (GetWindowLongPtrW(sent->hwnd, GWL_STYLE) & WS_CHILD) == 0) {
+            std::lock_guard<std::mutex> lock(t_download_prompt_queue->mutex);
+            if (t_download_prompt->cancel_requested) PostMessageW(sent->hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+/* The dialog a download prompt's thread runs; a test replaces it to
+ * answer without showing one. */
+using DownloadSaveDialogFn = void (*)(DownloadPrompt &);
+DownloadSaveDialogFn g_download_save_dialog = showDownloadSaveDialog;
+
+/* A download prompt's thread: a single-threaded apartment of its own,
+ * running the dialog modally, then queueing the answer and waking the
+ * loop. A prompt cancelled before it starts never shows. */
+static void runDownloadPromptThread(std::shared_ptr<DownloadPromptQueue> queue, std::shared_ptr<DownloadPrompt> prompt) {
+    bool cancel_requested = false;
+    {
+        std::lock_guard<std::mutex> lock(queue->mutex);
+        prompt->thread_id = GetCurrentThreadId();
+        cancel_requested = prompt->cancel_requested;
+    }
+    if (!cancel_requested) {
+        bool uninitialize = false;
+        if (initializeCom(&uninitialize)) {
+            t_download_prompt = prompt.get();
+            t_download_prompt_queue = queue.get();
+            HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, downloadPromptCreateHook, nullptr, GetCurrentThreadId());
+            g_download_save_dialog(*prompt);
+            if (hook) UnhookWindowsHookEx(hook);
+            t_download_prompt = nullptr;
+            t_download_prompt_queue = nullptr;
+            finishCom(uninitialize);
+        }
+    }
+    std::lock_guard<std::mutex> lock(queue->mutex);
+    if (prompt->cancel_requested) prompt->chosen.clear();
+    prompt->thread_id = 0;
+    queue->finished.push_back(prompt);
+    if (queue->loop_window) PostMessageW(queue->loop_window, kDownloadPromptMessage, 0, 0);
+}
+
+/* A page started a download. Every mode hides WebView2's own download UI:
+ * the destination comes from the manifest's webview.downloads, and the app
+ * hears each step of the download (reportDownload). */
+static void startDownload(Host *host, const std::string &key, ICoreWebView2DownloadStartingEventArgs *args) {
+    auto view = host->webviews.find(key);
+    if (view == host->webviews.end()) return;
+    const uint64_t window_id = view->second.window_id;
+    const std::string label = view->second.label;
+    ComPtr<ICoreWebView2DownloadOperation> operation;
+    if (FAILED(args->get_DownloadOperation(&operation)) || !operation) return;
+    std::string url;
+    LPWSTR uri = nullptr;
+    if (SUCCEEDED(operation->get_Uri(&uri)) && uri) {
+        url = downloadReportUrl(uri);
+        CoTaskMemFree(uri);
+    }
+    std::wstring suggested;
+    LPWSTR result_path = nullptr;
+    if (SUCCEEDED(args->get_ResultFilePath(&result_path)) && result_path) {
+        suggested = result_path;
+        CoTaskMemFree(result_path);
+    }
+    const uint64_t id = host->next_download_id++;
+    args->put_Handled(TRUE);
+    if (host->webview_downloads == kWebViewDownloadsDeny || suggested.empty()) {
+        args->put_Cancel(TRUE);
+        reportDownload(host, id, window_id, label, kWebViewDownloadCancelled, url, std::string());
+        return;
+    }
+    if (host->webview_downloads == kWebViewDownloadsFolder) {
+        const std::wstring path = uniqueDownloadPath(suggested);
+        if (FAILED(args->put_ResultFilePath(path.c_str()))) {
+            args->put_Cancel(TRUE);
+            reportDownload(host, id, window_id, label, kWebViewDownloadFailed, url, std::string());
+            return;
+        }
+        trackDownload(host, id, operation, window_id, label, url, narrow(path));
+        return;
+    }
+    PendingDownload pending;
+    if (FAILED(args->GetDeferral(&pending.deferral)) || !pending.deferral) {
+        args->put_Cancel(TRUE);
+        reportDownload(host, id, window_id, label, kWebViewDownloadFailed, url, std::string());
+        return;
+    }
+    auto prompt = std::make_shared<DownloadPrompt>();
+    prompt->id = id;
+    prompt->window_id = window_id;
+    auto window = host->windows.find(window_id);
+    prompt->owner = window != host->windows.end() ? window->second.hwnd : nullptr;
+    const size_t slash = suggested.find_last_of(L"\\/");
+    prompt->folder = slash == std::wstring::npos ? std::wstring() : suggested.substr(0, slash);
+    prompt->name = slash == std::wstring::npos ? suggested : suggested.substr(slash + 1);
+    pending.prompt = prompt;
+    pending.args = args;
+    pending.operation = operation;
+    pending.window_id = window_id;
+    pending.label = label;
+    pending.url = url;
+    host->pending_downloads[id] = std::move(pending);
+    std::thread(runDownloadPromptThread, host->download_prompt_queue, prompt).detach();
+}
+
+/* Register the download and permission handlers of one WebView. */
+static void installDownloadAndPermissionHandlers(Host *host, const std::string &key, std::weak_ptr<HostLifetime> lifetime, ICoreWebView2 *webview) {
+    resetSavedPermissionStates(host, webview);
+    EventRegistrationToken permission_token = {};
+    webview->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>(
+        [host, lifetime](ICoreWebView2 *, ICoreWebView2PermissionRequestedEventArgs *args) -> HRESULT {
+            auto token = lifetime.lock();
+            if (!token || !token->alive || !args) return S_OK;
+            WebViewCallbackScope scope(host);
+            answerPermissionRequest(host, args);
+            return S_OK;
+        }).Get(), &permission_token);
+    ComPtr<ICoreWebView2_4> downloads;
+    if (FAILED(webview->QueryInterface(IID_ICoreWebView2_4, reinterpret_cast<void **>(downloads.GetAddressOf()))) || !downloads) return;
+    EventRegistrationToken download_token = {};
+    downloads->add_DownloadStarting(Callback<ICoreWebView2DownloadStartingEventHandler>(
+        [host, key, lifetime](ICoreWebView2 *, ICoreWebView2DownloadStartingEventArgs *args) -> HRESULT {
+            auto token = lifetime.lock();
+            if (!token || !token->alive || !args) return S_OK;
+            WebViewCallbackScope scope(host);
+            startDownload(host, key, args);
+            return S_OK;
+        }).Get(), &download_token);
 }
 
 /* The browser items of WebView2's default context menus, by
@@ -6885,6 +7372,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                         }).Get(), &focus_token);
                     if (found->second.webview) {
                         applyAppWebViewSettings(host, found->second.webview.Get());
+                        installDownloadAndPermissionHandlers(host, key, lifetime, found->second.webview.Get());
                         ComPtr<ICoreWebView2_11> menus;
                         if (host->webview_context_menu == kWebViewContextMenuEdit &&
                             SUCCEEDED(found->second.webview->QueryInterface(IID_ICoreWebView2_11, reinterpret_cast<void **>(menus.GetAddressOf()))) && menus) {
@@ -7165,6 +7653,7 @@ static void loadOrRelaunchChildWebView(Host *host, const std::string &key) {
          * on serving other views, and no report ever comes, so the
          * replacement starts now and joins that browser. */
         if (webViewExitQueued(host, key, webview.engine_generation)) return;
+        endViewDownloads(host, webview.window_id, webview.label, kWebViewDownloadFailed);
         loseChildWebViewEngine(webview);
         webview.browser_released = true;
         relaunchChildWebView(host, key);
@@ -7442,6 +7931,9 @@ static LRESULT CALLBACK loopWindowProc(HWND hwnd, UINT message, WPARAM wparam, L
             return 0;
         case kDeliverWebViewEventsMessage:
             if (host) deliverWebViewEvents(host);
+            return 0;
+        case kDownloadPromptMessage:
+            if (host) finishDownloadPrompts(host);
             return 0;
         case WM_TIMER:
             if (host && handleAppTimerMessage(host, wparam)) return 0;
@@ -8828,6 +9320,107 @@ static void cancelAllDialogs(Host *host) {
     host->dialog_queue->finished.clear();
 }
 
+/* Close one download's save dialog; its thread then reports no answer. */
+[[maybe_unused]] static void cancelDownloadPrompt(Host *host, DownloadPrompt &prompt) {
+    DWORD thread_id = 0;
+    {
+        std::lock_guard<std::mutex> lock(host->download_prompt_queue->mutex);
+        prompt.cancel_requested = true;
+        thread_id = prompt.thread_id;
+    }
+    if (thread_id != 0) EnumThreadWindows(thread_id, closeDialogWindow, 0);
+}
+
+/* A view's engine is going away: the view or its window closed (state
+ * cancelled), or the browser process that served it exited (failed).
+ * WebView2 raises nothing more for its downloads, so they end here, on the
+ * loop thread and before the controller closes: a save dialog still open
+ * closes and its download, which never had a destination, is cancelled; a
+ * download writing its file is cancelled with the view, or failed with its
+ * browser. */
+static void endViewDownloads(Host *host, uint64_t window_id, const std::string &label, int state) {
+#if NATIVE_SDK_HAS_WEBVIEW2
+    for (auto it = host->pending_downloads.begin(); it != host->pending_downloads.end();) {
+        PendingDownload &pending = it->second;
+        if (pending.window_id != window_id || pending.label != label) {
+            ++it;
+            continue;
+        }
+        cancelDownloadPrompt(host, *pending.prompt);
+        pending.args->put_Cancel(TRUE);
+        pending.deferral->Complete();
+        reportDownload(host, it->first, window_id, label, kWebViewDownloadCancelled, pending.url, std::string());
+        it = host->pending_downloads.erase(it);
+    }
+    for (auto it = host->active_downloads.begin(); it != host->active_downloads.end();) {
+        ActiveDownload &active = it->second;
+        if (active.window_id != window_id || active.label != label) {
+            ++it;
+            continue;
+        }
+        active.operation->remove_StateChanged(active.state_token);
+        if (state == kWebViewDownloadCancelled) active.operation->Cancel();
+        reportDownload(host, it->first, window_id, label, state, active.url, active.path);
+        it = host->active_downloads.erase(it);
+    }
+#else
+    (void)host;
+    (void)window_id;
+    (void)label;
+    (void)state;
+#endif
+}
+
+/* The loop window's kDownloadPromptMessage: each download whose save
+ * dialog answered takes the chosen file, or is cancelled. */
+static void finishDownloadPrompts(Host *host) {
+#if NATIVE_SDK_HAS_WEBVIEW2
+    for (;;) {
+        std::shared_ptr<DownloadPrompt> prompt;
+        {
+            std::lock_guard<std::mutex> lock(host->download_prompt_queue->mutex);
+            if (host->download_prompt_queue->finished.empty()) return;
+            prompt = host->download_prompt_queue->finished.front();
+            host->download_prompt_queue->finished.pop_front();
+        }
+        auto found = host->pending_downloads.find(prompt->id);
+        if (found == host->pending_downloads.end()) continue;
+        PendingDownload pending = std::move(found->second);
+        host->pending_downloads.erase(found);
+        if (!prompt->chosen.empty() && SUCCEEDED(pending.args->put_ResultFilePath(prompt->chosen.c_str()))) {
+            trackDownload(host, prompt->id, pending.operation, pending.window_id, pending.label, pending.url, narrow(prompt->chosen));
+        } else {
+            pending.args->put_Cancel(TRUE);
+            reportDownload(host, prompt->id, pending.window_id, pending.label, kWebViewDownloadCancelled, pending.url, std::string());
+        }
+        pending.deferral->Complete();
+    }
+#else
+    (void)host;
+#endif
+}
+
+/* Host teardown: save dialogs close and their downloads are cancelled
+ * here, since no loop will finish them; the WebView2 objects are released
+ * on this thread, before the controllers close. */
+static void cancelAllDownloads(Host *host) {
+    {
+        std::lock_guard<std::mutex> lock(host->download_prompt_queue->mutex);
+        host->download_prompt_queue->loop_window = nullptr;
+        host->download_prompt_queue->finished.clear();
+    }
+#if NATIVE_SDK_HAS_WEBVIEW2
+    for (auto &entry : host->pending_downloads) {
+        cancelDownloadPrompt(host, *entry.second.prompt);
+        entry.second.args->put_Cancel(TRUE);
+        entry.second.deferral->Complete();
+    }
+    host->pending_downloads.clear();
+    for (auto &entry : host->active_downloads) entry.second.operation->remove_StateChanged(entry.second.state_token);
+    host->active_downloads.clear();
+#endif
+}
+
 } // namespace
 
 extern "C" {
@@ -8869,6 +9462,10 @@ Host *native_sdk_windows_create(const char *app_name, size_t app_name_len, const
     {
         std::lock_guard<std::mutex> lock(host->dialog_queue->mutex);
         host->dialog_queue->loop_window = loop_window;
+    }
+    {
+        std::lock_guard<std::mutex> lock(host->download_prompt_queue->mutex);
+        host->download_prompt_queue->loop_window = loop_window;
     }
     /* Delivered on this thread's loop (setAppActive). */
     g_activation_host = host;
@@ -8937,6 +9534,19 @@ void native_sdk_windows_set_webview_features(Host *host, int inspection, int bro
     host->webview_swipe_navigation = swipe_navigation != 0;
 }
 
+/* The manifest's webview.downloads and webview.permissions, handed over
+ * with the features: downloads 0 ask, 1 downloads_folder, 2 deny; each
+ * permission 0 ask, 1 allow, 2 deny. An unknown value asks. */
+void native_sdk_windows_set_webview_policies(Host *host, int downloads, int camera, int microphone, int geolocation, int notifications, int clipboard_read) {
+    if (!host) return;
+    host->webview_downloads = downloads == kWebViewDownloadsFolder || downloads == kWebViewDownloadsDeny ? downloads : kWebViewDownloadsAsk;
+    const int permissions[kPermissionKinds] = { camera, microphone, geolocation, notifications, clipboard_read };
+    for (size_t index = 0; index < kPermissionKinds; ++index) {
+        const int value = permissions[index];
+        host->webview_permissions[index] = value == kWebViewPermissionAllow || value == kWebViewPermissionDeny ? value : kWebViewPermissionAsk;
+    }
+}
+
 void native_sdk_windows_destroy(Host *host) {
     if (!host) return;
     audioCaptureStopAll(host);
@@ -8948,6 +9558,7 @@ void native_sdk_windows_destroy(Host *host) {
     /* Dialog threads outlive the host: close their dialogs and let them
      * finish on their own; their results have nowhere to go. */
     cancelAllDialogs(host);
+    cancelAllDownloads(host);
     /* DestroyWindow below dispatches WM_DESTROY/WM_ACTIVATEAPP
      * synchronously through windowProc; the run loop's handler state is
      * already gone by the time destroy is called, so those teardown
@@ -10879,6 +11490,7 @@ int native_sdk_windows_close_webview(Host *host, uint64_t window_id, const char 
     if (label_string == "main") return 0;
     auto found = host->webviews.find(webViewKey(window_id, label_string));
     if (found == host->webviews.end()) return 0;
+    endViewDownloads(host, window_id, label_string, kWebViewDownloadCancelled);
 #if NATIVE_SDK_HAS_WEBVIEW2
     if (found->second.controller) found->second.controller->Close();
 #endif

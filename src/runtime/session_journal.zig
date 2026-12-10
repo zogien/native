@@ -110,6 +110,7 @@ const EventTag = enum(u8) {
     widget_context_menu_action = 29,
     webview_process_gone = 30,
     app_reopened = 31,
+    webview_download = 32,
 };
 
 /// File magic: first eight bytes of every session journal.
@@ -221,6 +222,7 @@ fn formatLayoutDescription(comptime epoch: u32) []const u8 {
             "window_frame_changed=" ++ layout_fingerprint.describe(platform.WindowState) ++ "\n" ++
             "window_focused=" ++ layout_fingerprint.describe(platform.WindowId) ++ "\n" ++
             "webview_process_gone=" ++ layout_fingerprint.describe(platform.WebViewProcessGoneEvent) ++ "\n" ++
+            "webview_download=" ++ layout_fingerprint.describe(platform.WebViewDownloadEvent) ++ "\n" ++
             "view_focused=" ++ layout_fingerprint.describe(platform.ViewFocusEvent) ++ "\n" ++
             "bridge_message=" ++ layout_fingerprint.describe(platform.BridgeMessage) ++ "\n" ++
             "tray_action=" ++ layout_fingerprint.describe(platform.TrayItemId) ++ "\n" ++
@@ -669,6 +671,16 @@ fn roundTripEvent(event: platform.Event) !platform.Event {
 }
 
 test "event codec round-trips every payload variant" {
+    for ([_]platform.WebViewDownloadState{ .started, .completed, .failed, .cancelled }) |state| {
+        const path = if (state == .cancelled) "" else "C:/Users/a/Downloads/a.zip";
+        const decoded = try roundTripEvent(.{ .webview_download = .{ .window_id = 3, .label = "files", .id = 7, .state = state, .url = "https://example.com/a.zip", .path = path } });
+        try testing.expectEqual(@as(u64, 3), decoded.webview_download.window_id);
+        try testing.expectEqualStrings("files", decoded.webview_download.label);
+        try testing.expectEqual(@as(u64, 7), decoded.webview_download.id);
+        try testing.expectEqual(state, decoded.webview_download.state);
+        try testing.expectEqualStrings("https://example.com/a.zip", decoded.webview_download.url);
+        try testing.expectEqualStrings(path, decoded.webview_download.path);
+    }
     for ([_]bool{ false, true }) |visible| {
         const decoded = try roundTripEvent(.{ .app_reopened = .{ .has_visible_windows = visible } });
         try testing.expectEqual(visible, decoded.app_reopened.has_visible_windows);

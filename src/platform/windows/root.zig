@@ -49,6 +49,7 @@ const WindowsEventKind = enum(c_int) {
     /// `notification_activation` the click kind.
     notification_activation = 22,
     webview_process_gone = 23,
+    webview_download = 24,
 };
 
 const WindowsEvent = extern struct {
@@ -144,6 +145,14 @@ const WindowsEvent = extern struct {
     process_gone_reason: c_int,
     has_process_code: c_int,
     process_code: i64,
+    /// webview_download: the download's id, its `platform.WebViewDownloadState`
+    /// value, its URL and its destination (empty until it has one).
+    download_id: u64,
+    download_state: c_int,
+    download_url: [*]const u8,
+    download_url_len: usize,
+    download_path: [*]const u8,
+    download_path_len: usize,
 };
 
 const WindowsCallback = *const fn (context: ?*anyopaque, event: *const WindowsEvent) callconv(.c) void;
@@ -159,6 +168,7 @@ extern fn native_sdk_windows_create(app_name: [*]const u8, app_name_len: usize, 
 extern fn native_sdk_windows_destroy(host: *WindowsHost) void;
 extern fn native_sdk_windows_set_web_profile(host: *WindowsHost, path: [*]const u8, path_len: usize, isolated: c_int) void;
 extern fn native_sdk_windows_set_webview_features(host: *WindowsHost, inspection: c_int, browser_shortcuts: c_int, context_menu: c_int, zoom: c_int, swipe_navigation: c_int) void;
+extern fn native_sdk_windows_set_webview_policies(host: *WindowsHost, downloads: c_int, camera: c_int, microphone: c_int, geolocation: c_int, notifications: c_int, clipboard_read: c_int) void;
 extern fn native_sdk_windows_run(host: *WindowsHost, callback: WindowsCallback, context: ?*anyopaque) void;
 extern fn native_sdk_windows_stop(host: *WindowsHost) void;
 extern fn native_sdk_windows_wake(host: *WindowsHost) c_int;
@@ -406,6 +416,7 @@ pub const WindowsPlatform = struct {
         // So do the app's WebView settings, applied to each WebView before
         // its first navigation.
         native_sdk_windows_set_webview_features(host, if (app_info.webview_inspection) 1 else 0, if (app_info.webview_browser_shortcuts) 1 else 0, @intFromEnum(app_info.webview_context_menu), if (app_info.webview_zoom) 1 else 0, if (app_info.webview_swipe_navigation) 1 else 0);
+        native_sdk_windows_set_webview_policies(host, @intFromEnum(app_info.webview_downloads), @intFromEnum(app_info.webview_permissions.camera), @intFromEnum(app_info.webview_permissions.microphone), @intFromEnum(app_info.webview_permissions.geolocation), @intFromEnum(app_info.webview_permissions.notifications), @intFromEnum(app_info.webview_permissions.clipboard_read));
         // Packet text must use the same Geist metrics the engine planned
         // against. Register both built-in faces directly from their
         // compile-time bytes; custom application fonts keep the public
@@ -749,6 +760,14 @@ fn windowsCallback(context: ?*anyopaque, event: *const WindowsEvent) callconv(.c
             .reason = @enumFromInt(event.process_gone_reason),
             .platform_code = if (event.has_process_code != 0) event.process_code else null,
             .timestamp_ns = event.timestamp_ns,
+        } }),
+        .webview_download => state.emit(.{ .webview_download = .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .id = event.download_id,
+            .state = @enumFromInt(event.download_state),
+            .url = event.download_url[0..event.download_url_len],
+            .path = event.download_path[0..event.download_path_len],
         } }),
         .shortcut => state.emit(.{ .shortcut = .{
             .id = event.shortcut_id[0..event.shortcut_id_len],

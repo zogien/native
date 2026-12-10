@@ -4,7 +4,7 @@ const platform = @import("../platform/root.zig");
 const api = @import("api.zig");
 pub const Policy = ?*const fn ([]const u8, []u8) usize;
 pub const Stage = enum(u8) { enqueue, take, enter, turn, error_selection, platform_event, gate, app_event, run, cleanup, journal_enter, journal_exit, webview_recovery };
-pub const Action = enum(u8) { end, install, lap_start, reserve, start, extensions_start, lifecycle_start, lap_started, scene, load, lap_loaded, startup_dirty, start_log, activate, deactivate, tooltip_reset, lifecycle_activate, lifecycle_deactivate, emit_activate, emit_deactivate, appearance, text_generation, appearance_event, surface, surface_window, surface_layout, surface_emit, surface_dirty, surface_log, capture_open, window_update, window_layout, window_save, window_log, window_close, focus_window, dirty, focus_view, frame, bridge, tray_log, shortcut_event, shortcut_emit, command_dirty, gpu_resize_log, drop_route, drop_widget, drop_event, drop_emit, lifecycle_stop, extensions_stop, mark_stop, stop, stop_log, command_tray_action, command_shortcut, command_native_command, command_menu_command, command_tray_command, command_notification_command, event_timer, event_audio, event_video, event_wake, capability_gpu_surface_frame, capability_gpu_surface_resized, capability_gpu_surface_input, capability_gpu_surface_scroll_driver, capability_context_menu_action, capability_widget_context_menu_action, capability_widget_accessibility_action, webview_process_gone, app_reopened };
+pub const Action = enum(u8) { end, install, lap_start, reserve, start, extensions_start, lifecycle_start, lap_started, scene, load, lap_loaded, startup_dirty, start_log, activate, deactivate, tooltip_reset, lifecycle_activate, lifecycle_deactivate, emit_activate, emit_deactivate, appearance, text_generation, appearance_event, surface, surface_window, surface_layout, surface_emit, surface_dirty, surface_log, capture_open, window_update, window_layout, window_save, window_log, window_close, focus_window, dirty, focus_view, frame, bridge, tray_log, shortcut_event, shortcut_emit, command_dirty, gpu_resize_log, drop_route, drop_widget, drop_event, drop_emit, lifecycle_stop, extensions_stop, mark_stop, stop, stop_log, command_tray_action, command_shortcut, command_native_command, command_menu_command, command_tray_command, command_notification_command, event_timer, event_audio, event_video, event_wake, capability_gpu_surface_frame, capability_gpu_surface_resized, capability_gpu_surface_input, capability_gpu_surface_scroll_driver, capability_context_menu_action, capability_widget_context_menu_action, capability_widget_accessibility_action, webview_process_gone, app_reopened, webview_download };
 pub const Facts = struct { kind: u8 = 0, a: u8 = 0, b: u8 = 0, count: usize = 0, used: usize = 0, cost: usize = 0, head: usize = 0, delivered: usize = 0 };
 pub const Plan = [64]u8;
 pub fn plan(callback: *const fn ([]const u8, []u8) usize, stage: Stage, f: Facts) Plan {
@@ -71,6 +71,7 @@ pub fn validResult(stage: Stage, f: Facts, result: []const u8) bool {
                     .event_video => 28,
                     .webview_process_gone => 29,
                     .app_reopened => 31,
+                    .webview_download => 32,
                 };
                 if (kind != f.kind) return false;
             } else if (stage == .app_event) {
@@ -125,6 +126,7 @@ pub fn eventKind(value: platform.Event) u8 {
         .webview_process_gone => 29,
         .update_check_failed => 30,
         .app_reopened => 31,
+        .webview_download => 32,
     };
 }
 pub fn appKind(value: api.Event) u8 {
@@ -158,5 +160,6 @@ pub fn appKind(value: api.Event) u8 {
         .automation_provenance => 26,
         .webview_process_gone => 27,
         .app_reopened => 28,
+        .webview_download => 29,
     };
 }

@@ -38,6 +38,9 @@ typedef enum {
     /* A WebView's web process terminated: view_label names the view and
      * process_gone_reason carries the platform.WebViewProcessGoneReason. */
     NATIVE_SDK_GTK_EVENT_WEBVIEW_PROCESS_GONE = 21,
+    /* One step of a page's download: view_label names the view, and the
+     * download_* fields carry the platform.WebViewDownloadEvent payload. */
+    NATIVE_SDK_GTK_EVENT_WEBVIEW_DOWNLOAD = 22,
 } native_sdk_gtk_event_kind_t;
 
 /* Wire values shared with platform.WebViewProcessGoneReason. */
@@ -121,6 +124,14 @@ typedef struct {
     int notification_activation;
     /* WEBVIEW_PROCESS_GONE: a native_sdk_gtk_process_gone_reason_t. */
     int process_gone_reason;
+    /* WEBVIEW_DOWNLOAD: the download's id, its platform.WebViewDownloadState
+     * value, its URL and its destination (empty until it has one). */
+    uint64_t download_id;
+    int download_state;
+    const char *download_url;
+    size_t download_url_len;
+    const char *download_path;
+    size_t download_path_len;
 } native_sdk_gtk_event_t;
 
 /* One context-menu entry crossing the C ABI (the same shape the macOS
@@ -222,6 +233,11 @@ native_sdk_gtk_host_t *native_sdk_gtk_create(const char *app_name, size_t app_na
 void native_sdk_gtk_destroy(native_sdk_gtk_host_t *host);
 void native_sdk_gtk_set_web_profile(native_sdk_gtk_host_t *host, const char *path, size_t path_len, int isolated);
 void native_sdk_gtk_set_webview_features(native_sdk_gtk_host_t *host, int inspection, int zoom, int swipe_navigation);
+/* The manifest's webview.downloads (0 ask, 1 downloads_folder, 2 deny) and
+ * webview.permissions (camera, microphone, geolocation, notifications,
+ * clipboard_read: 0 ask, 1 allow, 2 deny), plus the app's display name for
+ * the permission prompt the host shows. */
+void native_sdk_gtk_set_webview_policies(native_sdk_gtk_host_t *host, int downloads, int camera, int microphone, int geolocation, int notifications, int clipboard_read, const char *display_name, size_t display_name_len);
 void native_sdk_gtk_run(native_sdk_gtk_host_t *host, native_sdk_gtk_event_callback_t callback, void *context);
 void native_sdk_gtk_stop(native_sdk_gtk_host_t *host);
 /* Thread-safe: schedules a WAKE event on the GLib main loop via

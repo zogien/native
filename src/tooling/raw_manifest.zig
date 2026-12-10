@@ -65,7 +65,8 @@ pub const RawManifest = struct {
 };
 
 /// Which browser behaviors an app's WebViews keep. The defaults are
-/// WebView2's own, except page zoom and swipe navigation, which stay off.
+/// WebView2's own, except page zoom and swipe navigation, which stay off,
+/// and downloads and permission requests, which ask the user.
 pub const RawWebView = struct {
     /// WebView2's browser keys (F5, Ctrl+R, Ctrl+P, Ctrl+F, Alt+Left, ...).
     /// Windows only.
@@ -76,6 +77,21 @@ pub const RawWebView = struct {
     zoom: bool = false,
     /// Back and forward by a horizontal touchpad or touch swipe.
     swipe_navigation: bool = false,
+    /// What a download a page starts does: "ask" (a save dialog),
+    /// "downloads_folder" (saved to Downloads without asking) or "deny".
+    downloads: []const u8 = "ask",
+    /// How a page's permission requests are answered, per kind.
+    permissions: RawWebViewPermissions = .{},
+};
+
+/// One answer per permission a page can request: "ask" (the user
+/// decides), "allow" or "deny".
+pub const RawWebViewPermissions = struct {
+    camera: []const u8 = "ask",
+    microphone: []const u8 = "ask",
+    geolocation: []const u8 = "ask",
+    notifications: []const u8 = "ask",
+    clipboard_read: []const u8 = "ask",
 };
 
 /// How packaging signs each platform's executables.

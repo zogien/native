@@ -125,6 +125,13 @@ Web content itself is declare-to-use: an app ships the embedded web layer only w
       <td>macOS, Linux, and Windows system WebView</td>
     </tr>
     <tr>
+      <td>Page downloads</td>
+      <td><code>Event.webview_download</code></td>
+      <td><code>window.zero.on("download")</code></td>
+      <td>None. Host-emitted event; the manifest's <code>webview.downloads</code> decides where downloads go (see <a href="/docs/webviews#downloads-and-permissions">Downloads and permissions</a>).</td>
+      <td>Windows and Linux system WebView</td>
+    </tr>
+    <tr>
       <td>Credential store</td>
       <td><code>Cmd.credentials.set/get/delete</code> / <code>fx.credentialsSet/Get/Delete</code> / runtime equivalents</td>
       <td><code>native-sdk.credentials.set</code> / <code>native-sdk.credentials.get</code> / <code>native-sdk.credentials.delete</code></td>

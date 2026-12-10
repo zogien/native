@@ -827,6 +827,15 @@ pub fn build(b: *std.Build) void {
         b.step("test-windows-webview-features", "Verify the WebView settings and context menus the Windows host applies").dependOn(&features_run.step);
         test_step.dependOn(&features_run.step);
 
+        // Page downloads and permission requests by manifest: saved to the
+        // download folder, denied, or after a (replaced) save dialog, each
+        // step reported; geolocation denied and notifications allowed
+        // without a prompt (see src/platform/windows/webview_downloads_test.cpp).
+        const downloads_test = windowsHostHarness(b, "windows-webview-downloads-test", "src/platform/windows/webview_downloads_test.cpp", loop_target, optimize);
+        const downloads_run = windowsHostHarnessRun(b, downloads_test, loop_target);
+        b.step("test-windows-webview-downloads", "Verify the Windows host's page downloads and permission answers").dependOn(&downloads_run.step);
+        test_step.dependOn(&downloads_run.step);
+
         // Session end (logoff, shutdown, Restart Manager) against the same
         // production host, sent from a second process the way Windows
         // sends it (see src/platform/windows/session_end_test.cpp).

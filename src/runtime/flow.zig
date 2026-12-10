@@ -227,6 +227,29 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             try dispatchEvent(self, app, .{ .webview_process_gone = gone });
         }
 
+        /// One download step: the pages of its window get the `download`
+        /// event (a page that cannot take it never stops the app's), then
+        /// the app.
+        pub fn handleWebViewDownload(self: *Runtime, app: App, download: platform.WebViewDownloadEvent) !void {
+            emitDownloadEvent(self, download) catch |err| log(self, "webview.download.emit_failed", @errorName(err), &.{
+                trace.uint("window_id", download.window_id), trace.string("label", download.label), trace.uint("id", download.id),
+            });
+            try dispatchEvent(self, app, .{ .webview_download = download });
+        }
+
+        fn emitDownloadEvent(self: *Runtime, download: platform.WebViewDownloadEvent) anyerror!void {
+            var buffer: [platform.max_window_event_detail_bytes]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buffer);
+            try writer.writeAll("{\"view\":");
+            try json.writeString(&writer, download.label);
+            try writer.print(",\"id\":{d},\"state\":\"{s}\",\"url\":", .{ download.id, @tagName(download.state) });
+            try json.writeString(&writer, download.url);
+            try writer.writeAll(",\"path\":");
+            try json.writeString(&writer, download.path);
+            try writer.writeByte('}');
+            try emitWindowEvent(self, download.window_id, "download", writer.buffered());
+        }
+
         fn recoverWebView(self: *Runtime, app: App, gone: platform.WebViewProcessGoneEvent, last: *?u64, fields: []const trace.Field) void {
             // Saturate before passing the observation across the policy ABI.
             const elapsed_ms: u32 = if (last.*) |previous| @intCast(@min((gone.timestamp_ns -| previous) / std.time.ns_per_ms, std.math.maxInt(u32))) else std.math.maxInt(u32);
@@ -470,6 +493,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     self.invalidated = true;
                 },
                 .webview_process_gone => try handleWebViewProcessGone(self, app, event_value.webview_process_gone),
+                .webview_download => try handleWebViewDownload(self, app, event_value.webview_download),
                 .focus_view => {
                     const focus = event_value.view_focused;
                     try WindowViewMethods().setFocusedView(self, focus.window_id, focus.label);

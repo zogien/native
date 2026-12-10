@@ -144,6 +144,7 @@ const EventTag = enum(u8) {
     widget_context_menu_action = 29,
     webview_process_gone = 30,
     app_reopened = 31,
+    webview_download = 32,
 };
 
 // The bit assignments below are hand-written wire layout: they are
@@ -265,6 +266,15 @@ pub fn encodeEvent(event: platform.Event, buffer: []u8) JournalError![]const u8 
             try cursor.writeBool(gone.platform_code != null);
             if (gone.platform_code) |code| try cursor.writeInt(i64, code);
             try cursor.writeInt(u64, gone.timestamp_ns);
+        },
+        .webview_download => |download| {
+            try cursor.writeEnum(EventTag.webview_download);
+            try cursor.writeInt(u64, download.window_id);
+            try cursor.writeStr(download.label);
+            try cursor.writeInt(u64, download.id);
+            try cursor.writeEnum(download.state);
+            try cursor.writeStr(download.url);
+            try cursor.writeStr(download.path);
         },
         .view_focused => |focus| {
             try cursor.writeEnum(EventTag.view_focused);
@@ -509,6 +519,14 @@ pub fn decodeEvent(bytes: []const u8, storage: *EventDecodeStorage) JournalError
             .reason = try cursor.readEnum(platform.WebViewProcessGoneReason),
             .platform_code = if (try cursor.readBool()) try cursor.readInt(i64) else null,
             .timestamp_ns = try cursor.readInt(u64),
+        } },
+        .webview_download => .{ .webview_download = .{
+            .window_id = try cursor.readInt(u64),
+            .label = try cursor.readStr(),
+            .id = try cursor.readInt(u64),
+            .state = try cursor.readEnum(platform.WebViewDownloadState),
+            .url = try cursor.readStr(),
+            .path = try cursor.readStr(),
         } },
         .view_focused => .{ .view_focused = .{
             .window_id = try cursor.readInt(u64),

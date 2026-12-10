@@ -90,6 +90,106 @@ Some behaviors don't depend on these settings:
   both.
 - On Linux, WebKitGTK's pinch zoom stays on, whatever `zoom` says.
 
+## Downloads and permissions
+
+The same `webview` object decides what happens when a page downloads a file or
+asks for a permission:
+
+```json:app.json
+"webview": {
+  "downloads": "downloads_folder",
+  "permissions": {
+    "camera": "allow",
+    "microphone": "allow",
+    "geolocation": "deny"
+  }
+}
+```
+
+<table>
+  <thead>
+    <tr>
+      <th>Key</th>
+      <th>Default</th>
+      <th>Meaning</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>downloads</code></td>
+      <td><code>"ask"</code></td>
+      <td><code>"ask"</code> shows a save dialog on the download's window; cancelling it cancels the download. <code>"downloads_folder"</code> saves to the user's Downloads folder without asking; a name already taken there gets a number, as in <code>report (1).csv</code>. <code>"deny"</code> cancels every download.</td>
+    </tr>
+    <tr>
+      <td><code>permissions</code></td>
+      <td>every kind <code>"ask"</code></td>
+      <td>One answer per kind: <code>camera</code>, <code>microphone</code>, <code>geolocation</code>, <code>notifications</code> and <code>clipboard_read</code>. <code>"ask"</code> lets the user decide; <code>"allow"</code> and <code>"deny"</code> answer without asking.</td>
+    </tr>
+  </tbody>
+</table>
+
+These settings apply on Windows and Linux:
+
+<table>
+  <thead>
+    <tr>
+      <th>Behavior</th>
+      <th>Windows (WebView2)</th>
+      <th>Linux (WebKitGTK)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>What counts as a download</td>
+      <td>An <code>&lt;a download&gt;</code> link (including <code>blob:</code> and <code>data:</code> URLs), an attachment, or a response WebView2 can't show.</td>
+      <td>The same. A response WebKitGTK can't show downloads too, as in Chromium, rather than being dropped.</td>
+    </tr>
+    <tr>
+      <td>WebView2's download panel</td>
+      <td>Never shown; the SDK places every download.</td>
+      <td>Not applicable.</td>
+    </tr>
+    <tr>
+      <td><code>"ask"</code> permissions</td>
+      <td>WebView2's own prompt.</td>
+      <td>A prompt the SDK shows on the page's window, in English or Chinese by the user's language. It names the site for an <code>http</code> or <code>https</code> page, and the app for the app's own pages.</td>
+    </tr>
+    <tr>
+      <td><code>"allow"</code> and <code>"deny"</code></td>
+      <td>Answer each request and are not saved in the WebView2 profile. When the app starts, answers the profile saved earlier for these kinds, such as a user's answer to WebView2's prompt, are cleared, so the manifest decides.</td>
+      <td>Answer each request. A camera-and-microphone request is allowed only when both are allowed.</td>
+    </tr>
+    <tr>
+      <td>Other permission kinds</td>
+      <td>WebView2's default, usually a prompt.</td>
+      <td>WebKitGTK's default, which denies (pointer lock is allowed).</td>
+    </tr>
+  </tbody>
+</table>
+
+On macOS, the system WebView doesn't save downloads yet, and WebKit asks for
+the camera and microphone with its own prompt; it denies geolocation and
+notifications.
+
+Each download is reported, step by step, to the app and to the pages of the
+window it came from. A download that gets a destination reports `started`, then
+ends with exactly one of `completed`, `failed` or `cancelled`. One cancelled
+before it had a destination (the save dialog was cancelled, or `downloads` is
+`"deny"`) reports only `cancelled`, with an empty `path`. Closing a WebView or
+its window cancels its downloads, open save dialogs included. On Windows, a
+download whose WebView2 browser process exits reports `failed`.
+
+```js
+window.zero.on("download", ({ view, id, state, url, path }) => {
+  if (state === "completed") showToast(`Saved to ${path}`);
+});
+```
+
+A Zig `App` gets the same steps as `Event.webview_download`, a
+`platform.WebViewDownloadEvent` with `window_id`, `label`, `id`, `state`, `url`
+and `path`. The `id` is the same for every step of one download. A `data:` URL
+is reported without its payload.
+
 ## JavaScript API
 
 Enable the built-in WebView helpers from an allowed origin:

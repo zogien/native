@@ -522,6 +522,63 @@ test "runtime dispatches file drop events to app and window bridge" {
     try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastWindowEventDetail(), "\"paths\":[\"/tmp/one\\nname.txt\",\"/tmp/two.txt\"]") != null);
 }
 
+test "runtime dispatches download steps to the app and the page's window" {
+    const TestApp = struct {
+        download_count: u32 = 0,
+        last: ?platform.WebViewDownloadEvent = null,
+
+        fn app(self: *@This()) App {
+            return .{ .context = self, .name = "downloads", .source = platform.WebViewSource.html("<p>Downloads</p>"), .event_fn = event };
+        }
+
+        fn event(context: *anyopaque, runtime: *Runtime, event_value: Event) anyerror!void {
+            _ = runtime;
+            const self: *@This() = @ptrCast(@alignCast(context));
+            switch (event_value) {
+                .webview_download => |download| {
+                    self.download_count += 1;
+                    self.last = download;
+                },
+                else => {},
+            }
+        }
+    };
+
+    const harness = try TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    var app_state: TestApp = .{};
+    try harness.start(app_state.app());
+
+    try harness.runtime.dispatchPlatformEvent(app_state.app(), .{ .webview_download = .{
+        .window_id = 1,
+        .label = "main",
+        .id = 3,
+        .state = .started,
+        .url = "blob:zero://app/5c1e",
+        .path = "C:\\Users\\a\\Downloads\\report \"q1\".csv",
+    } });
+    try std.testing.expectEqual(@as(u32, 1), app_state.download_count);
+    try std.testing.expectEqual(platform.WebViewDownloadState.started, app_state.last.?.state);
+    try std.testing.expectEqual(@as(u64, 3), app_state.last.?.id);
+    try std.testing.expectEqualStrings("download", harness.null_platform.lastWindowEventName());
+    try std.testing.expectEqualStrings(
+        "{\"view\":\"main\",\"id\":3,\"state\":\"started\",\"url\":\"blob:zero://app/5c1e\",\"path\":\"C:\\\\Users\\\\a\\\\Downloads\\\\report \\\"q1\\\".csv\"}",
+        harness.null_platform.lastWindowEventDetail(),
+    );
+
+    try harness.runtime.dispatchPlatformEvent(app_state.app(), .{ .webview_download = .{
+        .window_id = 1,
+        .label = "main",
+        .id = 4,
+        .state = .cancelled,
+        .url = "https://example.com/a.zip",
+    } });
+    try std.testing.expectEqual(@as(u32, 2), app_state.download_count);
+    try std.testing.expectEqualStrings("", app_state.last.?.path);
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastWindowEventDetail(), "\"state\":\"cancelled\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastWindowEventDetail(), "\"path\":\"\"") != null);
+}
+
 test "runtime routes file drops to retained canvas widget targets" {
     const TestApp = struct {
         drop_count: u32 = 0,
