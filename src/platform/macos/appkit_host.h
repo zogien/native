@@ -42,6 +42,7 @@ typedef enum {
     NATIVE_SDK_APPKIT_EVENT_WEBVIEW_PROCESS_GONE = 25,
     NATIVE_SDK_APPKIT_EVENT_UPDATE_CHECK_FAILED = 26,
     NATIVE_SDK_APPKIT_EVENT_APP_REOPENED = 27,
+    NATIVE_SDK_APPKIT_EVENT_WEBVIEW_DOWNLOAD = 28,
 } native_sdk_appkit_event_kind_t;
 
 /* Wire values shared with platform.WebViewProcessGoneReason. */
@@ -388,6 +389,12 @@ typedef struct {
     size_t update_error_len;
     int update_user_initiated;
     int has_visible_windows;
+    uint64_t download_id;
+    int download_state;
+    const char *download_url;
+    size_t download_url_len;
+    const char *download_path;
+    size_t download_path_len;
 } native_sdk_appkit_event_t;
 
 typedef void (*native_sdk_open_urls_callback_t)(const uint8_t *fields, size_t len, uint64_t received_ms);
@@ -439,6 +446,8 @@ void native_sdk_appkit_destroy(native_sdk_appkit_host_t *host);
 // and webview.swipe_navigation (back/forward swipes) for every system
 // WebView; set it right after creation, before any WebView exists.
 void native_sdk_appkit_set_webview_features(native_sdk_appkit_host_t *host, int zoom, int swipe_navigation);
+// Wire values follow WebViewDownloads and WebViewPermissionPolicy.
+void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone);
 // Adopt pre-rendered straight-alpha RGBA8 pixels as the Dock icon (and
 // the About panel copy). The pixels are copied before return, so the
 // caller may free its buffer immediately; adoption happens on the main

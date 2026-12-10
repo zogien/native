@@ -29,6 +29,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -938,7 +939,34 @@ static void NativeSdkDetachPageUI(WKWebView *view) {
     [ui cancelPendingUI];
 }
 
+// Wire values shared with WebViewDownloadState.
+typedef NS_ENUM(int, NativeSdkDownloadState) {
+    NativeSdkDownloadStarted, NativeSdkDownloadCompleted, NativeSdkDownloadFailed, NativeSdkDownloadCancelled
+};
+
+API_AVAILABLE(macos(11.3))
+@interface NativeSdkDownload : NSObject <WKDownloadDelegate>
+@property(nonatomic, weak) NativeSdkAppKitHost *host;
+@property(nonatomic, weak) NativeSdkPageUI *page;
+@property(nonatomic, strong) WKDownload *download;
+@property(nonatomic) uint64_t downloadId;
+@property(nonatomic) uint64_t windowId;
+@property(nonatomic, copy) NSString *label;
+@property(nonatomic, copy) NSString *url;
+@property(nonatomic, strong) NSURL *destination;
+@property(nonatomic, strong) NSURL *replacementDirectory;
+@property(nonatomic, strong) NativeSdkDialog *dialog;
+@property(nonatomic, copy) void (^destinationReply)(NSURL *);
+@property(nonatomic) BOOL ended;
+- (void)end:(NativeSdkDownloadState)state;
+@end
+
 @interface NativeSdkAppKitHost : NSObject <WKNavigationDelegate, NSMenuDelegate, NativeSdkUpdateHost>
+@property(nonatomic) int downloadPolicy;
+@property(nonatomic) int cameraPolicy;
+@property(nonatomic) int microphonePolicy;
+@property(nonatomic) uint64_t lastDownloadId;
+@property(nonatomic, strong) NSMutableSet<NativeSdkDownload *> *downloads API_AVAILABLE(macos(11.3));
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NativeSdkWindowDelegate *delegate;
@@ -12779,20 +12807,76 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if (navigationAction.targetFrame.mainFrame && [webView isKindOfClass:NativeSdkWebView.class]) ++((NativeSdkWebView *)webView).dragPressSequence;
     NSURL *url = navigationAction.request.URL;
-    if (!navigationAction.targetFrame || navigationAction.targetFrame.isMainFrame) {
-        if ([self allowsNavigationURL:url]) {
-            [self emitNavigationForWebView:webView url:url];
-            decisionHandler(WKNavigationActionPolicyAllow);
-            return;
+    BOOL mainFrame = !navigationAction.targetFrame || navigationAction.targetFrame.isMainFrame;
+    BOOL download = NO;
+    NSURL *policyURL = url;
+    if (@available(macOS 11.3, *)) {
+        download = navigationAction.shouldPerformDownload;
+        if ([url.scheme.lowercaseString isEqual:@"blob"]) {
+            policyURL = [NSURL URLWithString:[url.absoluteString substringFromIndex:5]];
+            if (!policyURL.scheme.length) policyURL = url;
         }
-        if ([self openExternalURLIfAllowed:url]) {
-            decisionHandler(WKNavigationActionPolicyCancel);
-            return;
-        }
+    }
+    BOOL inlineDownload = download && [url.scheme.lowercaseString isEqual:@"data"];
+    if ((mainFrame || download) && !inlineDownload && ![self allowsNavigationURL:policyURL]) {
+        [self openExternalURLIfAllowed:url];
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
+    if (@available(macOS 11.3, *)) {
+        if (download) {
+            decisionHandler(WKNavigationActionPolicyDownload);
+            return;
+        }
+    }
+    if (mainFrame) [self emitNavigationForWebView:webView url:url];
     decisionHandler(WKNavigationActionPolicyAllow);
+}
+
+- (void)webView:(WKWebView *)view decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+    decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    if (@available(macOS 11.3, *)) {
+        NSURLResponse *response = navigationResponse.response;
+        NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (id)response : nil;
+        NSString *disposition = [http valueForHTTPHeaderField:@"Content-Disposition"];
+        if ((!navigationResponse.canShowMIMEType && http.statusCode != 204) ||
+            [disposition.lowercaseString hasPrefix:@"attachment"]) {
+            decisionHandler(WKNavigationResponsePolicyDownload);
+            return;
+        }
+    }
+    decisionHandler(WKNavigationResponsePolicyAllow);
+}
+
+- (void)attachDownload:(WKDownload *)download fromView:(NativeSdkWebView *)view API_AVAILABLE(macos(11.3)) {
+    NativeSdkDownload *entry = [[NativeSdkDownload alloc] init];
+    entry.host = self;
+    entry.page = (NativeSdkPageUI *)view.UIDelegate;
+    entry.download = download;
+    entry.downloadId = ++self.lastDownloadId;
+    entry.windowId = view.windowId;
+    entry.label = view.viewLabel;
+    NSURL *url = download.originalRequest.URL;
+    NSString *reportedURL = url.absoluteString ?: @"";
+    if ([url.scheme.lowercaseString isEqual:@"data"]) {
+        NSRange comma = [reportedURL rangeOfString:@","];
+        if (comma.location != NSNotFound) reportedURL = [reportedURL substringToIndex:comma.location];
+    }
+    entry.url = reportedURL;
+    if (!self.downloads) self.downloads = [NSMutableSet set];
+    [self.downloads addObject:entry];
+    download.delegate = entry;
+    if (!entry.page) [entry end:NativeSdkDownloadCancelled];
+}
+
+- (void)webView:(WKWebView *)view navigationAction:(WKNavigationAction *)action didBecomeDownload:(WKDownload *)download
+    API_AVAILABLE(macos(11.3)) {
+    [self attachDownload:download fromView:(NativeSdkWebView *)view];
+}
+
+- (void)webView:(WKWebView *)view navigationResponse:(WKNavigationResponse *)response didBecomeDownload:(WKDownload *)download
+    API_AVAILABLE(macos(11.3)) {
+    [self attachDownload:download fromView:(NativeSdkWebView *)view];
 }
 
 - (NSString *)bridgeOriginForMessage:(WKScriptMessage *)message {
@@ -13334,6 +13418,13 @@ void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const c
                        checkOnStart:(check_on_start != 0) target:target length:target_len channel:channel length:channel_len];
         [object buildMenuBar];
     }
+}
+
+void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    object.downloadPolicy = downloads;
+    object.cameraPolicy = camera;
+    object.microphonePolicy = microphone;
 }
 
 void native_sdk_appkit_set_webview_features(native_sdk_appkit_host_t *host, int zoom, int swipe_navigation) {
@@ -14372,6 +14463,23 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
 
 @implementation NativeSdkPageUI
 
+- (void)webView:(WKWebView *)view requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
+    initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type
+    decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(macos(12.0)) {
+    int policy = 0;
+    switch (type) {
+        case WKMediaCaptureTypeCamera: policy = self.host.cameraPolicy; break;
+        case WKMediaCaptureTypeMicrophone: policy = self.host.microphonePolicy; break;
+        case WKMediaCaptureTypeCameraAndMicrophone: {
+            int camera = self.host.cameraPolicy, mic = self.host.microphonePolicy;
+            if (camera == 2 || mic == 2) policy = 2;
+            else if (camera == 1 && mic == 1) policy = 1;
+            break;
+        }
+    }
+    decisionHandler(policy == 2 ? WKPermissionDecisionDeny : policy == 1 ? WKPermissionDecisionGrant : WKPermissionDecisionPrompt);
+}
+
 - (void)finishDialog:(NativeSdkDialog *)dialog response:(NSModalResponse)response {
     void (^reply)(NSModalResponse) = dialog.pageReply;
     if (!reply) return;
@@ -14495,6 +14603,11 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
 }
 
 - (void)cancelPendingUI {
+    if (@available(macOS 11.3, *)) {
+        for (NativeSdkDownload *entry in self.host.downloads.allObjects) {
+            if (entry.page == self) [entry end:NativeSdkDownloadCancelled];
+        }
+    }
     for (NativeSdkDialog *dialog in self.dialogs.allObjects) {
         [self finishDialog:dialog response:NSModalResponseCancel];
         NativeSdkCancelDialog(dialog);
@@ -14509,6 +14622,142 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
         }
     }
     [self finishPrinting];
+}
+
+@end
+
+@implementation NativeSdkDownload
+
+- (void)emit:(NativeSdkDownloadState)state {
+    NSString *path = self.destination.path ?: @"";
+    [self.host emitEvent:(native_sdk_appkit_event_t){
+        .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_DOWNLOAD,
+        .window_id = self.windowId, .view_label = self.label.UTF8String, .view_label_len = [self.label lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+        .download_id = self.downloadId, .download_state = state,
+        .download_url = self.url.UTF8String, .download_url_len = [self.url lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+        .download_path = path.UTF8String, .download_path_len = [path lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+    }];
+}
+
+- (void)end:(NativeSdkDownloadState)state {
+    if (self.ended) return;
+    self.ended = YES;
+    self.download.delegate = nil;
+    if (self.destinationReply) {
+        self.destinationReply(nil);
+        self.destinationReply = nil;
+    } else if (state == NativeSdkDownloadCancelled) {
+        [self.download cancel:nil];
+    }
+    if (self.dialog) {
+        NativeSdkDialog *dialog = self.dialog;
+        [self.page finishDialog:dialog response:NSModalResponseCancel];
+        NativeSdkCancelDialog(dialog);
+    }
+    if (self.replacementDirectory) {
+        [NSFileManager.defaultManager removeItemAtURL:self.replacementDirectory error:NULL];
+    }
+    [self.host.downloads removeObject:self];
+    [self emit:state];
+}
+
+- (NSURL *)downloadsDirectory {
+    return [NSFileManager.defaultManager URLForDirectory:NSDownloadsDirectory inDomain:NSUserDomainMask
+                                       appropriateForURL:nil create:YES error:NULL];
+}
+
+- (BOOL)destinationInUse:(NSURL *)url {
+    for (NativeSdkDownload *other in self.host.downloads) {
+        if ([other.destination isEqual:url]) return YES;
+    }
+    return NO;
+}
+
+- (NSURL *)availableFileIn:(NSURL *)directory name:(NSString *)name {
+    if (!directory) return nil;
+    NSURL *url = [directory URLByAppendingPathComponent:name isDirectory:NO];
+    NSRange dot = [name rangeOfString:@"." options:NSBackwardsSearch];
+    NSUInteger split = dot.location == NSNotFound || dot.location == 0 ? name.length : dot.location;
+    NSString *stem = [name substringToIndex:split], *suffix = [name substringFromIndex:split];
+    struct stat info;
+    for (NSUInteger number = 1; lstat(url.fileSystemRepresentation, &info) == 0 || [self destinationInUse:url]; number++) {
+        NSString *candidate = [NSString stringWithFormat:@"%@ (%lu)%@", stem, (unsigned long)number, suffix];
+        url = [directory URLByAppendingPathComponent:candidate isDirectory:NO];
+    }
+    return url;
+}
+
+- (void)useDestination:(NSURL *)url allowReplacement:(BOOL)replace {
+    if (self.ended) return;
+    BOOL inUse = url && [self destinationInUse:url];
+    if (url) {
+        self.destination = url;
+        [self emit:NativeSdkDownloadStarted];
+        // The app can synchronously close the view in its started handler.
+        if (self.ended) return;
+    }
+    if (!url || inUse) {
+        [self end:NativeSdkDownloadFailed];
+        return;
+    }
+    NSURL *output = url;
+    struct stat info;
+    if (replace && lstat(url.fileSystemRepresentation, &info) == 0) {
+        // WKDownload requires a new file. Preserve the previous contents
+        // until all bytes have arrived, including on failure or cancellation.
+        self.replacementDirectory = [NSFileManager.defaultManager URLForDirectory:NSItemReplacementDirectory
+            inDomain:NSUserDomainMask appropriateForURL:url create:YES error:NULL];
+        output = [self.replacementDirectory URLByAppendingPathComponent:@"download"];
+        if (!output) {
+            [self end:NativeSdkDownloadFailed];
+            return;
+        }
+    }
+    void (^reply)(NSURL *) = self.destinationReply;
+    self.destinationReply = nil;
+    reply(output);
+}
+
+- (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response
+    suggestedFilename:(NSString *)suggestedFilename completionHandler:(void (^)(NSURL *))completion {
+    if (self.ended) { completion(nil); return; }
+    self.destinationReply = completion;
+    if (self.host.downloadPolicy == 2) {
+        [self end:NativeSdkDownloadCancelled];
+        return;
+    }
+    NSString *name = suggestedFilename.lastPathComponent;
+    if (!name.length || [@[@".", @"..", @"/"] containsObject:name]) name = @"download";
+    NSURL *directory = [self downloadsDirectory];
+    if (self.host.downloadPolicy == 1) {
+        [self useDestination:[self availableFileIn:directory name:name] allowReplacement:NO];
+        return;
+    }
+    NativeSdkDialog *dialog = [[NativeSdkDialog alloc] init];
+    dialog.panel = [NSSavePanel savePanel];
+    dialog.panel.directoryURL = directory;
+    dialog.panel.nameFieldStringValue = name;
+    self.dialog = dialog;
+    [self.page present:dialog inView:download.webView reply:^(NSModalResponse response) {
+        self.dialog = nil;
+        if (response == NSModalResponseOK) [self useDestination:dialog.panel.URL allowReplacement:YES];
+        else [self end:NativeSdkDownloadCancelled];
+    }];
+}
+
+- (void)downloadDidFinish:(WKDownload *)download {
+    if (self.replacementDirectory) {
+        NSURL *output = [self.replacementDirectory URLByAppendingPathComponent:@"download"];
+        if (rename(output.fileSystemRepresentation, self.destination.fileSystemRepresentation) != 0) {
+            [self end:NativeSdkDownloadFailed];
+            return;
+        }
+    }
+    [self end:NativeSdkDownloadCompleted];
+}
+
+- (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)resumeData {
+    [self end:NativeSdkDownloadFailed];
 }
 
 @end
