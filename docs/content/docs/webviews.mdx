@@ -168,7 +168,7 @@ The system WebViews handle these settings as follows. The Chromium engine uses i
       <td>Other permission kinds</td>
       <td>WebView2's default, usually a prompt.</td>
       <td>WebKitGTK's default, which denies (pointer lock is allowed).</td>
-      <td>WebKit denies geolocation and notifications and controls clipboard reads. These three manifest permissions have no effect. On a loopback page, <code>navigator.clipboard.readText()</code> without a user gesture rejects with <code>NotAllowedError</code>.</td>
+      <td>WebKit denies geolocation and notifications and controls clipboard reads. These three manifest permissions have no effect. On a loopback page, <code>navigator.clipboard.readText()</code> without a user gesture rejects with <code>NotAllowedError</code>. When called from a click, WebKit can show a Paste menu. Dismissing it rejects the read.</td>
     </tr>
   </tbody>
 </table>
