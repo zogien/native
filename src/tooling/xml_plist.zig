@@ -1,4 +1,4 @@
-//! Read one UTF-8 XML property-list dictionary. Keep the root entries as
+//! Read one XML property-list dictionary. Keep the root entries as
 //! source bytes for packaging and index decoded keys for conflict detection.
 //! The caller's arena owns all parser allocations and the input stays live.
 const std = @import("std");
@@ -11,8 +11,22 @@ pub const Dictionary = struct {
 const ParseError = error{ InvalidPlist, BinaryPlist, DuplicatePlistKey, OutOfMemory };
 const whitespace = " \t\r\n";
 
-pub fn parse(arena: std.mem.Allocator, xml: []const u8) ParseError!Dictionary {
-    if (std.mem.startsWith(u8, xml, "bplist")) return error.BinaryPlist;
+pub fn parse(arena: std.mem.Allocator, input: []const u8) ParseError!Dictionary {
+    if (std.mem.startsWith(u8, input, "bplist")) return error.BinaryPlist;
+    const little = std.mem.startsWith(u8, input, "\xff\xfe") or std.mem.startsWith(u8, input, "<\x00");
+    const big = std.mem.startsWith(u8, input, "\xfe\xff") or std.mem.startsWith(u8, input, "\x00<");
+    const xml = if (little or big) decoded: {
+        if (input.len % 2 != 0) return error.InvalidPlist;
+        const units = try arena.alloc(u16, input.len / 2);
+        for (units, 0..) |*unit, i| {
+            const cp = std.mem.readInt(u16, input[i * 2 ..][0..2], if (little) .little else .big);
+            unit.* = std.mem.nativeToLittle(u16, cp);
+        }
+        break :decoded std.unicode.utf16LeToUtf8Alloc(arena, units) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidPlist,
+        };
+    } else input;
     const utf8 = std.unicode.Utf8View.init(xml) catch return error.InvalidPlist;
     var chars = utf8.iterator();
     while (chars.nextCodepoint()) |cp| if (!xmlChar(cp)) return error.InvalidPlist;
@@ -22,7 +36,10 @@ pub fn parse(arena: std.mem.Allocator, xml: []const u8) ParseError!Dictionary {
     if (r.eat("<?xml")) {
         if (!r.spaces() or !std.mem.eql(u8, try r.attribute("version"), "1.0")) return error.InvalidPlist;
         if (r.spaces() and r.starts("encoding")) {
-            if (!std.ascii.eqlIgnoreCase(try r.attribute("encoding"), "UTF-8")) return error.InvalidPlist;
+            const encoding = try r.attribute("encoding");
+            const expected = if (little) "UTF-16LE" else if (big) "UTF-16BE" else "UTF-8";
+            if (!std.ascii.eqlIgnoreCase(encoding, expected) and
+                !((little or big) and std.ascii.eqlIgnoreCase(encoding, "UTF-16"))) return error.InvalidPlist;
             _ = r.spaces();
         }
         if (r.starts("standalone")) {
@@ -133,8 +150,21 @@ const Reader = struct {
     fn trivia(self: *Reader) !void {
         while (true) {
             _ = self.spaces();
-            if (!self.eat("<!--")) return;
-            try self.comment();
+            if (self.eat("<!--")) {
+                try self.comment();
+            } else if (self.eat("<?")) {
+                try self.instruction();
+            } else return;
+        }
+    }
+
+    fn instruction(self: *Reader) !void {
+        const body = try self.through("?>");
+        const name = body[0 .. std.mem.indexOfAny(u8, body, whitespace) orelse body.len];
+        if (name.len == 0 or std.ascii.eqlIgnoreCase(name, "xml")) return error.InvalidPlist;
+        for (name, 0..) |ch, i| {
+            if (std.ascii.isAlphabetic(ch) or ch >= 0x80 or ch == '_' or ch == ':') continue;
+            if (i == 0 or !(std.ascii.isDigit(ch) or ch == '-' or ch == '.')) return error.InvalidPlist;
         }
     }
 
@@ -209,9 +239,16 @@ const Reader = struct {
                 try out.appendSlice(self.arena, bytes[0..len]);
             } else if (self.eat("<!--")) {
                 try self.comment();
+            } else if (self.eat("<?")) {
+                try self.instruction();
             } else if (self.eat("<![CDATA[")) {
                 const data = try self.through("]]>");
-                try out.appendSlice(self.arena, data);
+                var lines = std.mem.splitScalar(u8, data, '\r');
+                try out.appendSlice(self.arena, lines.first());
+                while (lines.next()) |line| {
+                    try out.append(self.arena, '\n');
+                    try out.appendSlice(self.arena, if (std.mem.startsWith(u8, line, "\n")) line[1..] else line);
+                }
             } else if (self.eat("\r")) {
                 _ = self.eat("\n");
                 try out.append(self.arena, '\n');
@@ -236,9 +273,13 @@ fn entity(name: []const u8) !u21 {
 fn validateScalar(comptime tag: []const u8, value: []const u8, arena: std.mem.Allocator) !void {
     const text = std.mem.trim(u8, value, whitespace);
     if (comptime std.mem.eql(u8, tag, "integer")) {
-        const base: u8 = if (std.ascii.startsWithIgnoreCase(text, "0x")) 0 else 10;
-        _ = std.fmt.parseInt(i128, text, base) catch return error.InvalidPlist;
+        if (std.mem.indexOfScalar(u8, text, '_') != null) return error.InvalidPlist;
+        const unsigned = if (text.len > 0 and (text[0] == '-' or text[0] == '+')) text[1..] else text;
+        const base: u8 = if (std.ascii.startsWithIgnoreCase(unsigned, "0x")) 0 else 10;
+        const n = std.fmt.parseInt(i128, text, base) catch return error.InvalidPlist;
+        if (n < std.math.minInt(i64) or n > std.math.maxInt(u64)) return error.InvalidPlist;
     } else if (comptime std.mem.eql(u8, tag, "real")) {
+        if (std.mem.indexOfAny(u8, text, "_xX") != null) return error.InvalidPlist;
         _ = std.fmt.parseFloat(f64, text) catch return error.InvalidPlist;
     } else if (comptime std.mem.eql(u8, tag, "date")) {
         const pattern = "dddd-dd-ddTdd:dd:ddZ";
@@ -248,7 +289,7 @@ fn validateScalar(comptime tag: []const u8, value: []const u8, arena: std.mem.Al
         const decoder = std.base64.standard.decoderWithIgnore(whitespace);
         _ = decoder.decode(try arena.alloc(u8, decoder.calcSizeUpperBound(text.len)), text) catch return error.InvalidPlist;
     } else if (comptime !std.mem.eql(u8, tag, "string")) {
-        if (text.len != 0) return error.InvalidPlist;
+        if (value.len != 0) return error.InvalidPlist;
     }
 }
 
@@ -282,4 +323,21 @@ test "missing or malformed codesign output never returns partial keys" {
         "<plist><dict><key>bad</key><string>&unknown;</string></dict></plist>",
         "<plist><dict/></plist>trailing",
     }) |xml| try std.testing.expectError(error.InvalidPlist, parse(arena.allocator(), xml));
+}
+
+test "XML plist keys and values survive canonical encoding and XML syntax" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = "\u{feff}<?xml version='1.0' encoding='UTF-16'?><?app test?><plist><dict>\n" ++
+        "<key><![CDATA[A&B]]></key><!-- keep --><array><data>QQ==</data><date>2026-01-01T00:00:00Z</date><real>3.5</real></array></dict></plist>";
+    const utf16 = try std.unicode.utf8ToUtf16LeAlloc(a, source);
+    const dict = try parse(a, std.mem.sliceAsBytes(utf16));
+    try std.testing.expect(dict.keys.contains("A&B"));
+    try std.testing.expect(std.mem.indexOf(u8, dict.entries, "<!-- keep -->") != null);
+
+    for ([_][]const u8{ "<integer>1_0</integer>", "<true> </true>", "<real>0x1p1</real>", "<string>&#0;</string>", "<dict><key>x</key><true/><key>x</key><true/></dict>" }, 0..) |entry, i| {
+        const xml = try std.fmt.allocPrint(a, "<plist><dict><key>a</key>{s}</dict></plist>", .{entry});
+        try std.testing.expectError(if (i == 4) error.DuplicatePlistKey else error.InvalidPlist, parse(a, xml));
+    }
 }
