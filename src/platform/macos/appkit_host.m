@@ -895,6 +895,8 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 /* A parentless alert runs modally from the next loop turn. */
 @property(nonatomic, assign) BOOL modalRunning;
 @property(nonatomic, assign) BOOL cancelRequested;
+/* Page dialogs reply directly to WebKit, including during teardown. */
+@property(nonatomic, copy) void (^pageReply)(NSModalResponse);
 @property(nonatomic, assign) int outcome;
 @property(nonatomic, assign) int button;
 @property(nonatomic, strong) NSArray<NSString *> *paths;
@@ -903,10 +905,44 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 @implementation NativeSdkDialog
 @end
 
+/* Each user content controller retains its own delegate/print handler.
+ * It holds no strong reference back to the host or its WebView. */
+@interface NativeSdkPageUI : NSObject <WKUIDelegate, WKScriptMessageHandler>
+@property(nonatomic, weak) NativeSdkAppKitHost *host;
+@property(nonatomic, strong) NSMutableSet<NativeSdkDialog *> *dialogs;
+@property(nonatomic, strong) NSPrintOperation *printOperation;
+@property(nonatomic, weak) NSWindow *printParent;
+@property(nonatomic) BOOL printingModally;
+- (void)cancelPendingUI;
+@end
+
+static NSString *const NativeSdkPrintHandlerName = @"nativeSdkPagePrint";
+
+static void NativeSdkInstallPageUI(WKWebView *view, NativeSdkAppKitHost *host) {
+    NativeSdkPageUI *ui = [[NativeSdkPageUI alloc] init];
+    ui.host = host;
+    ui.dialogs = [NSMutableSet set];
+    WKUserContentController *controller = view.configuration.userContentController;
+    [controller addScriptMessageHandler:ui name:NativeSdkPrintHandlerName];
+    [controller addUserScript:[[WKUserScript alloc]
+        initWithSource:@"window.print = () => { window.webkit.messageHandlers.nativeSdkPagePrint.postMessage(null); };"
+        injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
+    view.UIDelegate = ui;
+}
+
+static void NativeSdkDetachPageUI(WKWebView *view) {
+    NativeSdkPageUI *ui = (NativeSdkPageUI *)view.UIDelegate;
+    if (!ui) return;
+    view.UIDelegate = nil;
+    [view.configuration.userContentController removeScriptMessageHandlerForName:NativeSdkPrintHandlerName];
+    [ui cancelPendingUI];
+}
+
 @interface NativeSdkAppKitHost : NSObject <WKNavigationDelegate, NSMenuDelegate, NativeSdkUpdateHost>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) WKWebView *webView;
 @property(nonatomic, strong) NativeSdkWindowDelegate *delegate;
+@property(nonatomic, weak) NativeSdkPageUI *printingPage;
 @property(nonatomic, strong) NativeSdkBridgeScriptHandler *bridgeScriptHandler;
 @property(nonatomic, strong) NativeSdkAssetSchemeHandler *assetSchemeHandler;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSWindow *> *windows;
@@ -1596,6 +1632,7 @@ static NSPoint NativeSdkViewLocalYDownPoint(NSView *view, NSPoint point) {
     (void)notification;
     // End this window's sheets while it can still take them down; a
     // sheet on a closed window never calls its completion handler.
+    NativeSdkDetachPageUI(self.host.webViews[@(self.windowId)]);
     NativeSdkCancelDialogsForWindow(self.host, self.windowId);
     if (self.observesContentLayout) {
         NSWindow *window = self.host.windows[@(self.windowId)];
@@ -8679,6 +8716,7 @@ static id g_native_sdk_web_data_store = nil;
         [NSEvent removeMonitor:self.viewFocusEventMonitor];
         self.viewFocusEventMonitor = nil;
     }
+    [self detachAllPageUI];
     [self removeAllChildBridgeHandlers];
     for (WKWebView *webView in self.webViews.allValues) {
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"nativeSdkBridge"];
@@ -8698,11 +8736,20 @@ static id g_native_sdk_web_data_store = nil;
     [self scheduleFrame];
 }
 
+- (void)detachAllPageUI {
+    for (WKWebView *view in self.webViews.allValues) NativeSdkDetachPageUI(view);
+    for (WKWebView *view in self.childWebViews.allValues) NativeSdkDetachPageUI(view);
+}
+
 - (void)closeWindowWithId:(uint64_t)windowId {
     NSWindow *window = self.windows[@(windowId)];
     if (!window) return;
     // performClose: refuses a window with a sheet attached, so end this
     // window's dialogs first (Electron's NativeWindowMac::Close does too).
+    [(NativeSdkPageUI *)self.webViews[@(windowId)].UIDelegate cancelPendingUI];
+    for (NativeSdkWebView *view in self.childWebViews.allValues) {
+        if (view.windowId == windowId) [(NativeSdkPageUI *)view.UIDelegate cancelPendingUI];
+    }
     NativeSdkCancelDialogsForWindow(self, windowId);
     // A runtime-initiated close is the app DECIDING to close: it must
     // not bounce off the window's own .hide close policy, so it skips
@@ -8937,6 +8984,7 @@ static id g_native_sdk_web_data_store = nil;
     webView.allowsMagnification = self.webViewZoom;
     webView.allowsBackForwardNavigationGestures = self.webViewSwipeNavigation;
     webView.navigationDelegate = self;
+    NativeSdkInstallPageUI(webView, self);
     webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     // Bottom of the sibling stack, where the eager create used to put it
     // (everything later was added above); the zPosition reorder pass
@@ -9630,6 +9678,7 @@ static id g_native_sdk_web_data_store = nil;
     webview.allowsMagnification = self.webViewZoom;
     webview.allowsBackForwardNavigationGestures = self.webViewSwipeNavigation;
     webview.navigationDelegate = self;
+    NativeSdkInstallPageUI(webview, self);
     webview.autoresizingMask = NSViewNotSizable;
     [window.contentView addSubview:webview positioned:NSWindowAbove relativeTo:nil];
     [webview loadRequest:[NSURLRequest requestWithURL:targetURL]];
@@ -9770,6 +9819,7 @@ static double NativeSdkSteppedWebViewZoom(double current, int step) {
     NSString *key = [self webViewKeyForWindow:windowId label:label];
     WKWebView *webview = self.childWebViews[key];
     if (!webview) return NO;
+    NativeSdkDetachPageUI(webview);
     [self removeBridgeHandlerForChildWebView:webview key:key];
     [webview removeFromSuperview];
     [self.childWebViews removeObjectForKey:key];
@@ -9784,6 +9834,7 @@ static double NativeSdkSteppedWebViewZoom(double current, int step) {
     for (NSString *key in keys) {
         if (![key hasPrefix:prefix]) continue;
         WKWebView *webview = self.childWebViews[key];
+        NativeSdkDetachPageUI(webview);
         [self removeBridgeHandlerForChildWebView:webview key:key];
         [webview removeFromSuperview];
         [self.childWebViews removeObjectForKey:key];
@@ -10695,6 +10746,7 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
     }
     [self stopAppearanceObservers];
     [self stopApplicationActivationObservers];
+    [self detachAllPageUI];
     NativeSdkCancelAllDialogs(self);
     [NSApp stop:nil];
     NativeSdkPostEmptyEvent();
@@ -13224,7 +13276,8 @@ void native_sdk_appkit_destroy(native_sdk_appkit_host_t *host) {
     if (!host) {
         return;
     }
-    CFBridgingRelease(host);
+    NativeSdkAppKitHost *object = CFBridgingRelease(host);
+    [object detachAllPageUI];
 }
 
 void native_sdk_appkit_set_dock_icon_rgba(native_sdk_appkit_host_t *host, const uint8_t *pixels, size_t width, size_t height) {
@@ -14211,12 +14264,19 @@ static void NativeSdkFinishDialog(NativeSdkAppKitHost *host, NativeSdkDialog *di
     [host wakeFromAnyThread];
 }
 
-static void NativeSdkPresentDialog(NativeSdkAppKitHost *host, NativeSdkDialog *dialog, NSWindow *parent) {
+static NSWindow *NativeSdkSheetParent(NSWindow *window) {
+    return window.isVisible && !window.isMiniaturized && !window.attachedSheet ? window : nil;
+}
+
+static void NativeSdkNextModalTurn(void (^block)(void)) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, block);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
+static void NativeSdkPresentDialog(NativeSdkAppKitHost *host, NativeSdkDialog *dialog, NSWindow *parent,
+                                   void (^done)(NSModalResponse)) {
     __weak NativeSdkAppKitHost *weakHost = host;
     if (dialog.panel) {
-        void (^done)(NSModalResponse) = ^(NSModalResponse response) {
-            NativeSdkFinishDialog(weakHost, dialog, response);
-        };
         if (parent) {
             dialog.sheetParent = parent;
             [dialog.panel beginSheetModalForWindow:parent completionHandler:done];
@@ -14227,9 +14287,7 @@ static void NativeSdkPresentDialog(NativeSdkAppKitHost *host, NativeSdkDialog *d
     }
     if (parent) {
         dialog.sheetParent = parent;
-        [dialog.alert beginSheetModalForWindow:parent completionHandler:^(NSModalResponse response) {
-            NativeSdkFinishDialog(weakHost, dialog, response);
-        }];
+        [dialog.alert beginSheetModalForWindow:parent completionHandler:done];
         return;
     }
     // NSAlert has no modeless form. With no window to attach a sheet to,
@@ -14238,17 +14296,17 @@ static void NativeSdkPresentDialog(NativeSdkAppKitHost *host, NativeSdkDialog *d
     // a parentless message box modally too). A run loop block, not
     // dispatch_async: a modal loop inside a main-queue block keeps the
     // serial main queue from draining, and wakes and quits ride it.
-    CFRunLoopRef mainLoop = CFRunLoopGetMain();
-    CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
+    NativeSdkNextModalTurn(^{
         NativeSdkAppKitHost *strongHost = weakHost;
-        if (!strongHost || dialog.cancelRequested || strongHost.dialogs[@(dialog.dialogId)] != dialog) {
-            NativeSdkFinishDialog(strongHost, dialog, NSModalResponseCancel);
+        if (!strongHost || dialog.cancelRequested ||
+            (dialog.dialogId && strongHost.dialogs[@(dialog.dialogId)] != dialog)) {
+            done(NSModalResponseCancel);
             return;
         }
         dialog.modalRunning = YES;
         const NSModalResponse response = [dialog.alert runModal];
         dialog.modalRunning = NO;
-        NativeSdkFinishDialog(strongHost, dialog, response);
+        done(response);
         // A stop during the alert ended only the modal loop; [NSApp stop:]
         // inside a modal session never reaches the main one.
         if (strongHost.didShutdown) {
@@ -14256,7 +14314,6 @@ static void NativeSdkPresentDialog(NativeSdkAppKitHost *host, NativeSdkDialog *d
             NativeSdkPostEmptyEvent();
         }
     });
-    CFRunLoopWakeUp(mainLoop);
 }
 
 static void NativeSdkCancelDialog(NativeSdkDialog *dialog) {
@@ -14280,6 +14337,181 @@ static void NativeSdkCancelDialog(NativeSdkDialog *dialog) {
         dialog.cancelRequested = YES;
     }
 }
+
+static NSString *NativeSdkPageButtonTitle(NSString *key) {
+    NSBundle *bundle = [NSBundle bundleForClass:NSAlert.class];
+#if defined(__MAC_15_4) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_4
+    if (@available(macOS 15.4, *)) {
+        return [bundle localizedStringForKey:key value:key table:@"Common" localizations:NSLocale.preferredLanguages];
+    }
+#endif
+    NSString *language = [NSBundle preferredLocalizationsFromArray:bundle.localizations
+                                                    forPreferences:NSLocale.preferredLanguages].firstObject;
+    NSString *path = [bundle pathForResource:language ofType:@"lproj"];
+    NSBundle *localized = path ? [NSBundle bundleWithPath:path] : nil;
+    return [(localized ?: bundle) localizedStringForKey:key value:key table:@"Common"];
+}
+
+// NSButton has one key equivalent. Keep Return on the default button
+// and let a single-button alert also dispatch Escape to that button.
+@interface NativeSdkAlertEscapeKey : NSView
+@property(nonatomic, weak) NSButton *button;
+@end
+
+@implementation NativeSdkAlertEscapeKey
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if ([event.charactersIgnoringModifiers isEqual:@"\e"] &&
+        !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                                 NSEventModifierFlagControl | NSEventModifierFlagShift))) {
+        [self.button performClick:nil];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
+@implementation NativeSdkPageUI
+
+- (void)finishDialog:(NativeSdkDialog *)dialog response:(NSModalResponse)response {
+    void (^reply)(NSModalResponse) = dialog.pageReply;
+    if (!reply) return;
+    dialog.pageReply = nil;
+    [self.dialogs removeObject:dialog];
+    reply(response);
+}
+
+- (void)present:(NativeSdkDialog *)dialog inView:(WKWebView *)view reply:(void (^)(NSModalResponse))reply {
+    if (view.UIDelegate != self || !self.host || self.host.didShutdown) {
+        reply(NSModalResponseCancel);
+        return;
+    }
+    dialog.pageReply = reply;
+    [self.dialogs addObject:dialog];
+    NativeSdkPresentDialog(self.host, dialog, NativeSdkSheetParent(view.window), ^(NSModalResponse response) {
+        [self finishDialog:dialog response:response];
+    });
+}
+
+- (NativeSdkDialog *)message:(NSString *)message cancellable:(BOOL)cancellable {
+    NativeSdkDialog *dialog = [[NativeSdkDialog alloc] init];
+    NSAlert *alert = [[NSAlert alloc] init];
+    dialog.alert = alert;
+    alert.messageText = message;
+    NSButton *ok = [alert addButtonWithTitle:NativeSdkPageButtonTitle(@"OK")];
+    ok.keyEquivalent = @"\r";
+    if (cancellable) {
+        NSButton *escape = [alert addButtonWithTitle:NativeSdkPageButtonTitle(@"Cancel")];
+        escape.keyEquivalent = @"\e";
+        escape.keyEquivalentModifierMask = 0;
+    } else {
+        NativeSdkAlertEscapeKey *escape = [[NativeSdkAlertEscapeKey alloc] initWithFrame:NSZeroRect];
+        escape.button = ok;
+        [alert.window.contentView addSubview:escape];
+    }
+    return dialog;
+}
+
+- (void)webView:(WKWebView *)view runJavaScriptAlertPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(void))completion {
+    [self present:[self message:message cancellable:NO] inView:view reply:^(NSModalResponse response) {
+        completion();
+    }];
+}
+
+- (void)webView:(WKWebView *)view runJavaScriptConfirmPanelWithMessage:(NSString *)message
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(BOOL))completion {
+    [self present:[self message:message cancellable:YES] inView:view reply:^(NSModalResponse response) {
+        completion(response == NSAlertFirstButtonReturn);
+    }];
+}
+
+- (void)webView:(WKWebView *)view runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
+    defaultText:(NSString *)defaultText initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSString *))completion {
+    NativeSdkDialog *dialog = [self message:prompt cancellable:YES];
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    field.stringValue = defaultText ?: @"";
+    dialog.alert.accessoryView = field;
+    dialog.alert.window.initialFirstResponder = field;
+    [self present:dialog inView:view reply:^(NSModalResponse response) {
+        completion(response == NSAlertFirstButtonReturn ? field.stringValue : nil);
+    }];
+}
+
+- (void)webView:(WKWebView *)view runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+    initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *))completion {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+    panel.canChooseDirectories = parameters.allowsDirectories;
+    panel.canChooseFiles = !parameters.allowsDirectories;
+    NativeSdkDialog *dialog = [[NativeSdkDialog alloc] init];
+    dialog.panel = panel;
+    [self present:dialog inView:view reply:^(NSModalResponse response) {
+        completion(response == NSModalResponseOK ? panel.URLs : nil);
+    }];
+}
+
+- (NSPrintOperation *)operationForView:(WKWebView *)view {
+    NSPrintOperation *operation = [view printOperationWithPrintInfo:[NSPrintInfo.sharedPrintInfo copy]];
+    // WebKit's offscreen print view starts with an empty frame on some systems.
+    operation.view.frame = view.bounds;
+    self.printOperation = operation;
+    return operation;
+}
+
+- (void)finishPrinting {
+    if (self.host.printingPage == self) self.host.printingPage = nil;
+    self.printOperation = nil;
+    self.printParent = nil;
+}
+
++ (void)printOperationDidRun:(NSPrintOperation *)operation success:(BOOL)success contextInfo:(void *)context {
+    NativeSdkPageUI *ui = CFBridgingRelease(context);
+    if (ui.printOperation == operation) [ui finishPrinting];
+}
+
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+    WKWebView *view = message.webView;
+    if (view.UIDelegate != self || !message.frameInfo.mainFrame || !self.host || self.host.didShutdown ||
+        self.host.printingPage || NSPrintOperation.currentOperation) return;
+    self.host.printingPage = self;
+    NSWindow *parent = NativeSdkSheetParent(view.window);
+    if (parent) {
+        self.printParent = parent;
+        [[self operationForView:view] runOperationModalForWindow:parent delegate:NativeSdkPageUI.class
+            didRunSelector:@selector(printOperationDidRun:success:contextInfo:) contextInfo:(__bridge_retained void *)self];
+    } else {
+        NativeSdkNextModalTurn(^{
+            if (self.host.printingPage != self || view.UIDelegate != self) return;
+            self.printingModally = YES;
+            [[self operationForView:view] runOperation];
+            self.printingModally = NO;
+            [self finishPrinting];
+            if (self.host.didShutdown) {
+                [NSApp stop:nil];
+                NativeSdkPostEmptyEvent();
+            }
+        });
+    }
+}
+
+- (void)cancelPendingUI {
+    for (NativeSdkDialog *dialog in self.dialogs.allObjects) {
+        [self finishDialog:dialog response:NSModalResponseCancel];
+        NativeSdkCancelDialog(dialog);
+    }
+    if (self.printOperation) {
+        self.printOperation.printInfo.jobDisposition = NSPrintCancelJob;
+        NSWindow *sheet = self.printParent.attachedSheet;
+        if (sheet) [self.printParent endSheet:sheet returnCode:NSModalResponseCancel];
+        if (self.printingModally && NSApp.modalWindow) {
+            [NSApp abortModal];
+            NativeSdkPostEmptyEvent();
+        }
+    }
+    [self finishPrinting];
+}
+
+@end
 
 static void NativeSdkCancelDialogsForWindow(NativeSdkAppKitHost *host, uint64_t windowId) {
     for (NativeSdkDialog *dialog in [host.dialogs.allValues copy]) {
@@ -14322,10 +14554,13 @@ int native_sdk_appkit_request_dialog(native_sdk_appkit_host_t *host, const nativ
         // already showing one) gets a modeless panel instead, as Electron
         // does for invisible parents (electron#22671).
         NSWindow *parent = request->parent_window_id != 0 ? object.windows[@(request->parent_window_id)] : nil;
-        if (parent && (!parent.isVisible || parent.isMiniaturized || parent.attachedSheet)) parent = nil;
+        parent = NativeSdkSheetParent(parent);
         if (!parent) dialog.parentWindowId = 0;
         object.dialogs[@(dialog.dialogId)] = dialog;
-        NativeSdkPresentDialog(object, dialog, parent);
+        __weak NativeSdkAppKitHost *weakHost = object;
+        NativeSdkPresentDialog(object, dialog, parent, ^(NSModalResponse response) {
+            NativeSdkFinishDialog(weakHost, dialog, response);
+        });
         return 1;
     }
 }

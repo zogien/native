@@ -110,7 +110,7 @@ static void checkHost(BOOL enabled, BOOL declaresWebContent) {
     checkInspection(main, enabled);
     checkZoomKeys(host, main, host.windows[@1] ?: host.window, enabled);
     assert([host ensureMainWebViewForWindowId:1] == main);
-    assert(main.configuration.userContentController.userScripts.count == 1);
+    assert(main.configuration.userContentController.userScripts.count == 2);
 
     assert([host createWindowWithId:2 title:@"Secondary" label:@"secondary"
         x:0 y:0 width:400 height:300 restoreFrame:NO initialPlacement:0
@@ -129,7 +129,7 @@ static void checkHost(BOOL enabled, BOOL declaresWebContent) {
             NSString *key = [host webViewKeyForWindow:windowId label:label];
             WKWebView *child = host.childWebViews[key];
             checkInspection(child, enabled);
-            assert(child.configuration.userContentController.userScripts.count == bridge);
+            assert(child.configuration.userContentController.userScripts.count == bridge + 1);
             assert([host.bridgeEnabledChildWebViewKeys containsObject:key] == (bridge != 0));
         }
     }
