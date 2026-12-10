@@ -4,6 +4,7 @@ const app_icon_tool = @import("app_icon");
 const assets_tool = @import("assets.zig");
 const buildgraph = @import("buildgraph.zig");
 const cef = @import("cef.zig");
+const xml_plist = @import("xml_plist.zig");
 const MacosPrivacy = @import("macos_privacy.zig").MacosPrivacy;
 const codesign = @import("codesign.zig");
 const dmg_layout = @import("dmg_layout.zig");
@@ -657,6 +658,9 @@ pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: Package
     };
     var version_buffer: [32]u8 = undefined;
     const minimum_text = try std.fmt.bufPrint(&version_buffer, "{f}", .{minimum});
+    const executable_name = std.fs.path.basename(options.metadata.name);
+    const info_plist = try packagedMacosInfoPlist(allocator, io, options, executable_name, minimum_text);
+    defer allocator.free(info_plist);
     var cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, options.output_path);
     var package_dir = try cwd.openDir(io, options.output_path, .{});
@@ -664,7 +668,6 @@ pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: Package
     try package_dir.createDirPath(io, "Contents/MacOS");
     try package_dir.createDirPath(io, "Contents/Resources");
 
-    const executable_name = std.fs.path.basename(options.metadata.name);
     if (options.binary_path) |binary_path| {
         const executable_subpath = try std.fmt.allocPrint(allocator, "Contents/MacOS/{s}", .{executable_name});
         defer allocator.free(executable_subpath);
@@ -680,8 +683,6 @@ pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: Package
         try makeExecutable(package_dir, io, service_subpath);
     }
 
-    const info_plist = try macosInfoPlist(allocator, options.metadata, executable_name, minimum_text);
-    defer allocator.free(info_plist);
     const plan = resolveIconPlan(options.metadata);
     try writeFile(package_dir, io, "Contents/PkgInfo", "APPL????");
     try writeFile(package_dir, io, "Contents/Resources/README.txt", "Unsigned local Native SDK macOS app bundle.\n");
@@ -1153,7 +1154,10 @@ fn removePreviousComposerCatalog(allocator: std.mem.Allocator, io: std.Io, dir: 
         else => return err,
     };
     defer allocator.free(previous_plist);
-    if (std.mem.indexOf(u8, previous_plist, macos_catalog_key) != null) {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const previous = xml_plist.parse(arena.allocator(), previous_plist) catch return;
+    if (previous.keys.contains("CFBundleIconName") and std.mem.indexOf(u8, previous_plist, macos_catalog_key) != null) {
         dir.deleteFile(io, catalog) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
@@ -1161,7 +1165,60 @@ fn removePreviousComposerCatalog(allocator: std.mem.Allocator, io: std.Io, dir: 
     }
 }
 
-fn macosInfoPlist(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata, executable_name: []const u8, macos_minimum_version: []const u8) ![]const u8 {
+const managed_plist_fields = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "CFBundleIdentifier", "id" },
+    .{ "CFBundleName", "display_name" },
+    .{ "CFBundleDisplayName", "display_name" },
+    .{ "CFBundleExecutable", "name" },
+    .{ "CFBundleIconFile", "icons" },
+    .{ "CFBundleIconName", "icons" },
+    .{ "LSMinimumSystemVersion", "minimum_os_version.macos" },
+    .{ "CFBundleShortVersionString", "version" },
+    .{ "CFBundleVersion", "version" },
+    .{ "LSUIElement", "dock_visible" },
+    .{ "NSHumanReadableCopyright", "description" },
+    .{ "CFBundleDocumentTypes", "file_associations" },
+    .{ "CFBundleURLTypes", "url_schemes" },
+});
+
+fn readXmlPlist(arena: std.mem.Allocator, io: std.Io, path: []const u8) !xml_plist.Dictionary {
+    const source = readPath(arena, io, path) catch |err| {
+        std.debug.print("error: could not read plist '{s}' ({t})\n", .{ path, err });
+        return err;
+    };
+    return xml_plist.parse(arena, source) catch |err| {
+        switch (err) {
+            error.BinaryPlist => std.debug.print("error: binary plist '{s}'; convert it with plutil -convert xml1 \"{s}\"\n", .{ path, path }),
+            error.DuplicatePlistKey => std.debug.print("error: duplicate dictionary key in '{s}'\n", .{path}),
+            error.InvalidPlist => std.debug.print("error: '{s}' must be an XML plist with a dictionary root\n", .{path}),
+            error.OutOfMemory => {},
+        }
+        return err;
+    };
+}
+
+fn packagedMacosInfoPlist(allocator: std.mem.Allocator, io: std.Io, options: PackageOptions, executable_name: []const u8, minimum: []const u8) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var custom: xml_plist.Dictionary = .{};
+    if (options.metadata.macos_info_plist) |relative| {
+        const path = try std.fs.path.join(arena.allocator(), &.{ options.project_dir, relative });
+        custom = try readXmlPlist(arena.allocator(), io, path);
+        for (custom.keys.keys()) |key| {
+            if (managed_plist_fields.get(key)) |field| {
+                std.debug.print("error: '{s}' sets {s}; set '{s}' in the manifest instead\n", .{ path, key, field });
+                return error.ManagedInfoPlistKey;
+            }
+            if (std.mem.eql(u8, key, "CFBundlePackageType")) {
+                std.debug.print("error: '{s}' sets CFBundlePackageType, which the SDK fixes to APPL\n", .{path});
+                return error.ManagedInfoPlistKey;
+            }
+        }
+    }
+    return macosInfoPlist(allocator, options.metadata, executable_name, minimum, custom);
+}
+
+fn macosInfoPlist(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata, executable_name: []const u8, macos_minimum_version: []const u8, custom: xml_plist.Dictionary) ![]const u8 {
     const plan = resolveIconPlan(metadata);
     const icon_name = if (plan.prebuilt_icns) |path| std.fs.path.basename(path) else "AppIcon.icns";
     const catalog_key = if (plan.composer != null) macos_catalog_key else "";
@@ -1181,7 +1238,7 @@ fn macosInfoPlist(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata
     defer allocator.free(url_types);
     var privacy: std.Io.Writer.Allocating = .init(allocator);
     defer privacy.deinit();
-    try macosPrivacy(metadata).write(&privacy.writer, false, &.{});
+    try macosPrivacy(metadata).write(&privacy.writer, false, custom.keys.keys());
     const launch_policy = if (!metadata.dock_visible)
         "  <key>LSUIElement</key>\n  <true/>\n"
     else
@@ -1222,11 +1279,11 @@ fn macosInfoPlist(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata
         \\  <string>{s}</string>
         \\  <key>CFBundleVersion</key>
         \\  <string>{s}</string>
-        \\{s}{s}{s}{s}{s}
+        \\{s}{s}{s}{s}{s}{s}
         \\</dict>
         \\</plist>
         \\
-    , .{ bundle_id, display_name, display_name, executable, icon, catalog_key, macos_minimum_version, version, version, launch_policy, about_line, privacy.written(), document_types, url_types });
+    , .{ bundle_id, display_name, display_name, executable, icon, catalog_key, macos_minimum_version, version, version, launch_policy, about_line, privacy.written(), document_types, url_types, custom.entries });
 }
 
 fn metadataHasPermission(metadata: manifest_tool.Metadata, name: []const u8) bool {
@@ -2386,12 +2443,43 @@ fn macosSigningPlan(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, optio
     return .{ .targets = plan.items, .external_bin_count = external_bin_count };
 }
 
+/// Stage only the outer app's entitlements, beside the bundle so the
+/// temporary file is never sealed or shipped. The caller removes it.
+fn stageCaptureEntitlements(arena: std.mem.Allocator, io: std.Io, options: PackageOptions) !?[]const u8 {
+    if (options.signing.mode != .identity or options.signing.identity == null) return null;
+    const privacy = macosPrivacy(options.metadata);
+    if (!privacy.web_camera and !privacy.web_microphone) return null;
+    const custom: xml_plist.Dictionary = if (options.signing.entitlements) |path| try readXmlPlist(arena, io, path) else .{};
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.print("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n{s}", .{custom.entries});
+    const camera_key = "com.apple.security.device.camera";
+    const mic_key = "com.apple.security.device.audio-input";
+    if (privacy.web_camera and !custom.keys.contains(camera_key)) try out.writer.writeAll("<key>" ++ camera_key ++ "</key><true/>\n");
+    if (privacy.web_microphone and !custom.keys.contains(mic_key)) try out.writer.writeAll("<key>" ++ mic_key ++ "</key><true/>\n");
+    try out.writer.writeAll("</dict></plist>\n");
+
+    var nonce: u64 = undefined;
+    io.random(std.mem.asBytes(&nonce));
+    const basename = try std.fmt.allocPrint(arena, ".native-entitlements-{x}.plist", .{nonce});
+    const path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(options.output_path) orelse ".", basename });
+    const cwd = std.Io.Dir.cwd();
+    const file = try cwd.createFile(io, path, .{ .exclusive = true });
+    defer file.close(io);
+    errdefer cwd.deleteFile(io, path) catch {};
+    try file.writeStreamingAll(io, out.written());
+    return path;
+}
+
 /// Write the signing plan before codesign seals Contents/Resources.
 fn runSigning(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options: PackageOptions) !bool {
     const plan_path = "Contents/Resources/signing-plan.txt";
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const plan = macosSigningPlan(arena.allocator(), io, dir, options) catch |err| switch (err) {
+    var signing_options = options;
+    const staged = try stageCaptureEntitlements(arena.allocator(), io, options);
+    defer if (staged) |path| std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    if (staged) |path| signing_options.signing.entitlements = path;
+    const plan = macosSigningPlan(arena.allocator(), io, dir, signing_options) catch |err| switch (err) {
         error.MissingSigningIdentity => {
             try writeFile(dir, io, plan_path, "signing=identity\nno identity provided; bundle is unsigned\n");
             std.debug.print("error: --signing identity requires --identity <Developer ID Application certificate>\n", .{});
@@ -4009,7 +4097,7 @@ test "Composer plan keeps the first icon of each kind and declares both macOS ic
     try std.testing.expectEqual(app_icon_tool.SourceKind.svg, plan.source_kind);
     try std.testing.expectEqualStrings("win.ico", plan.prebuilt_ico.?);
 
-    const plist = try macosInfoPlist(std.testing.allocator, metadata, metadata.name, manifest_tool.macos_version.sdk_floor);
+    const plist = try macosInfoPlist(std.testing.allocator, metadata, metadata.name, manifest_tool.macos_version.sdk_floor, .{});
     defer std.testing.allocator.free(plist);
     try std.testing.expect(std.mem.indexOf(u8, plist, "<key>CFBundleIconName</key>\n  <string>AppIcon</string>") != null);
     try std.testing.expect(std.mem.indexOf(u8, plist, "<key>CFBundleIconFile</key>\n  <string>old.icns</string>") != null);
@@ -4025,7 +4113,7 @@ test "Composer packaging requires macOS before trying actool" {
 
 test "plist template includes identity executable and version" {
     const metadata: manifest_tool.Metadata = .{ .id = "dev.example.app", .name = "demo", .display_name = "Demo App", .description = "A demo of the packaging pipeline.", .version = "1.2.3", .icons = &.{"assets/icon.icns"} };
-    const plist = try macosInfoPlist(std.testing.allocator, metadata, "demo", manifest_tool.macos_version.sdk_floor);
+    const plist = try macosInfoPlist(std.testing.allocator, metadata, "demo", manifest_tool.macos_version.sdk_floor, .{});
     defer std.testing.allocator.free(plist);
     try std.testing.expect(std.mem.indexOf(u8, plist, "CFBundleIdentifier") != null);
     try std.testing.expect(std.mem.indexOf(u8, plist, "CFBundleDisplayName") != null);
@@ -4046,7 +4134,7 @@ test "plist template includes identity executable and version" {
 
     // Without a description the key is absent, not emitted empty.
     const bare: manifest_tool.Metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.2.3" };
-    const bare_plist = try macosInfoPlist(std.testing.allocator, bare, "demo", manifest_tool.macos_version.sdk_floor);
+    const bare_plist = try macosInfoPlist(std.testing.allocator, bare, "demo", manifest_tool.macos_version.sdk_floor, .{});
     defer std.testing.allocator.free(bare_plist);
     try std.testing.expect(std.mem.indexOf(u8, bare_plist, "NSHumanReadableCopyright") == null);
 }
@@ -4060,7 +4148,7 @@ test "plist capture usage descriptions follow manifest permissions" {
         .version = "1.0.0",
         .permissions = &capture_permissions,
     };
-    const plist = try macosInfoPlist(std.testing.allocator, capture, "recorder", manifest_tool.macos_version.sdk_floor);
+    const plist = try macosInfoPlist(std.testing.allocator, capture, "recorder", manifest_tool.macos_version.sdk_floor, .{});
     defer std.testing.allocator.free(plist);
     try std.testing.expect(std.mem.indexOf(u8, plist, "NSMicrophoneUsageDescription") != null);
     try std.testing.expect(std.mem.indexOf(u8, plist, "NSAudioCaptureUsageDescription") != null);
@@ -4068,7 +4156,7 @@ test "plist capture usage descriptions follow manifest permissions" {
     try std.testing.expect(std.mem.indexOf(u8, plist, "Audio &amp; Voice captures microphone audio") != null);
 
     const bare: manifest_tool.Metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.0.0" };
-    const bare_plist = try macosInfoPlist(std.testing.allocator, bare, "demo", manifest_tool.macos_version.sdk_floor);
+    const bare_plist = try macosInfoPlist(std.testing.allocator, bare, "demo", manifest_tool.macos_version.sdk_floor, .{});
     defer std.testing.allocator.free(bare_plist);
     try std.testing.expect(std.mem.indexOf(u8, bare_plist, "demo uses the microphone when a page asks for it.") != null);
     try std.testing.expect(std.mem.indexOf(u8, bare_plist, "NSAudioCaptureUsageDescription") == null);
@@ -4082,12 +4170,12 @@ test "plist launch policy follows dock visibility" {
         .version = "1.0.0",
         .dock_visible = false,
     };
-    const accessory_plist = try macosInfoPlist(std.testing.allocator, accessory, "menu", manifest_tool.macos_version.sdk_floor);
+    const accessory_plist = try macosInfoPlist(std.testing.allocator, accessory, "menu", manifest_tool.macos_version.sdk_floor, .{});
     defer std.testing.allocator.free(accessory_plist);
     try std.testing.expect(std.mem.indexOf(u8, accessory_plist, "<key>LSUIElement</key>\n  <true/>") != null);
 
     const regular: manifest_tool.Metadata = .{ .id = "dev.example.app", .name = "demo", .version = "1.0.0" };
-    const regular_plist = try macosInfoPlist(std.testing.allocator, regular, "demo", manifest_tool.macos_version.sdk_floor);
+    const regular_plist = try macosInfoPlist(std.testing.allocator, regular, "demo", manifest_tool.macos_version.sdk_floor, .{});
     defer std.testing.allocator.free(regular_plist);
     try std.testing.expect(std.mem.indexOf(u8, regular_plist, "LSUIElement") == null);
 }
@@ -4130,7 +4218,7 @@ test "plist template includes document and URL registrations" {
         .file_associations = &associations,
         .url_schemes = &schemes,
     };
-    const plist = try macosInfoPlist(std.testing.allocator, metadata, "demo", manifest_tool.macos_version.sdk_floor);
+    const plist = try macosInfoPlist(std.testing.allocator, metadata, "demo", manifest_tool.macos_version.sdk_floor, .{});
     defer std.testing.allocator.free(plist);
     try std.testing.expect(std.mem.indexOf(u8, plist, "CFBundleDocumentTypes") != null);
     try std.testing.expect(std.mem.indexOf(u8, plist, "CFBundleTypeRole") != null);
@@ -5749,7 +5837,7 @@ test "macOS page capture usage follows each permission in bundles and dev builds
                 .display_name = "R&D",
                 .webview_permissions = .{ .camera = camera, .microphone = mic },
             };
-            const packaged = try macosInfoPlist(a, metadata, "test", "11.0");
+            const packaged = try macosInfoPlist(a, metadata, "test", "11.0", .{});
             defer a.free(packaged);
             var dev: std.Io.Writer.Allocating = .init(a);
             defer dev.deinit();
@@ -5765,4 +5853,108 @@ test "macOS page capture usage follows each permission in bundles and dev builds
     const capture: MacosPrivacy = .{ .web_microphone = false, .microphone = true };
     try capture.write(&dev.writer, true, &.{});
     try std.testing.expect(std.mem.indexOf(u8, dev.written(), "This app captures microphone audio when you start recording.") != null);
+}
+
+test "Info.plist merges root entries verbatim and replaces all four usage strings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const options: PackageOptions = .{
+        .metadata = .{ .id = "dev.example.test", .name = "test", .version = "1.0.0", .macos_info_plist = "custom.plist", .permissions = &.{"system_audio"} },
+        .output_path = "unused.app",
+        .project_dir = root,
+    };
+    const entries =
+        \\<key>Custom</key><dict><key>CFBundleName</key><array><string>A &amp; B</string><true/></array></dict>
+        \\<key>NSCameraUsageDescription</key><string>Video</string>
+        \\<key>NSMicrophoneUsageDescription</key><string>Voice</string>
+        \\<key>NSAudioCaptureUsageDescription</key><string>Audio</string>
+        \\<key>NSScreenCaptureUsageDescription</key><string>Screen</string>
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "custom.plist", .data = "<plist><dict>" ++ entries ++ "</dict></plist>" });
+    const plist = try packagedMacosInfoPlist(a, io, options, "test", "11.0");
+    try std.testing.expect(std.mem.indexOf(u8, plist, entries) != null);
+    // Parsing the result also checks that none of the defaults was duplicated.
+    _ = try xml_plist.parse(a, plist);
+    if (@import("builtin").os.tag == .macos) {
+        try tmp.dir.writeFile(io, .{ .sub_path = "Info.plist", .data = plist });
+        try std.testing.expect(runArchiveCommandQuiet(io, &.{ "plutil", "-lint", "Info.plist" }, root));
+    }
+}
+
+test "Info.plist reports managed keys and rejects missing or invalid files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const options: PackageOptions = .{
+        .metadata = .{ .id = "dev.example.test", .name = "test", .version = "1.0.0", .macos_info_plist = "input.plist" },
+        .output_path = "unused.app",
+        .project_dir = try tmp.dir.realPathFileAlloc(io, ".", a),
+    };
+    try std.testing.expectError(error.FileNotFound, packagedMacosInfoPlist(a, io, options, "test", "11.0"));
+    for ([_][]const u8{
+        "CFBundleIdentifier",     "CFBundleName",               "CFBundleDisplayName", "CFBundleExecutable", "CFBundleIconFile",         "CFBundleIconName",
+        "LSMinimumSystemVersion", "CFBundleShortVersionString", "CFBundleVersion",     "LSUIElement",        "NSHumanReadableCopyright", "CFBundleDocumentTypes",
+        "CFBundleURLTypes",       "CFBundlePackageType",
+    }) |key| {
+        const xml = try std.fmt.allocPrint(a, "<plist><dict><key>{s}</key><string>value</string></dict></plist>", .{key});
+        try tmp.dir.writeFile(io, .{ .sub_path = "input.plist", .data = xml });
+        try std.testing.expectError(error.ManagedInfoPlistKey, packagedMacosInfoPlist(a, io, options, "test", "11.0"));
+    }
+    for ([_][]const u8{
+        "bplist00", "<plist><array/></plist>", "<plist><dict>", "<plist><dict><key>A</key><true/><key>&#65;</key><false/></dict></plist>",
+    }, [_]anyerror{ error.BinaryPlist, error.InvalidPlist, error.InvalidPlist, error.DuplicatePlistKey }) |xml, expected| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "input.plist", .data = xml });
+        try std.testing.expectError(expected, packagedMacosInfoPlist(a, io, options, "test", "11.0"));
+    }
+}
+
+test "identity capture entitlements preserve explicit values and respect deny per device" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var options: PackageOptions = .{
+        .metadata = .{ .id = "dev.example.test", .name = "test", .version = "1.0.0" },
+        .output_path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "Test.app" }),
+        .signing = .{ .mode = .identity, .identity = "Test identity" },
+    };
+    const camera = "com.apple.security.device.camera";
+    const microphone = "com.apple.security.device.audio-input";
+    const cwd = std.Io.Dir.cwd();
+    const source = "<plist><dict><key>" ++ camera ++ "</key><false/><key>Extra</key><integer>3</integer></dict></plist>";
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.entitlements", .data = source });
+    for ([_]bool{ false, true }) |deny_camera| {
+        for ([_]bool{ false, true }) |deny_mic| {
+            options.metadata.webview_permissions.camera = if (deny_camera) "deny" else "ask";
+            options.metadata.webview_permissions.microphone = if (deny_mic) "deny" else "allow";
+            const path = (try stageCaptureEntitlements(a, io, options)) orelse {
+                try std.testing.expect(deny_camera and deny_mic);
+                continue;
+            };
+            defer cwd.deleteFile(io, path) catch {};
+            const staged = try readXmlPlist(a, io, path);
+            try std.testing.expectEqual(!deny_camera, staged.keys.contains(camera));
+            try std.testing.expectEqual(!deny_mic, staged.keys.contains(microphone));
+        }
+    }
+    options.metadata.webview_permissions = .{};
+    options.signing.entitlements = try tmp.dir.realPathFileAlloc(io, "app.entitlements", a);
+    const merged = (try stageCaptureEntitlements(a, io, options)).?;
+    defer cwd.deleteFile(io, merged) catch {};
+    const staged = try readXmlPlist(a, io, merged);
+    try std.testing.expectEqual(3, staged.keys.count());
+    try std.testing.expect(std.mem.indexOf(u8, staged.entries, "<key>" ++ camera ++ "</key><false/>") != null);
+    try std.testing.expectEqualStrings(source, try readPath(a, io, options.signing.entitlements.?));
+    options.signing.mode = .adhoc;
+    try std.testing.expect(try stageCaptureEntitlements(a, io, options) == null);
 }

@@ -1,8 +1,8 @@
 const std = @import("std");
-const entitlement_keys = @import("entitlement_keys.zig");
+const xml_plist = @import("xml_plist.zig");
 
 test {
-    _ = entitlement_keys;
+    _ = xml_plist;
 }
 
 /// The outcome of one signing-pipeline tool run. `message` is always
@@ -213,8 +213,8 @@ pub fn warnIfDroppingEntitlements(allocator: std.mem.Allocator, io: std.Io, targ
     var keys: std.StringArrayHashMapUnmanaged(void) = .empty;
     while (slices.next()) |arch| {
         const xml = displayOutput(temp, io, &.{ "codesign", "-d", "--architecture", arch, "--entitlements", "-", "--xml", target.app_path }) orelse continue;
-        const names = entitlement_keys.parse(temp, xml) catch continue;
-        for (names) |name| keys.put(temp, name, {}) catch return;
+        const plist = xml_plist.parse(temp, xml) catch continue;
+        for (plist.keys.keys()) |name| keys.put(temp, name, {}) catch return;
     }
     const lost = droppedEntitlements(target.entitlements, keys.keys()) orelse return;
     const list = std.mem.join(temp, ", ", lost) catch return;
