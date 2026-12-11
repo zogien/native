@@ -1186,6 +1186,10 @@ fn readXmlPlist(arena: std.mem.Allocator, io: std.Io, path: []const u8) !xml_pli
         std.debug.print("error: could not read plist '{s}' ({t})\n", .{ path, err });
         return err;
     };
+    return parseXmlPlist(arena, path, source);
+}
+
+fn parseXmlPlist(arena: std.mem.Allocator, path: []const u8, source: []const u8) !xml_plist.Dictionary {
     return xml_plist.parse(arena, source) catch |err| {
         switch (err) {
             error.BinaryPlist => std.debug.print("error: binary plist '{s}'; convert it with plutil -convert xml1 \"{s}\"\n", .{ path, path }),
@@ -2443,13 +2447,28 @@ fn macosSigningPlan(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, optio
     return .{ .targets = plan.items, .external_bin_count = external_bin_count };
 }
 
+fn readSigningEntitlements(arena: std.mem.Allocator, io: std.Io, path: []const u8) !xml_plist.Dictionary {
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ "/usr/bin/plutil", "-convert", "xml1", "-o", "-", "--", path },
+        .stdout_limit = .limited(128 * 1024 * 1024),
+    }) catch |err| {
+        std.debug.print("error: could not convert entitlements '{s}' with plutil ({t})\n", .{ path, err });
+        return err;
+    };
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("error: plutil could not convert entitlements '{s}': {s}{s}\n", .{ path, result.stderr, result.stdout });
+        return error.InvalidPlist;
+    }
+    return parseXmlPlist(arena, path, result.stdout);
+}
+
 /// Stage only the outer app's entitlements, beside the bundle so the
 /// temporary file is never sealed or shipped. The caller removes it.
 fn stageCaptureEntitlements(arena: std.mem.Allocator, io: std.Io, options: PackageOptions) !?[]const u8 {
     if (options.signing.mode != .identity or options.signing.identity == null) return null;
     const privacy = macosPrivacy(options.metadata);
     if (!privacy.web_camera and !privacy.web_microphone) return null;
-    const custom: xml_plist.Dictionary = if (options.signing.entitlements) |path| try readXmlPlist(arena, io, path) else .{};
+    const custom: xml_plist.Dictionary = if (options.signing.entitlements) |path| try readSigningEntitlements(arena, io, path) else .{};
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.print("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n{s}", .{custom.entries});
     const camera_key = "com.apple.security.device.camera";
@@ -5973,7 +5992,7 @@ test "Info.plist reports managed keys and rejects missing or invalid files" {
     }
 }
 
-test "identity capture entitlements preserve explicit values and respect deny per device" {
+test "identity capture entitlements respect deny per device" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -5988,8 +6007,6 @@ test "identity capture entitlements preserve explicit values and respect deny pe
     const camera = "com.apple.security.device.camera";
     const microphone = "com.apple.security.device.audio-input";
     const cwd = std.Io.Dir.cwd();
-    const source = "<plist><dict><key>" ++ camera ++ "</key><false/><key>Extra</key><integer>3</integer></dict></plist>";
-    try tmp.dir.writeFile(io, .{ .sub_path = "app.entitlements", .data = source });
     for ([_]bool{ false, true }) |deny_camera| {
         for ([_]bool{ false, true }) |deny_mic| {
             options.metadata.webview_permissions.camera = if (deny_camera) "deny" else "ask";
@@ -6004,14 +6021,64 @@ test "identity capture entitlements preserve explicit values and respect deny pe
             try std.testing.expectEqual(!deny_mic, staged.keys.contains(microphone));
         }
     }
-    options.metadata.webview_permissions = .{};
-    options.signing.entitlements = try tmp.dir.realPathFileAlloc(io, "app.entitlements", a);
-    const merged = (try stageCaptureEntitlements(a, io, options)).?;
-    defer cwd.deleteFile(io, merged) catch {};
-    const staged = try readXmlPlist(a, io, merged);
-    try std.testing.expectEqual(3, staged.keys.count());
-    try std.testing.expect(std.mem.indexOf(u8, staged.entries, "<key>" ++ camera ++ "</key><false/>") != null);
-    try std.testing.expectEqualStrings(source, try readPath(a, io, options.signing.entitlements.?));
-    options.signing.mode = .adhoc;
+    options.signing.entitlements = "unstaged.entitlements";
+    options.metadata.webview_permissions = .{ .camera = "deny", .microphone = "deny" };
     try std.testing.expect(try stageCaptureEntitlements(a, io, options) == null);
+    options.signing.mode = .adhoc;
+    options.metadata.webview_permissions = .{};
+    try std.testing.expect(try stageCaptureEntitlements(a, io, options) == null);
+}
+
+test "identity capture entitlements normalize app plists without modifying the source" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const input = try std.fs.path.join(a, &.{ root, "app entitlements.plist" });
+    const options: PackageOptions = .{
+        .metadata = .{ .id = "dev.example.test", .name = "test", .version = "1.0.0" },
+        .output_path = try std.fs.path.join(a, &.{ root, "Test.app" }),
+        .signing = .{ .mode = .identity, .identity = "Test identity", .entitlements = input },
+    };
+    const dict = "<plist><dict>";
+    const camera = "<key>com.apple.security.device.camera</key>";
+    const extra = "<key>Extra</key><string>keep</string>";
+    const end = "</dict></plist>";
+    const standard = dict ++ camera ++ "<false/>" ++ extra ++ end;
+    const Case = struct { xml: []const u8, binary: bool = false, overlay_error: anyerror = error.InvalidPlist };
+    for ([_]Case{
+        .{ .xml = "\n<?xml version=\"1.0\"?>" ++ standard },
+        .{ .xml = "<!-- see --deep -->" ++ standard },
+        .{ .xml = "<?xml version=\"1.0\" encoding=\"us-ascii\"?>" ++ standard },
+        .{ .xml = dict ++ camera ++ "<false/><key>Extra</key><string id=\"a\">keep</string>" ++ end },
+        .{ .xml = dict ++ camera ++ "<true/>" ++ camera ++ "<false/>" ++ extra ++ end, .overlay_error = error.DuplicatePlistKey },
+        .{ .xml = standard, .binary = true, .overlay_error = error.BinaryPlist },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "app entitlements.plist", .data = case.xml });
+        if (case.binary) try std.testing.expect(runArchiveCommandQuiet(io, &.{ "/usr/bin/plutil", "-convert", "binary1", input }, null));
+        const source = try readPath(a, io, input);
+        try std.testing.expectError(case.overlay_error, xml_plist.parse(a, source));
+        const merged = (try stageCaptureEntitlements(a, io, options)).?;
+        defer std.Io.Dir.cwd().deleteFile(io, merged) catch {};
+        try std.testing.expect(runArchiveCommandQuiet(io, &.{ "/usr/bin/plutil", "-lint", merged }, null));
+        const staged = try readXmlPlist(a, io, merged);
+        try std.testing.expectEqual(3, staged.keys.count());
+        const json = try std.process.run(a, io, .{ .argv = &.{ "/usr/bin/plutil", "-convert", "json", "-o", "-", merged } });
+        try std.testing.expect(json.term == .exited and json.term.exited == 0);
+        const values = try std.json.parseFromSliceLeaky(struct {
+            @"com.apple.security.device.camera": bool,
+            @"com.apple.security.device.audio-input": bool,
+            Extra: []const u8,
+        }, a, json.stdout, .{});
+        try std.testing.expect(!values.@"com.apple.security.device.camera");
+        try std.testing.expect(values.@"com.apple.security.device.audio-input");
+        try std.testing.expectEqualStrings("keep", values.Extra);
+        try std.testing.expectEqualSlices(u8, source, try readPath(a, io, input));
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "app entitlements.plist", .data = "<plist><dict><key>Missing</key></dict></plist>" });
+    try std.testing.expectError(error.InvalidPlist, stageCaptureEntitlements(a, io, options));
 }
