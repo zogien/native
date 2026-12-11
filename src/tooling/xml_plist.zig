@@ -186,7 +186,7 @@ const Reader = struct {
             try self.trivia();
             if (self.starts("</dict")) return;
             try self.require("<key");
-            const name = if (try self.endOpeningTag()) "" else try self.scalar("key");
+            const name = if (try self.endOpeningTag()) "" else try self.readText("key");
             if ((try keys.getOrPut(self.arena, name)).found_existing) return error.DuplicatePlistKey;
             try self.trivia();
             try self.value(depth + 1);
@@ -210,10 +210,30 @@ const Reader = struct {
             }
         }
         if (self.eat("<integer")) return self.integer();
-        inline for (.{ "true", "false", "string", "data", "real", "date" }) |tag| {
+        inline for (.{ "string", "real" }) |tag| {
             if (self.eat("<" ++ tag)) {
-                const text = if (try self.endOpeningTag()) "" else try self.scalar(tag);
-                return validateScalar(tag, text, self.arena);
+                const decoded = if (try self.endOpeningTag()) "" else try self.readText(tag);
+                if (comptime std.mem.eql(u8, tag, "real")) try validateReal(decoded);
+                return;
+            }
+        }
+        inline for (.{ "true", "false", "date", "data" }) |tag| {
+            if (self.eat("<" ++ tag)) {
+                const raw = if (try self.endOpeningTag()) "" else contents: {
+                    const bytes = std.mem.sliceTo(self.rest, '<');
+                    self.rest = self.rest[bytes.len..];
+                    try self.close(tag);
+                    break :contents bytes;
+                };
+                if (comptime std.mem.eql(u8, tag, "date")) {
+                    const pattern = "dddd-dd-ddTdd:dd:ddZ";
+                    if (raw.len != pattern.len) return error.InvalidPlist;
+                    for (raw, pattern) |c, p| if (!(if (p == 'd') std.ascii.isDigit(c) else c == p)) return error.InvalidPlist;
+                } else if (comptime std.mem.eql(u8, tag, "data")) {
+                    const decoder = std.base64.standard.decoderWithIgnore(whitespace);
+                    _ = decoder.decode(try self.arena.alloc(u8, decoder.calcSizeUpperBound(raw.len)), raw) catch return error.InvalidPlist;
+                } else if (raw.len != 0) return error.InvalidPlist;
+                return;
             }
         }
         return error.InvalidPlist;
@@ -235,7 +255,7 @@ const Reader = struct {
         try self.close("integer");
     }
 
-    fn scalar(self: *Reader, comptime tag: []const u8) ParseError![]const u8 {
+    fn readText(self: *Reader, comptime tag: []const u8) ParseError![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         while (true) {
             const end = std.mem.indexOfAny(u8, self.rest, "<&\r") orelse return error.InvalidPlist;
@@ -254,10 +274,6 @@ const Reader = struct {
                 var bytes: [4]u8 = undefined;
                 const len = std.unicode.utf8Encode(cp, &bytes) catch return error.InvalidPlist;
                 try out.appendSlice(self.arena, bytes[0..len]);
-            } else if (self.eat("<!--")) {
-                try self.comment();
-            } else if (self.eat("<?")) {
-                try self.instruction();
             } else if (self.eat("<![CDATA[")) {
                 const data = try self.through("]]>");
                 var lines = std.mem.splitScalar(u8, data, '\r');
@@ -287,20 +303,79 @@ fn entity(name: []const u8) !u21 {
     return cp;
 }
 
-fn validateScalar(comptime tag: []const u8, value: []const u8, arena: std.mem.Allocator) !void {
-    const text = std.mem.trim(u8, value, whitespace);
-    if (comptime std.mem.eql(u8, tag, "real")) {
-        if (std.mem.indexOfAny(u8, text, "_xX") != null) return error.InvalidPlist;
-        _ = std.fmt.parseFloat(f64, text) catch return error.InvalidPlist;
-    } else if (comptime std.mem.eql(u8, tag, "date")) {
-        const pattern = "dddd-dd-ddTdd:dd:ddZ";
-        if (text.len != pattern.len) return error.InvalidPlist;
-        for (text, pattern) |c, p| if (!(if (p == 'd') std.ascii.isDigit(c) else c == p)) return error.InvalidPlist;
-    } else if (comptime std.mem.eql(u8, tag, "data")) {
-        const decoder = std.base64.standard.decoderWithIgnore(whitespace);
-        _ = decoder.decode(try arena.alloc(u8, decoder.calcSizeUpperBound(text.len)), text) catch return error.InvalidPlist;
-    } else if (comptime !std.mem.eql(u8, tag, "string")) {
-        if (value.len != 0) return error.InvalidPlist;
+fn validateReal(value: []const u8) !void {
+    // CoreFoundation recognizes these literals only when they occupy the whole value.
+    for ([_][]const u8{ "nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity" }) |literal| {
+        if (std.ascii.eqlIgnoreCase(value, literal)) return;
+    }
+    const decimal = std.mem.trimStart(u8, value, whitespace);
+    for (decimal) |c| switch (c) {
+        '0'...'9', '.', '-', '+', 'e', 'E' => {},
+        else => return error.InvalidPlist,
+    };
+    _ = std.fmt.parseFloat(f64, decimal) catch return error.InvalidPlist;
+}
+
+// The macOS packaging test also lints the generated Info.plist for each entry.
+pub const accepted_scalar_entries = [_][]const u8{
+    "<key><![CDATA[A&B]]></key><true/>",
+    "<key>A&amp;B&#67;</key><true/>",
+    "<key>S</key><string>a<![CDATA[<b>]]>c</string>",
+    "<key>R</key><real>  1.5</real>",
+    "<key>R</key><real>1&#46;5</real>",
+    "<key>R</key><real><![CDATA[1.5]]></real>",
+    "<key>R</key><real>nan</real>",
+    "<key>R</key><real>NaN</real>",
+    "<key>R</key><real>+infinity</real>",
+    "<key>R</key><real>inf</real>",
+    "<key>R</key><real>-inf</real>",
+    "<key>R</key><real>1e3</real>",
+    "<key>R</key><real>.5</real>",
+    "<key>R</key><real>1.</real>",
+    "<key>T</key><true></true>",
+    "<key>F</key><false></false>",
+    "<key>B</key><data>\n\tQQ==\n\t</data>",
+    "<key>D</key><date>2026-01-01T00:00:00Z</date>",
+    "<key>S</key><string/>",
+    "<key/><true/>",
+    "<key>A</key><!-- --><?pi?><array><!-- c --><?pi x?><false/></array>",
+};
+
+test "scalar markup and whitespace follow each plist value type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const format = "<plist version=\"1.0\"><dict>{s}</dict></plist>";
+    for (accepted_scalar_entries) |entry| {
+        const parsed = try parse(a, try std.fmt.allocPrint(a, format, .{entry}));
+        try std.testing.expectEqualStrings(entry, parsed.entries);
+    }
+    for ([_][]const u8{
+        "<key>A</key><string>x<!-- c --></string>",
+        "<key>A<!-- c --></key><true/>",
+        "<key>K<?pi?></key><true/>",
+        "<key>S</key><string>a<?pi x?>c</string>",
+        "<key>F</key><true><!----></true>",
+        "<key>F</key><false><![CDATA[]]></false>",
+        "<key>T</key><true> </true>",
+        "<key>D</key><date>\n  2026-01-01T00:00:00Z\n</date>",
+        "<key>D</key><date>2026-01-01T00:00:00&#90;</date>",
+        "<key>D</key><date><![CDATA[2026-01-01T00:00:00Z]]></date>",
+        "<key>D</key><date>2026-01-01T00:00:00Z<!----></date>",
+        "<key>D</key><date/>",
+        "<key>B</key><data><!-- c -->QQ==</data>",
+        "<key>B</key><data><![CDATA[QQ==]]></data>",
+        "<key>B</key><data>QQ==<?pi?></data>",
+        "<key>B</key><data>QQ&#61;&#61;</data>",
+        "<key>R</key><real>1.5\n</real>",
+        "<key>R</key><real>-nan</real>",
+        "<key>R</key><real>+nan</real>",
+        "<key>R</key><real> inf</real>",
+        "<key>R</key><real>1e</real>",
+        "<key>R</key><real>1<!-- c -->.5</real>",
+        "<key>R</key><real>1<?pi?>.5</real>",
+    }) |entry| {
+        try std.testing.expectError(error.InvalidPlist, parse(a, try std.fmt.allocPrint(a, format, .{entry})));
     }
 }
 

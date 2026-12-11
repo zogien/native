@@ -5887,6 +5887,33 @@ test "Info.plist merges root entries verbatim and replaces all four usage string
     }
 }
 
+test "Info.plist passes plutil with every accepted scalar overlay" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const options: PackageOptions = .{
+        .metadata = .{ .id = "dev.example.test", .name = "test", .version = "1.0.0", .macos_info_plist = "overlay.plist" },
+        .output_path = "unused.app",
+        .project_dir = root,
+    };
+    for (xml_plist.accepted_scalar_entries) |entry| {
+        const overlay = try std.fmt.allocPrint(a, "<plist><dict>{s}</dict></plist>", .{entry});
+        try tmp.dir.writeFile(io, .{ .sub_path = "overlay.plist", .data = overlay });
+        const plist = try packagedMacosInfoPlist(a, io, options, "test", "11.0");
+        try std.testing.expect(std.mem.indexOf(u8, plist, entry) != null);
+        try tmp.dir.writeFile(io, .{ .sub_path = "Info.plist", .data = plist });
+        if (!runArchiveCommandQuiet(io, &.{ "/usr/bin/plutil", "-lint", "Info.plist" }, root)) {
+            std.debug.print("plutil rejected packaged entry: {s}\n", .{entry});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "macOS packaging rejects a newline after an overlay integer before signing or staging" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
