@@ -2437,6 +2437,14 @@ static bool holdsWebViewEngine(const ChildWebView &webview) {
 #endif
 }
 
+/* Opens a page's external link in the system browser; a test replaces it
+ * to see the URL without starting a browser. */
+static void shellOpenExternalUrl(const std::wstring &url) {
+    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+using OpenExternalUrlFn = void (*)(const std::wstring &);
+OpenExternalUrlFn g_open_external_url = shellOpenExternalUrl;
+
 static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
     switch (event.kind) {
         case DeferredWebViewEvent::Kind::ProcessGone: {
@@ -2537,7 +2545,7 @@ static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
             /* The shell may show UI of its own (an app picker), which is
              * why this waits for the loop rather than running inside
              * NavigationStarting. */
-            ShellExecuteW(nullptr, L"open", event.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            g_open_external_url(event.url);
             return;
         case DeferredWebViewEvent::Kind::Download: {
             /* Reported even after its view closed: the download goes on in
@@ -6277,6 +6285,9 @@ template <> struct WebView2HandlerIid<ICoreWebView2WebResourceRequestedEventHand
 template <> struct WebView2HandlerIid<ICoreWebView2NavigationStartingEventHandler> {
     static const GUID &value() { return kNativeSdkIID_NavigationStartingHandler; }
 };
+template <> struct WebView2HandlerIid<ICoreWebView2NewWindowRequestedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2NewWindowRequestedEventHandler; }
+};
 template <> struct WebView2HandlerIid<ICoreWebView2ProcessFailedEventHandler> {
     static const GUID &value() { return IID_ICoreWebView2ProcessFailedEventHandler; }
 };
@@ -7220,6 +7231,31 @@ static int webViewGoneReason(COREWEBVIEW2_PROCESS_FAILED_REASON reason) {
     }
 }
 
+/* A page asked for a new window: a target=_blank link, window.open, or a
+ * Ctrl, Shift or middle click. WebViews open none of their own. An external
+ * URL that security.navigation.external_links allows goes to the system
+ * browser, as it would from the page itself; anything else is dropped with a
+ * note on stderr. Only the origin is printed, since query strings can carry
+ * tokens. A blob: URL is judged by the origin inside it. */
+static void refuseNewWindow(Host *host, const ChildWebView *webview, const std::wstring &uri_wide) {
+    const std::string uri = narrow(uri_wide);
+    const std::string policy_uri = uri.rfind("blob:", 0) == 0 ? uri.substr(5) : uri;
+    const bool blank = policy_uri.empty() || policy_uri.rfind("about:", 0) == 0;
+    const bool own = blank || (webview && isInternalAssetUrl(*webview, policy_uri)) || policyListMatches(host->allowed_origins, policy_uri);
+    if (!own && host->external_link_action == 1 && policyListMatches(host->allowed_external_urls, uri)) {
+        DeferredWebViewEvent event;
+        event.kind = DeferredWebViewEvent::Kind::OpenExternal;
+        event.url = uri_wide;
+        queueWebViewEvent(host, std::move(event));
+        return;
+    }
+    const std::string shown = blank ? (policy_uri.empty() ? std::string("about:blank") : policy_uri) : originForUrl(policy_uri);
+    if (own)
+        fprintf(stderr, "native-sdk: blocked a new window for %s: WebViews open no windows of their own; open app windows through the window API\n", shown.c_str());
+    else
+        fprintf(stderr, "native-sdk: blocked a new window for %s: security.navigation.external_links does not allow it\n", shown.c_str());
+}
+
 /* Start the view's engine. A failure returned here happened before any
  * callback was queued; later failures arrive through failChildWebViewLaunch. */
 static HRESULT createChildWebView(Host *host, const std::string &key) {
@@ -7565,6 +7601,26 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 args->put_Cancel(TRUE);
                                 return S_OK;
                             }).Get(), &token);
+                        EventRegistrationToken new_window_token = {};
+                        found->second.webview->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+                            [host, key, lifetime](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *args) -> HRESULT {
+                                if (!args) return S_OK;
+                                /* Handled with no NewWindow set: WebView2 opens
+                                 * no popup of its own and window.open returns
+                                 * null. Set first, so a closing view opens none
+                                 * either. */
+                                args->put_Handled(TRUE);
+                                auto token = lifetime.lock();
+                                if (!token || !token->alive) return S_OK;
+                                WebViewCallbackScope scope(host);
+                                LPWSTR uri_bytes = nullptr;
+                                if (FAILED(args->get_Uri(&uri_bytes))) return S_OK;
+                                std::wstring uri_wide = uri_bytes ? std::wstring(uri_bytes) : std::wstring();
+                                if (uri_bytes) CoTaskMemFree(uri_bytes);
+                                auto found = host->webviews.find(key);
+                                refuseNewWindow(host, found == host->webviews.end() ? nullptr : &found->second, uri_wide);
+                                return S_OK;
+                            }).Get(), &new_window_token);
                         if (!found->second.window_drag_regions) loadWebViewSource(found->second);
                     }
                     return S_OK;

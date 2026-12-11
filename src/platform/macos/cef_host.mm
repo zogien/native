@@ -206,6 +206,7 @@ public:
     void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode, const CefString& errorText, const CefString& failedUrl) override;
     void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status, int error_code, const CefString& error_string) override;
     bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, bool user_gesture, bool is_redirect) override;
+    bool OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int popup_id, const CefString& target_url, const CefString& target_frame_name, WindowOpenDisposition target_disposition, bool user_gesture, const CefPopupFeatures& popupFeatures, CefWindowInfo& windowInfo, CefRefPtr<CefClient>& client, CefBrowserSettings& settings, CefRefPtr<CefDictionaryValue>& extra_info, bool* no_javascript_access) override;
     bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefProcessId source_process, CefRefPtr<CefProcessMessage> message) override;
     std::string WebViewLabel() const {
         if (webview_key_.empty()) return "main";
@@ -858,6 +859,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 - (BOOL)isInternalURL:(NSURL *)url windowId:(uint64_t)windowId;
 - (BOOL)allowsNavigationURL:(NSURL *)url;
 - (BOOL)openExternalURLIfAllowed:(NSURL *)url;
+- (void)refuseNewWindowForURL:(NSURL *)url;
 - (NSString *)resolvedWebViewURLString:(NSString *)url windowId:(uint64_t)windowId;
 - (BOOL)createWebViewInWindow:(uint64_t)windowId label:(NSString *)label url:(NSString *)url x:(double)x y:(double)y width:(double)width height:(double)height layer:(NSInteger)layer transparent:(BOOL)transparent bridgeEnabled:(BOOL)bridgeEnabled windowDragRegions:(BOOL)windowDragRegions;
 - (BOOL)setWebViewFrameInWindow:(uint64_t)windowId label:(NSString *)label x:(double)x y:(double)y width:(double)width height:(double)height;
@@ -2096,6 +2098,30 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     return YES;
 }
 
+/* A page asked for a new window: a target=_blank link or window.open.
+ * WebViews open none of their own. An external URL that
+ * security.navigation.external_links allows goes to the system browser, as
+ * it would from the page itself; anything else is dropped with a note on
+ * stderr. Only the origin is printed, since query strings can carry tokens.
+ * A blob: URL is judged by the origin inside it. */
+- (void)refuseNewWindowForURL:(NSURL *)url {
+    NSURL *policyURL = url;
+    if ([url.scheme.lowercaseString isEqualToString:@"blob"]) {
+        NSURL *inner = [NSURL URLWithString:[url.absoluteString substringFromIndex:5]];
+        if (inner.scheme.length) policyURL = inner;
+    }
+    const BOOL own = [self allowsNavigationURL:policyURL];
+    if (!own && [self openExternalURLIfAllowed:url]) return;
+    NSString *scheme = policyURL.scheme.lowercaseString ?: @"";
+    NSString *shown = scheme.length == 0 || [scheme isEqualToString:@"about"]
+        ? (policyURL.absoluteString.length ? policyURL.absoluteString : @"about:blank")
+        : NativeSdkOriginForURL(policyURL);
+    if (own)
+        fprintf(stderr, "native-sdk: blocked a new window for %s: WebViews open no windows of their own; open app windows through the window API\n", shown.UTF8String);
+    else
+        fprintf(stderr, "native-sdk: blocked a new window for %s: security.navigation.external_links does not allow it\n", shown.UTF8String);
+}
+
 - (NSString *)resolvedWebViewURLString:(NSString *)url windowId:(uint64_t)windowId {
     NSURL *targetURL = [NSURL URLWithString:url ?: @""];
     if (!targetURL) return nil;
@@ -2596,6 +2622,30 @@ bool NativeSdkCefClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr
     NSURL *nsURL = [NSURL URLWithString:urlString];
     if ([host_ allowsNavigationURL:nsURL]) return false;
     if ([host_ openExternalURLIfAllowed:nsURL]) return true;
+    return true;
+}
+
+/* Chromium would otherwise open a popup browser of its own, sharing this
+ * client and window. Cancelling it opens nothing; window.open returns null.
+ * A link opened with a modifier key or the middle button doesn't come here:
+ * without OnOpenURLFromTab it navigates in place, under OnBeforeBrowse. */
+bool NativeSdkCefClient::OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int popup_id, const CefString& target_url, const CefString& target_frame_name, WindowOpenDisposition target_disposition, bool user_gesture, const CefPopupFeatures& popupFeatures, CefWindowInfo& windowInfo, CefRefPtr<CefClient>& client, CefBrowserSettings& settings, CefRefPtr<CefDictionaryValue>& extra_info, bool* no_javascript_access) {
+    (void)browser;
+    (void)frame;
+    (void)popup_id;
+    (void)target_frame_name;
+    (void)target_disposition;
+    (void)user_gesture;
+    (void)popupFeatures;
+    (void)windowInfo;
+    (void)client;
+    (void)settings;
+    (void)extra_info;
+    (void)no_javascript_access;
+    if (host_.didShutdown) return true;
+    std::string url = target_url.ToString();
+    NSString *urlString = [[NSString alloc] initWithBytes:url.data() length:url.size() encoding:NSUTF8StringEncoding] ?: @"";
+    [host_ refuseNewWindowForURL:urlString.length ? [NSURL URLWithString:urlString] : nil];
     return true;
 }
 

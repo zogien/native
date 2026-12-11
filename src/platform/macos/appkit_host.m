@@ -1383,6 +1383,7 @@ API_AVAILABLE(macos(11.3))
 - (void)setAllowedNavigationOrigins:(NSArray<NSString *> *)origins externalURLs:(NSArray<NSString *> *)externalURLs externalAction:(NSInteger)externalAction;
 - (BOOL)allowsNavigationURL:(NSURL *)url;
 - (BOOL)openExternalURLIfAllowed:(NSURL *)url;
+- (void)refuseNewWindowForURL:(NSURL *)url;
 - (void)emitNavigationForWebView:(WKWebView *)webView url:(NSURL *)url;
 - (void)receiveBridgeMessage:(WKScriptMessage *)message windowId:(uint64_t)windowId webViewLabel:(NSString *)webViewLabel;
 - (void)completeBridgeWithResponse:(NSString *)response;
@@ -12758,6 +12759,30 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
     return YES;
 }
 
+/* A page asked for a new window: a target=_blank link or form, or
+ * window.open. WebViews open none of their own. An external URL that
+ * security.navigation.external_links allows goes to the system browser, as
+ * it would from the page itself; anything else is dropped with a note on
+ * stderr. Only the origin is printed, since query strings can carry
+ * tokens. A blob: URL is judged by the origin inside it. */
+- (void)refuseNewWindowForURL:(NSURL *)url {
+    NSURL *policyURL = url;
+    if ([url.scheme.lowercaseString isEqualToString:@"blob"]) {
+        NSURL *inner = [NSURL URLWithString:[url.absoluteString substringFromIndex:5]];
+        if (inner.scheme.length) policyURL = inner;
+    }
+    const BOOL own = [self allowsNavigationURL:policyURL];
+    if (!own && [self openExternalURLIfAllowed:url]) return;
+    NSString *scheme = policyURL.scheme.lowercaseString ?: @"";
+    NSString *shown = scheme.length == 0 || [scheme isEqualToString:@"about"]
+        ? (policyURL.absoluteString.length ? policyURL.absoluteString : @"about:blank")
+        : NativeSdkOriginForURL(policyURL);
+    if (own)
+        fprintf(stderr, "native-sdk: blocked a new window for %s: WebViews open no windows of their own; open app windows through the window API\n", shown.UTF8String);
+    else
+        fprintf(stderr, "native-sdk: blocked a new window for %s: security.navigation.external_links does not allow it\n", shown.UTF8String);
+}
+
 - (void)emitNavigationForWebView:(WKWebView *)webView url:(NSURL *)url {
     if (!webView || !url) return;
     uint64_t windowId = 1;
@@ -12816,6 +12841,15 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
             policyURL = [NSURL URLWithString:[url.absoluteString substringFromIndex:5]];
             if (!policyURL.scheme.length) policyURL = url;
         }
+    }
+    /* A target=_blank link or form asks here first, with no target frame,
+     * and would then ask the UI delegate for a new web view. WebViews open
+     * no windows of their own, and no navigation is reported: this view
+     * stays where it is. */
+    if (!navigationAction.targetFrame && !download) {
+        [self refuseNewWindowForURL:url];
+        decisionHandler(WKNavigationActionPolicyCancel);
+        return;
     }
     BOOL inlineDownload = download && [url.scheme.lowercaseString isEqual:@"data"];
     if ((mainFrame || download) && !inlineDownload && ![self allowsNavigationURL:policyURL]) {
@@ -14462,6 +14496,15 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
 @end
 
 @implementation NativeSdkPageUI
+
+/* window.open: WebKit asks for a new web view without asking the navigation
+ * delegate first. Returning nil opens nothing, and the page's window.open
+ * returns null. */
+- (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+    forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
+    if (view.UIDelegate == self && self.host && !self.host.didShutdown) [self.host refuseNewWindowForURL:action.request.URL];
+    return nil;
+}
 
 - (void)webView:(WKWebView *)view requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
     initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type
