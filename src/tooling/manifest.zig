@@ -81,6 +81,7 @@ pub const Metadata = struct {
     updates: UpdateMetadata = .{},
     external_bin: []const raw_manifest.ExternalBin = &.{},
     resources: []const raw_manifest.Resource = &.{},
+    macos_info_plist: ?[]const u8 = null,
     dmg: DmgMetadata = .{},
     installer: InstallerMetadata = .{},
     /// The manifest's `signing.windows.command`.
@@ -251,6 +252,7 @@ pub const Metadata = struct {
         if (self.updates.mode) |value| allocator.free(value);
         std.zon.parse.free(allocator, self.external_bin);
         std.zon.parse.free(allocator, self.resources);
+        if (self.macos_info_plist) |value| allocator.free(value);
         if (self.dmg.volume_name) |value| allocator.free(value);
         if (self.dmg.background) |value| allocator.free(value);
         for (self.dmg.items) |item| {
@@ -875,6 +877,8 @@ fn zonParseFailureMessage(allocator: std.mem.Allocator, source: []const u8) ?[]c
 
 fn parseFailureMessage(allocator: std.mem.Allocator, path: []const u8, source: []const u8, err: anyerror) []const u8 {
     switch (err) {
+        error.InvalidInfoPlistType => return "info_plist.macos must be a string",
+        error.InvalidInfoPlistPath => return "info_plist.macos must be a project-relative path",
         error.WindowsMinimum, error.LinuxMinimum, error.IosMinimum, error.AndroidMinimum => return macos_version.message(@errorCast(err)),
         else => {},
     }
@@ -897,8 +901,7 @@ pub fn parseText(allocator: std.mem.Allocator, source: []const u8) !Metadata {
     defer arena.deinit();
     const scratch = arena.allocator();
     const source_z = try scratch.dupeZ(u8, source);
-    @setEvalBranchQuota(4000);
-    const raw = try std.zon.parse.fromSliceAlloc(RawManifest, scratch, source_z, null, .{});
+    const raw = try raw_manifest.parseZon(scratch, source_z);
     return metadataFromRaw(allocator, raw);
 }
 
@@ -915,6 +918,7 @@ pub fn parseTextForPath(allocator: std.mem.Allocator, path: []const u8, source: 
 }
 
 fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
+    if (raw.info_plist.macos) |path| validateRelativePath(path) catch return error.InvalidInfoPlistPath;
     const macos_minimum = try raw.minimum_os_version.declaration();
     if (raw.assets.fonts.len > 8) return error.TooManyFontAssets;
     for (raw.assets.fonts, 0..) |font, index| {
@@ -966,6 +970,7 @@ fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
         .updates = try duplicateRawUpdates(allocator, raw.updates),
         .external_bin = try duplicateExternalBins(allocator, raw.external_bin),
         .resources = try duplicateResources(allocator, raw.resources),
+        .macos_info_plist = try duplicateOptionalString(allocator, raw.info_plist.macos),
         .dmg = try convertRawDmg(allocator, raw.dmg),
         .installer = try convertRawInstaller(allocator, raw.installer),
         .windows_sign_command = try duplicateOptionalString(allocator, raw.signing.windows.command),
@@ -4920,4 +4925,25 @@ test "a macOS minimum declaration leaves the targeted platforms and their checks
             }
         }
     }
+}
+
+test "info_plist.macos accepts a project-relative file in JSON and ZON" {
+    const a = std.testing.allocator;
+    const json = "{\"id\":\"dev.example.app\",\"name\":\"demo\",\"version\":\"1.0.0\",\"info_plist\":";
+    const zon = ".{ .id=\"dev.example.app\", .name=\"demo\", .version=\"1.0.0\", .info_plist=";
+    const from_json = try parseJsonText(a, json ++ "{\"macos\":\"os/app.plist\"}}");
+    defer from_json.deinit(a);
+    const from_zon = try parseText(a, zon ++ ".{ .macos=\"os/app.plist\" }}");
+    defer from_zon.deinit(a);
+    try std.testing.expectEqualStrings("os/app.plist", from_json.macos_info_plist.?);
+    try std.testing.expectEqualStrings("os/app.plist", from_zon.macos_info_plist.?);
+    try std.testing.expectError(error.UnknownField, parseJsonText(a, json ++ "{\"ios\":\"a\"}}"));
+    try std.testing.expectError(error.ParseZon, parseText(a, zon ++ ".{ .ios=\"a\" }}"));
+    try std.testing.expectError(error.UnexpectedToken, parseJsonText(a, json ++ "{\"macos\":true}}"));
+    try std.testing.expectError(error.ParseZon, parseText(a, zon ++ ".{ .macos=true }}"));
+    try std.testing.expectError(error.UnexpectedToken, parseJsonText(a, json ++ "{\"macos\":[65]}}"));
+    try std.testing.expectError(error.InvalidInfoPlistType, parseText(a, zon ++ ".{ .macos=.{65} }}"));
+    try std.testing.expectError(error.InvalidInfoPlistType, parseText(a, zon ++ ".{ .macos=null }}"));
+    try std.testing.expectError(error.InvalidInfoPlistPath, parseJsonText(a, json ++ "{\"macos\":\"/Info.plist\"}}"));
+    try std.testing.expectError(error.InvalidInfoPlistPath, parseText(a, zon ++ ".{ .macos=\"../Info.plist\" }}"));
 }

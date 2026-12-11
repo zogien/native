@@ -12,7 +12,7 @@ pub fn convertAlloc(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
     // valid u64 manifest value before the generated ZON module sees it.
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), source, .{ .parse_numbers = false });
     if (root != .object) return error.ExpectedObject;
-    try validateValue(root);
+    try validateRoot(root);
 
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
@@ -26,11 +26,21 @@ pub fn validateSource(allocator: std.mem.Allocator, source: []const u8) !void {
     defer arena.deinit();
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), source, .{ .parse_numbers = false });
     if (root != .object) return error.ExpectedObject;
-    try validateValue(root);
+    try validateRoot(root);
 }
 
 pub fn isJsonPath(path: []const u8) bool {
     return std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".json");
+}
+
+fn validateRoot(root: std.json.Value) !void {
+    try validateValue(root);
+    if (root.object.get("info_plist")) |plist| {
+        if (plist != .object) return error.UnexpectedToken;
+        if (plist.object.get("macos")) |path| {
+            if (path != .string) return error.UnexpectedToken;
+        }
+    }
 }
 
 fn validateValue(value: std.json.Value) !void {

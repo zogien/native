@@ -1,3 +1,4 @@
+const std = @import("std");
 const web_engine = @import("web_engine.zig");
 
 pub const RawManifest = struct {
@@ -11,6 +12,7 @@ pub const RawManifest = struct {
     description: ?[]const u8 = null,
     version: []const u8,
     icons: []const []const u8 = &.{},
+    info_plist: struct { macos: ?[]const u8 = null } = .{},
     minimum_os_version: @import("macos_version.zig").Settings = .{},
     platforms: ?[]const []const u8 = null,
     permissions: []const []const u8 = &.{},
@@ -63,6 +65,30 @@ pub const RawManifest = struct {
     signing: RawSigning = .{},
     webview: RawWebView = .{},
 };
+
+/// ZON's typed decoder also accepts a byte-array literal for a []const u8
+/// and null for an optional. A supplied plist path must be a string literal.
+pub fn parseZon(arena: std.mem.Allocator, source: [:0]const u8) !RawManifest {
+    var diag: std.zon.parse.Diagnostics = .{};
+    defer diag.deinit(arena);
+    @setEvalBranchQuota(4000);
+    const raw = try std.zon.parse.fromSliceAlloc(RawManifest, arena, source, &diag, .{});
+    if (zonField(diag.zoir, .root, "info_plist")) |plist| {
+        if (zonField(diag.zoir, plist, "macos")) |path| {
+            if (path.get(diag.zoir) != .string_literal) return error.InvalidInfoPlistType;
+        }
+    }
+    return raw;
+}
+
+fn zonField(zoir: std.zig.Zoir, parent: std.zig.Zoir.Node.Index, field: []const u8) ?std.zig.Zoir.Node.Index {
+    const node = parent.get(zoir);
+    if (node != .struct_literal) return null;
+    for (node.struct_literal.names, 0..) |name, i| {
+        if (std.mem.eql(u8, name.get(zoir), field)) return node.struct_literal.vals.at(@intCast(i));
+    }
+    return null;
+}
 
 /// Which browser behaviors an app's WebViews keep. The defaults are
 /// WebView2's own, except page zoom and swipe navigation, which stay off,

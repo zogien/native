@@ -19,6 +19,13 @@
       "uniqueItems": true,
       "items": { "enum": ["macos", "linux", "windows", "ios", "android", "web"] }
     },
+    "info_plist": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "macos": { "type": "string", "description": "Project-relative XML plist to merge into the packaged macOS Info.plist." }
+      }
+    },
     "minimum_os_version": {
       "type": "object",
       "additionalProperties": false,

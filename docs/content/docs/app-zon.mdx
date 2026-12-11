@@ -167,15 +167,19 @@ A fuller manifest for an app that also [embeds web content](/docs/frontend) and 
     </tr>
     <tr>
       <td><code>webview</code></td>
-      <td>Optional browser behaviors the app's WebViews keep: <code>browser_shortcuts</code> (WebView2's browser keys, <code>true</code> by default) and <code>context_menu</code> (<code>"browser"</code>, <code>"edit"</code> or <code>"none"</code>, <code>"browser"</code> by default) on Windows; <code>zoom</code> and <code>swipe_navigation</code>, both <code>false</code> by default, on every platform (see <a href="/docs/webviews#browser-behaviors">Browser behaviors</a>); and on Windows and Linux, <code>downloads</code> (<code>"ask"</code>, <code>"downloads_folder"</code> or <code>"deny"</code>, <code>"ask"</code> by default) and <code>permissions</code> (<code>"ask"</code>, <code>"allow"</code> or <code>"deny"</code> for <code>camera</code>, <code>microphone</code>, <code>geolocation</code>, <code>notifications</code> and <code>clipboard_read</code>, each <code>"ask"</code> by default; see <a href="/docs/webviews#downloads-and-permissions">Downloads and permissions</a>).</td>
+      <td>On Windows, <code>browser_shortcuts</code> enables WebView2's browser keys (default <code>true</code>) and <code>context_menu</code> selects <code>"browser"</code> (default), <code>"edit"</code> or <code>"none"</code>. On every platform, <code>zoom</code> and <code>swipe_navigation</code> default to <code>false</code> (see <a href="/docs/webviews#browser-behaviors">Browser behaviors</a>). The Windows and Linux system WebViews support <code>downloads</code> (<code>"ask"</code>, <code>"downloads_folder"</code> or <code>"deny"</code>) and <code>permissions</code> (<code>"ask"</code>, <code>"allow"</code> or <code>"deny"</code>) for <code>camera</code>, <code>microphone</code>, <code>geolocation</code>, <code>notifications</code> and <code>clipboard_read</code>. The macOS system WebView supports <code>downloads</code> starting in macOS 11.3 and only the <code>camera</code> and <code>microphone</code> permission policies starting in macOS 12. Downloads and each permission default to <code>"ask"</code>. See <a href="/docs/webviews#downloads-and-permissions">Downloads and permissions</a>.</td>
     </tr>
     <tr>
       <td><code>signing</code></td>
       <td>Optional code signing. <code>signing.windows.command</code> signs the Windows package's executables before any ZIP, update archive or installer is built (see <a href="/docs/packaging#signing">Signing</a>). <code>installer.sign_command</code> is its earlier spelling and still works.</td>
     </tr>
     <tr>
+      <td><code>info_plist.macos</code></td>
+      <td>Path to an XML property-list dictionary, relative to the manifest directory. macOS packaging merges its top-level entries into the app bundle. See <a href="/docs/packaging#customizing-infoplist">Customizing Info.plist</a>.</td>
+    </tr>
+    <tr>
       <td><code>permissions</code></td>
-      <td>Runtime permissions (see <a href="/docs/security">Security</a>). Audio capture uses <code>microphone</code> and <code>system_audio</code>; macOS packaging emits the matching microphone, audio-capture, and screen-capture usage descriptions only when declared</td>
+      <td>Runtime permissions (see <a href="/docs/security">Security</a>). On macOS, <code>microphone</code> supplies the recording usage description and <code>system_audio</code> supplies the audio- and screen-capture descriptions. Page camera and microphone access each get a default description when their <code>webview.permissions</code> policy is <code>ask</code> or <code>allow</code>.</td>
     </tr>
     <tr>
       <td><code>capabilities</code></td>
