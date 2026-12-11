@@ -61,6 +61,7 @@ const AppKitEventKind = enum(c_int) {
     webview_process_gone = 25,
     update_check_failed = 26,
     app_reopened = 27,
+    webview_download = 28,
 };
 
 const AppKitEvent = extern struct {
@@ -173,6 +174,12 @@ const AppKitEvent = extern struct {
     update_error_len: usize,
     update_user_initiated: c_int,
     has_visible_windows: c_int,
+    download_id: u64,
+    download_state: c_int,
+    download_url: [*]const u8,
+    download_url_len: usize,
+    download_path: [*]const u8,
+    download_path_len: usize,
 };
 
 const AppKitCallback = *const fn (context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) void;
@@ -205,6 +212,7 @@ extern fn native_sdk_appkit_destroy(host: *AppKitHost) void;
 extern fn native_sdk_appkit_set_window_color_scheme(host: *AppKitHost, window_id: u64, color_scheme: c_int) c_int;
 extern fn native_sdk_appkit_set_dock_icon_rgba(host: *AppKitHost, pixels: [*]const u8, width: usize, height: usize) void;
 extern fn native_sdk_appkit_set_dock_icon_file(host: *AppKitHost, path: [*]const u8, path_len: usize) void;
+extern fn native_sdk_appkit_set_webview_policies(host: *AppKitHost, downloads: c_int, camera: c_int, microphone: c_int) void;
 extern fn native_sdk_appkit_set_webview_features(host: *AppKitHost, zoom: c_int, swipe_navigation: c_int) void;
 extern fn native_sdk_appkit_configure_updates(host: *AppKitHost, feed_url: [*]const u8, feed_url_len: usize, public_key: [*]const u8, public_key_len: usize, check_on_start: c_int, target: [*]const u8, target_len: usize, channel: [*]const u8, channel_len: usize) void;
 extern fn native_sdk_appkit_set_web_profile(path: [*]const u8, path_len: usize, isolated: c_int, store_identifier: *const [16]u8) void;
@@ -749,6 +757,7 @@ pub const MacPlatform = struct {
         // The manifest's zoom and swipe settings ride right after the
         // create, before the first WebView.
         native_sdk_appkit_set_webview_features(host, if (app_info.webview_zoom) 1 else 0, if (app_info.webview_swipe_navigation) 1 else 0);
+        native_sdk_appkit_set_webview_policies(host, @intFromEnum(app_info.webview_downloads), @intFromEnum(app_info.webview_permissions.camera), @intFromEnum(app_info.webview_permissions.microphone));
         const update_target = comptime update_feed.currentTarget() orelse "macos-unsupported";
         var update_feed_url_buffer: [update_feed.max_feed_url_bytes]u8 = undefined;
         const channel = channel_store.load(app_info.update_channels, app_info.update_state_dir);
@@ -1116,6 +1125,14 @@ fn appkitCallback(context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) 
         .update_check_failed => state.emit(.{ .update_check_failed = .{
             .reason = event.update_error[0..event.update_error_len],
             .user_initiated = event.update_user_initiated != 0,
+        } }),
+        .webview_download => state.emit(.{ .webview_download = .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .id = event.download_id,
+            .state = @enumFromInt(event.download_state),
+            .url = event.download_url[0..event.download_url_len],
+            .path = event.download_path[0..event.download_path_len],
         } }),
         .webview_process_gone => state.emit(.{ .webview_process_gone = .{
             .window_id = event.window_id,

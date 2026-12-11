@@ -128,7 +128,7 @@ asks for a permission:
   </tbody>
 </table>
 
-These settings apply on Windows and Linux:
+The system WebViews handle these settings as follows. The Chromium engine uses its own download and permission behavior.
 
 <table>
   <thead>
@@ -136,6 +136,7 @@ These settings apply on Windows and Linux:
       <th>Behavior</th>
       <th>Windows (WebView2)</th>
       <th>Linux (WebKitGTK)</th>
+      <th>macOS (WKWebView)</th>
     </tr>
   </thead>
   <tbody>
@@ -143,33 +144,37 @@ These settings apply on Windows and Linux:
       <td>What counts as a download</td>
       <td>An <code>&lt;a download&gt;</code> link (including <code>blob:</code> and <code>data:</code> URLs), an attachment, or a response WebView2 can't show.</td>
       <td>The same. A response WebKitGTK can't show downloads too, as in Chromium, rather than being dropped.</td>
+      <td>On macOS 11.3 and later, a download link (including <code>blob:</code> and <code>data:</code>), an attachment, or a response WebKit cannot display, except HTTP 204. macOS 11.0–11.2 do not save page downloads.</td>
     </tr>
     <tr>
       <td>WebView2's download panel</td>
       <td>Never shown; the SDK places every download.</td>
+      <td>Not applicable.</td>
       <td>Not applicable.</td>
     </tr>
     <tr>
       <td><code>"ask"</code> permissions</td>
       <td>WebView2's own prompt.</td>
       <td>A prompt the SDK shows on the page's window, in English or Chinese by the user's language. It names the site for an <code>http</code> or <code>https</code> page, and the app for the app's own pages.</td>
+      <td>WebKit prompts for camera and microphone access.</td>
     </tr>
     <tr>
       <td><code>"allow"</code> and <code>"deny"</code></td>
       <td>Answer each request and are not saved in the WebView2 profile. When the app starts, answers the profile saved earlier for these kinds, such as a user's answer to WebView2's prompt, are cleared, so the manifest decides.</td>
       <td>Answer each request. A camera-and-microphone request is allowed only when both are allowed.</td>
+      <td>From macOS 12, camera and microphone follow their individual settings. A combined request is denied if either is denied, granted if both are allowed, and prompts otherwise. On macOS 11, WebKit prompts for capture.</td>
     </tr>
     <tr>
       <td>Other permission kinds</td>
       <td>WebView2's default, usually a prompt.</td>
       <td>WebKitGTK's default, which denies (pointer lock is allowed).</td>
+      <td>WebKit denies geolocation and notifications and controls clipboard reads. These three manifest permissions have no effect. On a loopback page, <code>navigator.clipboard.readText()</code> without a user gesture rejects with <code>NotAllowedError</code>. When called from a click, WebKit can show a Paste menu. Dismissing it rejects the read.</td>
     </tr>
   </tbody>
 </table>
 
-On macOS, the system WebView doesn't save downloads yet, and WebKit asks for
-the camera and microphone with its own prompt; it denies geolocation and
-notifications.
+On macOS, capture also requires camera or microphone usage descriptions in the
+app’s Info.plist and system permission for the device. See [Packaging](/docs/packaging).
 
 Each download is reported, step by step, to the app and to the pages of the
 window it came from. A download that gets a destination reports `started`, then

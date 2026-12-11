@@ -117,6 +117,7 @@ jobs:
       # each is skipped loudly when the runner's session does not.
       - run: zig build test-macos-window-placement
       - run: zig build test-macos-webview-page-ui
+      - run: zig build test-macos-webview-downloads
       - run: zig build test-macos-open-path
       - name: Hand off a second launch to its owning core
         run: python3 tests/single-instance/probe.py

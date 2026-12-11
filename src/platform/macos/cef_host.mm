@@ -2719,6 +2719,13 @@ void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const c
     }
 }
 
+void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone) {
+    (void)host;
+    (void)downloads;
+    (void)camera;
+    (void)microphone;
+}
+
 void native_sdk_appkit_set_webview_features(native_sdk_appkit_host_t *host, int zoom, int swipe_navigation) {
     /* The manifest's zoom and swipe settings are read by the system
      * WebView hosts; Chromium keeps its own behavior here. */
