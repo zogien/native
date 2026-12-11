@@ -155,4 +155,6 @@ A Developer ID signature enables the hardened runtime. In a WKWebView capture te
 
 For identity signing, `native package` adds `com.apple.security.device.camera` when `webview.permissions.camera` is `ask` or `allow`, and `com.apple.security.device.audio-input` under the same microphone policy. Both policies default to `ask`. These entitlements apply to the outer application.
 
-To customize entitlements, pass an XML dictionary with `--entitlements <path>`. The packager uses a temporary copy and preserves every explicit value, including `<false/>` for either device. If you omit the file, the packager generates the applicable device entitlements. The repository includes `assets/native-sdk.entitlements` as a starting point for additional permissions.
+To customize entitlements, pass a property-list dictionary with `--entitlements <path>`. When either capture policy is `ask` or `allow`, the packager uses `plutil` to read the file and writes a temporary XML copy for signing. It adds only missing device entitlements and preserves explicit values, including `<false/>`. When both policies are `deny`, the packager passes your file directly to `codesign`, which requires unique dictionary keys.
+
+If you omit the file, the packager generates the applicable device entitlements. The repository includes `assets/native-sdk.entitlements` as a starting point for additional permissions.
