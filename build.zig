@@ -836,6 +836,15 @@ pub fn build(b: *std.Build) void {
         b.step("test-windows-webview-downloads", "Verify the Windows host's page downloads and permission answers").dependOn(&downloads_run.step);
         test_step.dependOn(&downloads_run.step);
 
+        // New-window requests (target=_blank, window.open, Ctrl, Shift and
+        // middle clicks): no WebView2 popup, allowed external URLs to the system
+        // browser, everything else dropped (see
+        // src/platform/windows/webview_new_windows_test.cpp).
+        const new_windows_test = windowsHostHarness(b, "windows-webview-new-windows-test", "src/platform/windows/webview_new_windows_test.cpp", loop_target, optimize);
+        const new_windows_run = windowsHostHarnessRun(b, new_windows_test, loop_target);
+        b.step("test-windows-webview-new-windows", "Verify the Windows host's answer to new-window requests").dependOn(&new_windows_run.step);
+        test_step.dependOn(&new_windows_run.step);
+
         // Session end (logoff, shutdown, Restart Manager) against the same
         // production host, sent from a second process the way Windows
         // sends it (see src/platform/windows/session_end_test.cpp).
@@ -1009,6 +1018,7 @@ pub fn build(b: *std.Build) void {
             .{ .file = "pointer_motion_test.m", .step = "test-macos-pointer-motion", .description = "Verify coalesced native pointer drags preserve geometry deltas" },
             .{ .file = "webview_downloads_test.m", .step = "test-macos-webview-downloads", .description = "Exercise WKWebView downloads and media permission policies" },
             .{ .file = "webview_page_ui_test.m", .step = "test-macos-webview-page-ui", .description = "Exercise page dialogs, file pickers and printing in system WebViews" },
+            .{ .file = "webview_new_windows_test.m", .step = "test-macos-webview-new-windows", .description = "Exercise target=_blank links and window.open in system WebViews" },
             .{ .file = "webview_inspection_test.m", .step = "test-macos-webview-inspection", .description = "Verify inspection capability for primary, lazy, secondary and child WebViews" },
             .{ .file = "text_keyboard_test.m", .step = "test-macos-text-keyboard", .description = "Verify native Enter modifiers survive AppKit text interpretation" },
         }) |probe| {

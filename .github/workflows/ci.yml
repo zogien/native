@@ -118,6 +118,7 @@ jobs:
       - run: zig build test-macos-window-placement
       - run: zig build test-macos-webview-page-ui
       - run: zig build test-macos-webview-downloads
+      - run: zig build test-macos-webview-new-windows
       - run: zig build test-macos-open-path
       - name: Hand off a second launch to its owning core
         run: python3 tests/single-instance/probe.py
@@ -268,6 +269,11 @@ jobs:
       # (replaced) save dialog, each step reported; notifications denied,
       # then allowed without the denial kept in the profile.
       - run: zig build test-windows-webview-downloads
+      # New-window requests in the same host, clicked through DevTools
+      # Protocol input: target=_blank links, window.open, and Ctrl, Shift
+      # and middle clicks open no WebView2 popup; an allowed external URL goes
+      # to the (replaced) system browser once, everything else nowhere.
+      - run: zig build test-windows-webview-new-windows
       # Session end against the same host, sent from a second process:
       # logoff and Restart Manager reach a tray-hidden window, run the
       # stop hook once, and unwind a dialog the app has open first.

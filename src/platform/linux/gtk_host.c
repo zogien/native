@@ -3183,7 +3183,7 @@ static gboolean on_close_request(GtkWindow *window, gpointer data) {
 
 #if NATIVE_SDK_HAS_WEBKITGTK
 static const char *native_sdk_decision_uri(WebKitPolicyDecision *decision, WebKitPolicyDecisionType type) {
-    if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) return NULL;
+    if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) return NULL;
     WebKitNavigationPolicyDecision *navigation = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
     WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(navigation);
     WebKitURIRequest *request = action ? webkit_navigation_action_get_request(action) : NULL;
@@ -3226,9 +3226,52 @@ static void native_sdk_open_external_uri(GtkWindow *parent, const char *uri) {
 }
 
 #if NATIVE_SDK_HAS_WEBKITGTK
+/* A page asked for a new window: a target=_blank link or form, or
+ * window.open. WebViews open none of their own. An external URL that
+ * security.navigation.external_links allows goes to the system browser, as
+ * it would from the page itself; anything else is dropped with a note on
+ * stderr. Only the origin is printed, since query strings can carry tokens.
+ * A blob: URL is judged by the origin inside it. */
+static void native_sdk_refuse_new_window(native_sdk_gtk_window_t *win, const char *uri) {
+    native_sdk_gtk_host_t *host = win->host;
+    const char *policy_uri = uri && g_str_has_prefix(uri, "blob:") ? uri + 5 : uri;
+    const int blank = !policy_uri || !policy_uri[0] || strncmp(policy_uri, "about:", 6) == 0;
+    char *origin = blank ? NULL : native_sdk_origin_for_uri(policy_uri);
+    const int own = blank || (origin && native_sdk_window_allows_asset_origin(win, origin)) ||
+        native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, policy_uri);
+    if (!own && host->external_link_action == 1 && native_sdk_policy_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
+        native_sdk_open_external_uri(win->gtk_window, uri);
+        g_free(origin);
+        return;
+    }
+    const char *shown = blank ? (policy_uri && policy_uri[0] ? policy_uri : "about:blank") : origin;
+    if (own)
+        fprintf(stderr, "native-sdk: blocked a new window for %s: WebViews open no windows of their own; open app windows through the window API\n", shown);
+    else
+        fprintf(stderr, "native-sdk: blocked a new window for %s: security.navigation.external_links does not allow it\n", shown);
+    g_free(origin);
+}
+
+/* window.open: WebKitGTK asks for a new web view without a NEW_WINDOW_ACTION
+ * decision first. Returning NULL opens nothing, and the page's window.open
+ * returns null. */
+static GtkWidget *on_webview_create(WebKitWebView *web_view, WebKitNavigationAction *action, gpointer data) {
+    (void)web_view;
+    WebKitURIRequest *request = action ? webkit_navigation_action_get_request(action) : NULL;
+    native_sdk_refuse_new_window(data, request ? webkit_uri_request_get_uri(request) : NULL);
+    return NULL;
+}
+
 static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
     (void)web_view;
     if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return native_sdk_decide_response(decision);
+    /* A target=_blank link or form: ignoring it opens nothing and asks for
+     * no new web view. */
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        native_sdk_refuse_new_window(data, native_sdk_decision_uri(decision, type));
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
     const char *uri = native_sdk_navigation_uri(decision, type);
@@ -3258,6 +3301,11 @@ static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *
 static gboolean on_webview_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
     (void)web_view;
     if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return native_sdk_decide_response(decision);
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        native_sdk_refuse_new_window(data, native_sdk_decision_uri(decision, type));
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
     const char *uri = native_sdk_navigation_uri(decision, type);
@@ -4117,6 +4165,7 @@ static WebKitWebView *native_sdk_ensure_main_webview(native_sdk_gtk_window_t *wi
     native_sdk_register_zero_scheme(win->host, wv);
     native_sdk_setup_bridge(win);
     g_signal_connect(wv, "decide-policy", G_CALLBACK(on_decide_policy), win);
+    g_signal_connect(wv, "create", G_CALLBACK(on_webview_create), win);
     g_signal_connect(wv, "web-process-terminated", G_CALLBACK(native_sdk_web_process_terminated), win);
     native_sdk_watch_webview_pointer_focus(win, wv);
     if (win->window_drag_regions) native_sdk_install_webview_window_drag(win, wv);
@@ -5946,6 +5995,7 @@ int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_i
     }
     native_sdk_reorder_overlays(win);
     g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_webview_decide_policy), win);
+    g_signal_connect(web_view, "create", G_CALLBACK(on_webview_create), win);
     g_signal_connect(web_view, "web-process-terminated", G_CALLBACK(native_sdk_web_process_terminated), win);
     webview->url = url_copy;
     webkit_web_view_load_uri(web_view, url_copy);

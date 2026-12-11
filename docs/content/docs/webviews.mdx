@@ -90,6 +90,27 @@ Some behaviors don't depend on these settings:
   both.
 - On Linux, WebKitGTK's pinch zoom stays on, whatever `zoom` says.
 
+## Links that open a new window
+
+A WebView never opens a window of its own. A page asks for one with a
+`target="_blank"` link or form, or with `window.open`; on Windows, a Ctrl,
+Shift or middle click on a link asks too. The SDK answers by the
+[navigation policy](/docs/security#navigation-policy), the same way on every
+platform:
+
+- An external URL that
+  [`security.navigation.external_links`](/docs/security#external-links) allows
+  opens in the system browser, as a plain link to it would.
+- Anything else opens nothing: the app's own pages, `about:blank`, and external
+  URLs the policy doesn't allow. `window.open` returns `null`, and a line on
+  stderr says what was blocked: the URL's origin, or the `about:` URL.
+
+To show another page of the app in a window, create the window from
+[JavaScript](/docs/windows#creating-windows-from-javascript) or
+[Zig](/docs/windows#creating-windows-from-zig). A page that relies on
+`window.opener`, such as a sign-in popup that posts its result back, needs a
+different flow, for example a redirect back to the app's own page.
+
 ## Downloads and permissions
 
 The same `webview` object decides what happens when a page downloads a file or
