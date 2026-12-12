@@ -288,6 +288,14 @@ jobs:
       # cache's settle points, maximized opens through every show path,
       # and the off-screen restore policies.
       - run: zig build test-windows-window-placement
+      # Window and tray icons in the same host: icon_path as a PNG or an
+      # .ico, relative to the working directory or a packaged layout; and
+      # a harness built with the resources every app exe embeds (icon
+      # group 1 rendered from a PNG, version information with a non-ASCII
+      # name), whose windows and tray fall back to the embedded icon when
+      # icon_path is missing, empty or unreadable, and use icon_path over
+      # it when the file loads.
+      - run: zig build test-windows-window-icon
       # The tray icon in the same host: owned by the host's own hidden
       # window rather than an app window, one action per click, and back
       # after Explorer's TaskbarCreated when the runner has a taskbar.

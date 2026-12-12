@@ -1504,6 +1504,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\        if (target.result.abi == .msvc) exe.entry = .{ .symbol_name = "mainCRTStartup" };
         \\    }
         \\    linkPlatform(b, target, app_mod, exe, selected_platform, web_engine, web_layer, native_sdk_path, cef_dir, cef_auto_install);
+        \\    if (target.result.os.tag == .windows) addWindowsResources(b, exe, native_sdk_path, app_config);
         \\    b.installArtifact(exe);
         \\
         \\    const frontend_install = b.addSystemCommand(&.{ "npm", "install", "--prefix", "frontend" });
@@ -1563,6 +1564,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\            if (target.result.abi == .msvc) built.entry = .{ .symbol_name = "mainCRTStartup" };
         \\        }
         \\        linkPlatform(b, target, package_app_mod, built, selected_platform, web_engine, web_layer, native_sdk_path, cef_dir, cef_auto_install);
+        \\        if (target.result.os.tag == .windows) addWindowsResources(b, built, native_sdk_path, app_config);
         \\        break :pkg built;
         \\    };
         \\
@@ -1638,6 +1640,48 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\fn addMacosInfoPlist(b: *std.Build, app_mod: *std.Build.Module, target: std.Build.ResolvedTarget, config: AppManifestBuildConfig) void {
         \\    if (target.result.os.tag != .macos) return;
         \\    config.privacy.embed(b, app_mod, config.dock_visible);
+        \\}
+        \\
+        \\/// The app icon and version information compiled into the Windows exe
+        \\/// (mirrors the Native SDK build graph; the SDK's
+        \\/// src/tooling/windows_resources.zig writes them). Explorer, the
+        \\/// taskbar, file properties and Task Manager read them from the .exe,
+        \\/// and the Windows host gives windows and the tray the embedded icon
+        \\/// when the app's icon_path cannot be loaded. The icon is the
+        \\/// manifest's first .ico, else its first PNG/SVG source, else the
+        \\/// SDK's default icon; an entry whose file is missing is skipped. An
+        \\/// icon that cannot be used warns and embeds the SDK's default icon;
+        \\/// `native package` and `native validate` reject it.
+        \\fn addWindowsResources(b: *std.Build, exe: *std.Build.Step.Compile, native_sdk_path: []const u8, config: AppManifestBuildConfig) void {
+        \\    const host = b.graph.host;
+        \\    const geometry_mod = b.createModule(.{ .root_source_file = nativeSdkPath(b, native_sdk_path, "src/primitives/geometry/root.zig"), .target = host, .optimize = .Debug });
+        \\    const app_icon_mod = b.createModule(.{ .root_source_file = nativeSdkPath(b, native_sdk_path, "src/primitives/canvas/app_icon.zig"), .target = host, .optimize = .Debug });
+        \\    app_icon_mod.addImport("geometry", geometry_mod);
+        \\    const tool_mod = b.createModule(.{ .root_source_file = nativeSdkPath(b, native_sdk_path, "src/tooling/windows_resources.zig"), .target = host, .optimize = .Debug });
+        \\    tool_mod.addImport("app_icon", app_icon_mod);
+        \\    const tool = b.addExecutable(.{ .name = "native-sdk-windows-resources", .root_module = tool_mod });
+        \\    const run = b.addRunArtifact(tool);
+        \\    const out = run.addOutputDirectoryArg("windows-resources");
+        \\    run.addFileArg(windowsIconSource(b, native_sdk_path, config.icons));
+        \\    run.addFileArg(nativeSdkPath(b, native_sdk_path, "assets/icon.ico"));
+        \\    run.addArgs(&.{ app_exe_name, config.display_name, config.version });
+        \\    exe.root_module.addWin32ResourceFile(.{ .file = out.path(b, "app.rc") });
+        \\}
+        \\
+        \\fn windowsIconSource(b: *std.Build, native_sdk_path: []const u8, icons: []const []const u8) std.Build.LazyPath {
+        \\    const preference = [_][]const []const u8{ &.{".ico"}, &.{ ".png", ".svg" } };
+        \\    for (preference) |extensions| {
+        \\        for (icons) |icon| {
+        \\            if (std.fs.path.isAbsolute(icon)) continue;
+        \\            const matches = for (extensions) |extension| {
+        \\                if (icon.len >= extension.len and std.ascii.eqlIgnoreCase(icon[icon.len - extension.len ..], extension)) break true;
+        \\            } else false;
+        \\            if (!matches) continue;
+        \\            b.build_root.handle.access(b.graph.io, icon, .{}) catch continue;
+        \\            return b.path(icon);
+        \\        }
+        \\    }
+        \\    return nativeSdkPath(b, native_sdk_path, "assets/icon.ico");
         \\}
         \\
         \\// Resolve the optimize mode for one exe role (mirrors the Native SDK
@@ -1891,6 +1935,11 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\        app_mod.linkSystemLibrary("c", .{});
         \\        if (web_engine == .chromium) app_mod.linkSystemLibrary("stdc++", .{});
         \\    } else if (platform == .windows) {
+        \\        // Common-controls v6 and per-monitor-v2 DPI awareness, as the
+        \\        // Native SDK build graph declares them: without the manifest
+        \\        // Windows bitmap-stretches the window (WebView included) on
+        \\        // scaled displays and binds the classic v5 controls.
+        \\        exe.win32_manifest = nativeSdkPath(b, native_sdk_path, "assets/native-sdk.manifest");
         \\        switch (web_engine) {
         \\            .system => if (web_layer) {
         \\                // The vendored WebView2 SDK header (third_party/webview2)
@@ -2093,6 +2142,11 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    /// alone is NOT web intent — it is the default in many canvas
         \\    /// manifests.
         \\    web_declaration: ?[]const u8 = null,
+        \\    /// What the Windows exe carries in its version information and
+        \\    /// icon (see addWindowsResources).
+        \\    display_name: []const u8 = "This app",
+        \\    version: []const u8 = "0.0.0",
+        \\    icons: []const []const u8 = &.{},
         \\};
         \\
         \\/// The lenient app.zon shape parsed for inference: only the fields
@@ -2101,6 +2155,8 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\const InferenceManifest = struct {
         \\    name: []const u8 = "This app",
         \\    display_name: ?[]const u8 = null,
+        \\    version: []const u8 = "0.0.0",
+        \\    icons: []const []const u8 = &.{},
         \\    webview: struct {
         \\        permissions: struct {
         \\            camera: []const u8 = "ask",
@@ -2162,6 +2218,9 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\        .sqlite_capability = hasManifestCapability(raw.capabilities, "store") or hasManifestCapability(raw.capabilities, "sqlite"),
         \\        .relational_capability = hasManifestCapability(raw.capabilities, "sqlite"),
         \\        .updates_enabled = raw.updates != null,
+        \\        .display_name = raw.display_name orelse raw.name,
+        \\        .version = raw.version,
+        \\        .icons = raw.icons,
         \\    };
         \\    config.web_declaration = blk: {
         \\        if (raw.frontend != null) break :blk "a .frontend block";
@@ -4299,6 +4358,41 @@ test "frontend build.zig stays standalone and resolves the macOS minimum with th
     const build_zon = try buildZon(std.testing.allocator, names);
     defer std.testing.allocator.free(build_zon);
     try std.testing.expect(std.mem.indexOf(u8, build_zon, ".dependencies = .{},") != null);
+}
+
+test "frontend build.zig gives its Windows exes the SDK manifest, the app icon and version information" {
+    const names = try TemplateNames.init(std.testing.allocator, "app");
+    defer names.deinit(std.testing.allocator);
+    const build_zig = try buildZig(std.testing.allocator, names, "E:/sdk", .vite);
+    defer std.testing.allocator.free(build_zig);
+
+    // Common-controls v6 and per-monitor-v2 DPI awareness, as addApp declares them.
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "exe.win32_manifest = nativeSdkPath(b, native_sdk_path, \"assets/native-sdk.manifest\");") != null);
+    // Both the dev exe and the exe `zig build package` wraps embed the resources.
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "if (target.result.os.tag == .windows) addWindowsResources(b, exe, native_sdk_path, app_config);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "if (target.result.os.tag == .windows) addWindowsResources(b, built, native_sdk_path, app_config);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "exe.root_module.addWin32ResourceFile(.{ .file = out.path(b, \"app.rc\") });") != null);
+    // The tool's arguments, in its order: the icon, the default icon it
+    // falls back to, then the names and the version.
+    try std.testing.expect(std.mem.indexOf(u8, build_zig,
+        \\    run.addFileArg(windowsIconSource(b, native_sdk_path, config.icons));
+        \\    run.addFileArg(nativeSdkPath(b, native_sdk_path, "assets/icon.ico"));
+        \\    run.addArgs(&.{ app_exe_name, config.display_name, config.version });
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, ".version = raw.version,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, ".icons = raw.icons,") != null);
+    // Every SDK file the generated graph names exists in the SDK tree.
+    for ([_][]const u8{
+        "assets/native-sdk.manifest",
+        "assets/icon.ico",
+        "src/tooling/windows_resources.zig",
+        "src/primitives/canvas/app_icon.zig",
+        "src/primitives/geometry/root.zig",
+    }) |sdk_file| {
+        var quoted: [128]u8 = undefined;
+        try std.testing.expect(std.mem.indexOf(u8, build_zig, try std.fmt.bufPrint(&quoted, "\"{s}\"", .{sdk_file})) != null);
+        try std.Io.Dir.cwd().access(std.testing.io, sdk_file, .{});
+    }
 }
 
 test "template names are sanitized for generated metadata" {

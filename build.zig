@@ -878,14 +878,45 @@ pub fn build(b: *std.Build) void {
         b.step("test-windows-window-placement", "Verify the Windows host's window placement: size round trips, settle points, maximized opens").dependOn(&placement_run.step);
         test_step.dependOn(&placement_run.step);
 
-        // Window icons from icon_path against the same production host
-        // (see src/platform/windows/window_icon_test.cpp): a PNG and an
-        // .ico load; a missing path and a file that is not an image leave
-        // the windows on the system default; a relative path resolves
-        // against the working directory in development and against
-        // resources\ beside bin\ in a packaged layout.
+        // Window and tray icons against the same production host (see
+        // src/platform/windows/window_icon_test.cpp): a PNG and an .ico
+        // load; a missing path and a file that is not an image leave the
+        // windows on the system default when the exe embeds no icon; a
+        // relative path resolves against the working directory in
+        // development and against resources\ beside bin\ in a packaged
+        // layout. A second build carries the resources every app build
+        // embeds (addWindowsResources, from a PNG source so the icon
+        // pipeline runs): it checks the embedded icon group and version
+        // information, that a missing, empty or unreadable icon_path
+        // falls back to the embedded icon for windows and the tray, and
+        // that a readable icon_path (a PNG unlike the embedded one) wins
+        // over it.
         const icon_test = windowsHostHarness(b, "windows-window-icon-test", "src/platform/windows/window_icon_test.cpp", loop_target, optimize);
-        const icon_step = b.step("test-windows-window-icon", "Verify the Windows host gives every window the icon_path icon");
+        icon_test.root_module.linkSystemLibrary("version", .{});
+        const icon_resource_test = windowsHostHarness(b, "windows-window-icon-resource-test", "src/platform/windows/window_icon_test.cpp", loop_target, optimize);
+        icon_resource_test.root_module.linkSystemLibrary("version", .{});
+        app_build.addWindowsResources(b, b, icon_resource_test, .{
+            .icon = b.path("assets/icon.png"),
+            .exe_name = "windows-window-icon-resource-test",
+            // Must match kProductName and kVersion in the harness.
+            .product_name = "图标测试 \"Icon\" Test",
+            .version = "1.2.3-test.4",
+        });
+        const icon_step = b.step("test-windows-window-icon", "Verify the Windows host gives every window and the tray the app icon: icon_path, else the exe's embedded icon");
+        const icon_resource_cases = [_]struct { path: []const u8, exists: bool, expect: []const u8 = "embedded" }{
+            .{ .path = "missing-window-icon.png", .exists = false },
+            .{ .path = "", .exists = false },
+            .{ .path = "assets/native-sdk.manifest", .exists = true },
+            .{ .path = "examples/notes/assets/icon.png", .exists = true, .expect = "icon" },
+        };
+        for (icon_resource_cases) |case| {
+            const icon_run = b.addRunArtifact(icon_resource_test);
+            if (case.exists) icon_run.addFileArg(b.path(case.path)) else icon_run.addArg(case.path);
+            icon_run.addArg(case.expect);
+            icon_run.addPathDir(b.pathFromRoot(app_build.webView2LoaderDir(loop_target)));
+            icon_run.expectExitCode(0);
+            icon_step.dependOn(&icon_run.step);
+        }
         const icon_cases = [_]struct { path: []const u8, exists: bool, expect: []const u8 }{
             .{ .path = "assets/icon.png", .exists = true, .expect = "icon" },
             .{ .path = "assets/icon.ico", .exists = true, .expect = "icon" },
