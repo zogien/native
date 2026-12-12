@@ -326,21 +326,53 @@ static void checkFileNavigations(NativeSdkAppKitHost *host, WKWebView *view) {
     assert(events.count == 0);
 }
 
-// Close after the save reply has returned, either before its queued work
-// starts or reentrantly from the app's started handler.
-static void checkCloseAfterSave(NativeSdkAppKitHost *host, BOOL duringStarted) API_AVAILABLE(macos(11.3)) {
+static void checkCloseFromStarted(NativeSdkAppKitHost *host) API_AVAILABLE(macos(11.3)) {
     WKWebView *view = loadView(host, @"child");
     NSURL *chosen = [folder URLByAppendingPathComponent:@"interrupted.txt"];
     uint64_t identifier = host.lastDownloadId + 1;
-    void (^closeView)(void) = ^{ assert([host closeWebViewInWindow:1 label:@"child"]); };
-    void (^afterReply)(void) = nil;
-    if (duringStarted) onStarted = closeView;
-    else afterReply = closeView;
+    onStarted = ^{ assert(native_sdk_appkit_close_webview((__bridge native_sdk_appkit_host_t *)host, 1, "child", 5)); };
     eval(view, @"link('/stall')");
-    choose(view, chosen.lastPathComponent, afterReply);
-    expect(identifier, @"child", [origin stringByAppendingString:@"/stall"], duringStarted ? chosen : nil, NativeSdkDownloadCancelled);
+    choose(view, chosen.lastPathComponent, nil);
+    expect(identifier, @"child", [origin stringByAppendingString:@"/stall"], chosen, NativeSdkDownloadCancelled);
     onStarted = nil;
     assert(host.downloads.count == 0 && ![NSFileManager.defaultManager fileExistsAtPath:chosen.path]);
+}
+
+static void checkPendingSave(BOOL quit) API_AVAILABLE(macos(11.3)) {
+    NativeSdkAppKitHost *host = makeHost();
+    host.callback = receive;
+    native_sdk_appkit_host_t *handle = (__bridge native_sdk_appkit_host_t *)host;
+    WKWebView *view = loadView(host, @"child");
+    setPolicies(host, 0, 0, 0);
+    NSURL *chosen = [folder URLByAppendingPathComponent:quit ? @"quit.txt" : @"closed.txt"];
+    eval(view, @"link('/attachment')");
+    waitForPanel(view);
+    if (quit) {
+        // Run the same queue ordering as quitApp in a running app: the save
+        // reply is queued first, then quit requests shutdown on the next turn.
+        NativeSdkNextModalTurn(^{
+            choose(view, chosen.lastPathComponent, ^{
+                assert(NSApp.running);
+                native_sdk_appkit_request_stop(handle);
+                assert(host.stopRequested && !host.didShutdown);
+            });
+        });
+        [NSApp run];
+        assert(host.didShutdown);
+    } else {
+        choose(view, chosen.lastPathComponent, ^{
+            assert(native_sdk_appkit_close_webview(handle, 1, "child", 5));
+        });
+    }
+    // Drain past the queued save reply even when closing the view dismissed
+    // its sheet synchronously.
+    __block BOOL drained = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
+    waitFor(@"queued save reply", ^BOOL{ return drained; });
+    assert(events.count == 0);
+    assert(host.downloads.count == 0 && ![NSFileManager.defaultManager fileExistsAtPath:chosen.path]);
+    [host closeWindowWithId:1];
+    [host stop];
 }
 
 static void checkTeardown(NSString *action, BOOL waitingForPanel) API_AVAILABLE(macos(11.3)) {
@@ -391,11 +423,12 @@ int main(void) {
             WKWebView *view = loadView(host, @"main");
             if (@available(macOS 12.0, *)) checkPermissions(host, view);
             checkDownloads(host, view);
-            checkCloseAfterSave(host, NO);
-            checkCloseAfterSave(host, YES);
+            checkCloseFromStarted(host);
             checkFileNavigations(host, view);
             [host closeWindowWithId:1];
             [host stop];
+            checkPendingSave(NO);
+            checkPendingSave(YES);
             for (NSString *action in @[@"child", @"window", @"stop", @"shutdown"]) {
                 checkTeardown(action, YES);
                 checkTeardown(action, NO);

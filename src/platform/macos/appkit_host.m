@@ -957,6 +957,7 @@ API_AVAILABLE(macos(11.3))
 @property(nonatomic, strong) NSURL *replacementDirectory;
 @property(nonatomic, strong) NativeSdkDialog *dialog;
 @property(nonatomic, copy) void (^destinationReply)(NSURL *);
+@property(nonatomic) BOOL panelReplyPending;
 @property(nonatomic) BOOL ended;
 @property(nonatomic) BOOL deliveringStarted;
 - (void)end:(NativeSdkDownloadState)state;
@@ -14711,6 +14712,9 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
         [NSFileManager.defaultManager removeItemAtURL:self.replacementDirectory error:NULL];
     }
     [self.host.downloads removeObject:self];
+    // Teardown can win after the panel replied but before its result was
+    // delivered. Resolve WebKit's handler without announcing that download.
+    if (self.panelReplyPending && (state == NativeSdkDownloadCancelled || self.host.stopRequested)) return;
     // A close inside the started handler ends the transfer immediately. Let
     // the runtime finish recording started before delivering its terminal event.
     if (self.deliveringStarted) dispatch_async(dispatch_get_main_queue(), ^{ [self emit:state]; });
@@ -14798,10 +14802,17 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
     self.dialog = dialog;
     [self.page present:dialog inView:download.webView reply:^(NSModalResponse response) {
         self.dialog = nil;
+        if (self.ended) return;
+        self.panelReplyPending = YES;
         NSURL *url = response == NSModalResponseOK ? dialog.panel.URL : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.ended) return;
-            if (response == NSModalResponseOK && !self.host.didShutdown) [self useDestination:url allowReplacement:YES];
+            if (self.host.stopRequested || self.host.didShutdown) {
+                [self end:NativeSdkDownloadCancelled];
+                return;
+            }
+            self.panelReplyPending = NO;
+            if (response == NSModalResponseOK) [self useDestination:url allowReplacement:YES];
             else [self end:NativeSdkDownloadCancelled];
         });
     }];
