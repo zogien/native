@@ -360,7 +360,7 @@ The runtime interprets the command after the model commits and dispatches any re
     </tr>
     <tr>
       <td><code>Cmd.openExternalUrl(url)</code> / <code>Cmd.revealPath(path)</code></td>
-      <td>Open an allowed HTTP(S) URL in the system browser or reveal a path in Finder/Files/Explorer; both are fire-and-forget and fail closed</td>
+      <td>Open an allowed URL with the system (HTTP(S) in the browser, a scheme such as <code>mailto:</code> that <code>external_links</code> names in its app) or reveal a path in Finder/Files/Explorer; both are fire-and-forget and fail closed</td>
     </tr>
     <tr>
       <td><code>Cmd.openPath(path, &#123; app? &#125;, route)</code> / <code>Cmd.defaultApp(scheme, route)</code></td>

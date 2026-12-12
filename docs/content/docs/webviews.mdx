@@ -100,7 +100,9 @@ platform:
 
 - An external URL that
   [`security.navigation.external_links`](/docs/security#external-links) allows
-  opens in the system browser, as a plain link to it would.
+  opens in the system browser, or in the app registered for its scheme, as a
+  plain link to it would. `*` there covers `http:` and `https:` URLs only; a
+  `mailto:` or custom-scheme URL opens only when an entry names its scheme.
 - Anything else opens nothing: the app's own pages, `about:blank`, and external
   URLs the policy doesn't allow. `window.open` returns `null`, and a line on
   stderr says what was blocked: the URL's origin, or the `about:` URL.

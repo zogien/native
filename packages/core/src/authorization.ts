@@ -62,25 +62,72 @@ function nscAuthorizationPrefix(bytes: Uint8Array, prefix: readonly number[]): b
   for (let i = 0; i < prefix.length; i++) if (bytes[i] !== prefix[i]) return false;
   return true;
 }
+/** The byte length of the URL's scheme without its colon (a letter, then
+ * letters, digits, "+", "-" or "."), or 0 when it has none. */
+function nscAuthorizationScheme(bytes: Uint8Array): number {
+  if (bytes.length === 0 || !nscAuthorizationAlpha(bytes[0]!)) return 0;
+  for (let i = 1; i < bytes.length; i++) {
+    const byte = bytes[i]!;
+    if (byte === 58) return i;
+    if (!nscAuthorizationAlpha(byte) && !(byte >= 48 && byte <= 57) && byte !== 43 && byte !== 45 && byte !== 46) return 0;
+  }
+  return 0;
+}
+function nscAuthorizationAlpha(byte: number): boolean {
+  return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+}
+function nscAuthorizationLower(byte: number): number {
+  return byte >= 65 && byte <= 90 ? byte + 32 : byte;
+}
+/** Whether bytes[0..length] is `name` (lowercase ASCII) without regard to case. */
+function nscAuthorizationSchemeIs(bytes: Uint8Array, length: number, name: readonly number[]): boolean {
+  if (length !== name.length) return false;
+  for (let i = 0; i < length; i++) if (nscAuthorizationLower(bytes[i]!) !== name[i]) return false;
+  return true;
+}
+/** javascript, data, blob, file, about, zero, and one-letter schemes
+ * (Windows drive letters): never external links. */
+function nscAuthorizationNeverExternalScheme(bytes: Uint8Array, length: number): boolean {
+  return length === 1 || nscAuthorizationSchemeIs(bytes, length, [106, 97, 118, 97, 115, 99, 114, 105, 112, 116]) ||
+    nscAuthorizationSchemeIs(bytes, length, [100, 97, 116, 97]) ||
+    nscAuthorizationSchemeIs(bytes, length, [98, 108, 111, 98]) ||
+    nscAuthorizationSchemeIs(bytes, length, [102, 105, 108, 101]) ||
+    nscAuthorizationSchemeIs(bytes, length, [97, 98, 111, 117, 116]) ||
+    nscAuthorizationSchemeIs(bytes, length, [122, 101, 114, 111]);
+}
 function nscAuthorizationHttp(bytes: Uint8Array): number {
   if (nscAuthorizationPrefix(bytes, [104, 116, 116, 112, 115, 58, 47, 47])) return 8;
   if (nscAuthorizationPrefix(bytes, [104, 116, 116, 112, 58, 47, 47])) return 7;
   return 0;
 }
+/** One external_links entry against a URL, by the rules every host applies
+ * (src/platform/external_url_policy.h) and src/security/root.zig states:
+ * "*" is every http(s) URL, "scheme:*" every URL of that scheme, an
+ * "http(s)://host/path*" prefix the URLs that start with it, and anything
+ * else exactly that URL. javascript:, data:, blob:, file:, about:, zero: and
+ * one-letter-scheme URLs match nothing. */
+function nscAuthorizationExternalEntry(pattern: Uint8Array, url: Uint8Array): boolean {
+  const scheme = nscAuthorizationScheme(url);
+  if (scheme > 0 && nscAuthorizationNeverExternalScheme(url, scheme)) return false;
+  if (pattern.length === 1 && pattern[0] === 42) return scheme > 0 && (nscAuthorizationSchemeIs(url, scheme, [104, 116, 116, 112]) || nscAuthorizationSchemeIs(url, scheme, [104, 116, 116, 112, 115]));
+  if (nscAuthorizationEqual(pattern, url)) return true;
+  if (pattern.length < 2 || pattern[pattern.length - 1] !== 42) return false;
+  if (pattern.length > 2 && pattern[pattern.length - 2] === 58 && nscAuthorizationScheme(pattern) === pattern.length - 2) {
+    if (scheme !== pattern.length - 2) return false;
+    for (let i = 0; i < scheme; i++) if (nscAuthorizationLower(pattern[i]!) !== nscAuthorizationLower(url[i]!)) return false;
+    return true;
+  }
+  const http = nscAuthorizationHttp(pattern);
+  if (http === 0) return false;
+  let slash = -1;
+  for (let i = http; i < pattern.length - 1; i++) if (pattern[i] === 47) { slash = i; break; }
+  if (slash <= http || url.length < pattern.length - 1) return false;
+  for (let i = 0; i < pattern.length - 1; i++) if (pattern[i] !== url[i]) return false;
+  return true;
+}
 function nscAuthorizationExternal(action: boolean, allowed: Uint8Array[], url: Uint8Array): boolean {
   if (!action) return false;
-  for (const pattern of allowed) {
-    if (pattern.length === 1 && pattern[0] === 42 || nscAuthorizationEqual(pattern, url)) return true;
-    if (pattern.length === 0 || pattern[pattern.length - 1] !== 42) continue;
-    const scheme = nscAuthorizationHttp(pattern);
-    if (scheme === 0) continue;
-    let slash = -1;
-    for (let i = scheme; i < pattern.length - 1; i++) if (pattern[i] === 47) { slash = i; break; }
-    if (slash <= scheme || url.length < pattern.length - 1) continue;
-    let same = true;
-    for (let i = 0; i < pattern.length - 1; i++) if (pattern[i] !== url[i]) { same = false; break; }
-    if (same) return true;
-  }
+  for (const pattern of allowed) if (nscAuthorizationExternalEntry(pattern, url)) return true;
   return false;
 }
 function nscAuthorizationBridge(enabled: boolean, grants: Uint8Array[], commands: NscAuthorizationCommand[], command: Uint8Array, origin: Uint8Array): boolean {
@@ -115,8 +162,11 @@ function nscvAuthorization(request: Uint8Array): Uint8Array {
       const limit = reader.integer();
       if (url.length === 0) error = 1;
       else if (url.length > limit) error = 2;
-      else if (nscAuthorizationHttp(url) === 0) error = 1;
-      else for (const byte of url) if (byte <= 32 || byte === 127) { error = 1; break; }
+      else {
+        const scheme = nscAuthorizationScheme(url);
+        if (scheme === 0 || nscAuthorizationNeverExternalScheme(url, scheme)) error = 1;
+        else for (const byte of url) if (byte <= 32 || byte === 127) { error = 1; break; }
+      }
     }
     allowed = error === 0 && nscAuthorizationExternal(request[3] === 1, urls, url);
     if (mode === 6 && error === 0 && !allowed) error = 3;

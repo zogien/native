@@ -34,9 +34,21 @@ test("origin authorization preserves wildcard scope and performs no normalizatio
   assert.deepEqual(new Packet(2).list(["https://a"]).field("https://A").result(), [false, 0]);
 });
 test("external-link patterns require an explicit action and preserve host/path boundaries", () => {
-  for (const [pattern, url, expected] of [["https://example.com/*", "https://example.com/docs", true], ["https://example.com/*", "https://example.com.evil/docs", false], ["https://example.com*", "https://example.com.evil/docs", false], ["https:///*", "https:///docs", false], ["HTTPS://a/*", "HTTPS://a/path", false], ["http://a/one*", "http://a/one/two", true], ["http://a/*/two*", "http://a/one/two", false], ["odd://a/*", "odd://a/x", false], ["odd://a/*", "odd://a/*", true], ["*", "", true]] as const) {
+  for (const [pattern, url, expected] of [["https://example.com/*", "https://example.com/docs", true], ["https://example.com/*", "https://example.com.evil/docs", false], ["https://example.com*", "https://example.com.evil/docs", false], ["https:///*", "https:///docs", false], ["HTTPS://a/*", "HTTPS://a/path", false], ["http://a/one*", "http://a/one/two", true], ["http://a/*/two*", "http://a/one/two", false], ["odd://a/*", "odd://a/x", false], ["odd://a/*", "odd://a/*", true], ["*", "", false], ["*", "*", false]] as const) {
     assert.deepEqual(new Packet(3, [1, 0, 0, 0]).list([pattern]).field(url).result(), [expected, 0]);
     assert.deepEqual(new Packet(3).list([pattern]).field(url).result(), [false, 0]);
+  }
+});
+test("external-link wildcard covers http and https only; other schemes need an entry of their own", () => {
+  for (const [pattern, url, expected] of [
+    ["*", "http://a/x", true], ["*", "https://a/x", true], ["*", "HTTPS://a/x", true], ["*", "zoommtg://zoom.us/join", false], ["*", "smb://server/share", false],
+    ["*", "mailto:a@b", false], ["*", "file:///a", false], ["*", "javascript:alert(1)", false], ["*", "data:text/plain,x", false], ["*", "blob:https://a/x", false],
+    ["mailto:*", "mailto:a@b", true], ["mailto:*", "MAILTO:a@b", true], ["MAILTO:*", "mailto:a@b", true], ["mailto:*", "mailtox:a@b", false], ["mailto:*", "mailto", false],
+    ["zoommtg:*", "zoommtg://zoom.us/join", true], ["https:*", "https://a/x", true], ["https:*", "http://a/x", false], ["mailto:a@b", "mailto:a@b", true], ["mailto:a@b", "mailto:a@c", false],
+    ["javascript:*", "javascript:alert(1)", false], ["data:*", "data:text/plain,x", false], ["blob:*", "blob:https://a/x", false], ["file:*", "file:///a", false], ["about:*", "about:blank", false],
+    ["zero:*", "zero://app/x", false], ["file:///a", "file:///a", false], ["c:*", "c:/Windows/notepad.exe", false], ["1a:*", "1a:x", false], [":*", ":x", false], ["a:b:*", "a:b:c", false],
+  ] as const) {
+    assert.deepEqual(new Packet(3, [1, 0, 0, 0]).list([pattern]).field(url).result(), [expected, 0], `${pattern} ${url}`);
   }
 });
 test("bridge admission uses the first duplicate command and does not widen permission wildcards", () => {
@@ -54,7 +66,8 @@ test("builtin fallback preserves explicit policy precedence and the window compa
   }
 });
 test("external URL admission preserves ordered errors and the complete byte limit", () => {
-  for (const [url, expected] of [["", 1], [" ".repeat(33), 2], ["HTTPS://a/x", 1], ["http://a/\0", 1], ["http://a/\x7f", 1], ["https://a/x", 3]] as const) assert.deepEqual(new Packet(6).list(["*"]).field(url).integer(32).result(), [false, expected]);
+  for (const [url, expected] of [["", 1], [" ".repeat(33), 2], ["HTTPS://a/x", 3], ["http://a/\0", 1], ["http://a/\x7f", 1], ["https://a/x", 3], ["mailto:a@b", 3], ["a@b", 1], ["javascript:x", 1], ["file:///a", 1], ["blob:https://a/x", 1], ["c:/x", 1], ["mailto:a b", 1]] as const) assert.deepEqual(new Packet(6).list(["*"]).field(url).integer(32).result(), [false, expected]);
+  for (const [url, expected] of [["mailto:a@b", [true, 0]], ["zoommtg://z/j", [false, 3]], ["https://a/x", [true, 0]], ["javascript:x", [false, 1]]] as const) assert.deepEqual(new Packet(6, [1, 0, 0, 0]).list(["*", "mailto:*", "javascript:*"]).field(url).integer(32).result(), expected);
   assert.deepEqual(new Packet(6, [1, 0, 0, 0]).list(["*"]).field("http://").integer(32).result(), [true, 0]);
   assert.deepEqual(new Packet(6, [1, 0, 0, 0]).list(["*"]).field(new Uint8Array([104,116,116,112,58,47,47,255])).integer(32).result(), [true, 0]);
 });

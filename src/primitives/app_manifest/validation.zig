@@ -721,6 +721,10 @@ fn validateFeedUrlPlaceholders(url: []const u8) ValidationError!void {
     }
 }
 
+/// One `security.navigation.external_links.allowed_urls` entry: `*` (every
+/// http(s) URL), `scheme:*` (every URL of a scheme the entry names), an
+/// `http(s)://host/path*` prefix, or an exact URL. The matching rules are
+/// `allowsExternalUrl` in src/security/root.zig.
 fn validateExternalUrlPattern(url: []const u8) ValidationError!void {
     if (std.mem.eql(u8, url, "*")) return;
     if (std.mem.endsWith(u8, url, "*")) {
@@ -728,11 +732,37 @@ fn validateExternalUrlPattern(url: []const u8) ValidationError!void {
         if (prefix.len == 0) return error.InvalidUrl;
         if (std.mem.indexOfScalar(u8, prefix, '*') != null) return error.InvalidUrl;
         if (std.mem.indexOfAny(u8, prefix, " \t\r\n\x00") != null) return error.InvalidUrl;
+        if (prefix[prefix.len - 1] == ':' and std.mem.indexOfScalar(u8, prefix, ':') == prefix.len - 1) {
+            return validateExternalScheme(prefix[0 .. prefix.len - 1]);
+        }
         try validateExternalWildcardPrefix(prefix);
         return;
     }
     if (std.mem.indexOfScalar(u8, url, '*') != null) return error.InvalidUrl;
-    return validateUrl(url);
+    if (std.mem.startsWith(u8, url, "http://") or std.mem.startsWith(u8, url, "https://")) return validateUrl(url);
+    // An exact URL of another scheme, such as mailto:support@example.com.
+    const colon = std.mem.indexOfScalar(u8, url, ':') orelse return error.InvalidUrl;
+    const scheme = url[0..colon];
+    try validateExternalScheme(scheme);
+    if (std.mem.eql(u8, scheme, "http") or std.mem.eql(u8, scheme, "https")) return error.InvalidUrl;
+    if (colon + 1 == url.len) return error.InvalidUrl;
+    for (url) |ch| {
+        if (ch <= 0x20 or ch == 0x7f) return error.InvalidUrl;
+    }
+}
+
+/// A scheme an external-link entry may name: lowercase as RFC 3986
+/// recommends (the form WebViews report), and not one that is never an
+/// external link (javascript:, data:, blob:, file:, about:, the app's own
+/// zero:, or a one-letter Windows drive letter), which no entry can allow.
+fn validateExternalScheme(scheme: []const u8) ValidationError!void {
+    if (scheme.len < 2 or !isLowerAlpha(scheme[0])) return error.InvalidUrl;
+    for (scheme[1..]) |ch| {
+        if (!isLowerAlpha(ch) and !isDigit(ch) and ch != '+' and ch != '-' and ch != '.') return error.InvalidUrl;
+    }
+    for ([_][]const u8{ "javascript", "data", "blob", "file", "about", "zero" }) |name| {
+        if (std.mem.eql(u8, scheme, name)) return error.InvalidUrl;
+    }
 }
 
 fn validateExternalWildcardPrefix(prefix: []const u8) ValidationError!void {

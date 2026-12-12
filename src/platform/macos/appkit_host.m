@@ -6,6 +6,7 @@
 #import "open_urls.h"
 #import "user_notifications.h"
 #include "../webview_window_drag.h"
+#include "../external_url_policy.h"
 
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -139,6 +140,7 @@ static NSURL *NativeSdkAssetEntryURL(NSString *origin, NSString *entryPath);
 static NSArray<NSString *> *NativeSdkPolicyListFromBytes(const char *bytes, size_t len, NSArray<NSString *> *fallback);
 static NSString *NativeSdkOriginForURL(NSURL *url);
 static BOOL NativeSdkPolicyListMatches(NSArray<NSString *> *values, NSURL *url);
+static BOOL NativeSdkExternalURLListMatches(NSArray<NSString *> *values, NSURL *url);
 static NSString *NativeSdkShortcutKeyForEvent(NSEvent *event);
 static BOOL NativeSdkTextNavigationNeedsRawKeyEvent(NSEvent *event);
 static BOOL NativeSdkShortcutUsesImplicitShift(NSString *key, NSEvent *event);
@@ -12756,7 +12758,7 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 
 - (BOOL)openExternalURLIfAllowed:(NSURL *)url {
     if (self.externalLinkAction != 1) return NO;
-    if (!NativeSdkPolicyListMatches(self.allowedExternalURLs, url)) return NO;
+    if (!NativeSdkExternalURLListMatches(self.allowedExternalURLs, url)) return NO;
     [[NSWorkspace sharedWorkspace] openURL:url];
     return YES;
 }
@@ -13380,6 +13382,26 @@ static BOOL NativeSdkPolicyListMatches(NSArray<NSString *> *values, NSURL *url) 
             NSString *prefix = [value substringToIndex:value.length - 1];
             if (NativeSdkWildcardPrefixHasPath(prefix) && [absolute hasPrefix:prefix]) return YES;
         }
+    }
+    return NO;
+}
+
+/* security.navigation.external_links.allowed_urls against a URL a page
+ * navigates to or asks a new window for, by the rules in
+ * ../external_url_policy.h: "*" is every http(s) URL, other schemes only
+ * when an entry names them. An entry that is exactly an http(s) URL's
+ * origin, such as https://example.com, also allows the URL, as it always
+ * has for page links (app code's openExternalUrl matches it exactly). */
+static BOOL NativeSdkExternalURLListMatches(NSArray<NSString *> *values, NSURL *url) {
+    NSString *absolute = url.absoluteString ?: @"";
+    const char *absoluteBytes = absolute.UTF8String ?: "";
+    const size_t absoluteLength = [absolute lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    const BOOL web = native_sdk_url_is_web(absoluteBytes, absoluteLength) != 0;
+    NSString *origin = web ? NativeSdkOriginForURL(url) : nil;
+    for (NSString *value in values) {
+        const char *entry = value.UTF8String ?: "";
+        if (native_sdk_external_url_entry_matches(entry, [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding], absoluteBytes, absoluteLength)) return YES;
+        if (origin && [value isEqualToString:origin]) return YES;
     }
     return NO;
 }
