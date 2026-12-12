@@ -958,6 +958,7 @@ API_AVAILABLE(macos(11.3))
 @property(nonatomic, strong) NativeSdkDialog *dialog;
 @property(nonatomic, copy) void (^destinationReply)(NSURL *);
 @property(nonatomic) BOOL ended;
+@property(nonatomic) BOOL deliveringStarted;
 - (void)end:(NativeSdkDownloadState)state;
 @end
 
@@ -12869,8 +12870,15 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 
 - (void)webView:(WKWebView *)view decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
     decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    NSURLResponse *response = navigationResponse.response;
+    if (response.URL.isFileURL) {
+        BOOL directory = NO;
+        if (![NSFileManager.defaultManager fileExistsAtPath:response.URL.path isDirectory:&directory] || directory) {
+            decisionHandler(WKNavigationResponsePolicyCancel);
+            return;
+        }
+    }
     if (@available(macOS 11.3, *)) {
-        NSURLResponse *response = navigationResponse.response;
         NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (id)response : nil;
         NSString *disposition = [http valueForHTTPHeaderField:@"Content-Disposition"];
         if ((!navigationResponse.canShowMIMEType && http.statusCode != 204) ||
@@ -12879,7 +12887,7 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
             return;
         }
     }
-    decisionHandler(WKNavigationResponsePolicyAllow);
+    decisionHandler(navigationResponse.canShowMIMEType ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
 
 - (void)attachDownload:(WKDownload *)download fromView:(NativeSdkWebView *)view API_AVAILABLE(macos(11.3)) {
@@ -13455,6 +13463,7 @@ void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const c
 }
 
 void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone) {
+    if (!host) return;
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
     object.downloadPolicy = downloads;
     object.cameraPolicy = camera;
@@ -14672,6 +14681,7 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
 @implementation NativeSdkDownload
 
 - (void)emit:(NativeSdkDownloadState)state {
+    if (self.host.didShutdown) return;
     NSString *path = self.destination.path ?: @"";
     [self.host emitEvent:(native_sdk_appkit_event_t){
         .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_DOWNLOAD,
@@ -14701,7 +14711,10 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
         [NSFileManager.defaultManager removeItemAtURL:self.replacementDirectory error:NULL];
     }
     [self.host.downloads removeObject:self];
-    [self emit:state];
+    // A close inside the started handler ends the transfer immediately. Let
+    // the runtime finish recording started before delivering its terminal event.
+    if (self.deliveringStarted) dispatch_async(dispatch_get_main_queue(), ^{ [self emit:state]; });
+    else [self emit:state];
 }
 
 - (NSURL *)downloadsDirectory {
@@ -14735,7 +14748,9 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
     BOOL inUse = url && [self destinationInUse:url];
     if (url) {
         self.destination = url;
+        self.deliveringStarted = YES;
         [self emit:NativeSdkDownloadStarted];
+        self.deliveringStarted = NO;
         // The app can synchronously close the view in its started handler.
         if (self.ended) return;
     }
@@ -14783,8 +14798,12 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
     self.dialog = dialog;
     [self.page present:dialog inView:download.webView reply:^(NSModalResponse response) {
         self.dialog = nil;
-        if (response == NSModalResponseOK) [self useDestination:dialog.panel.URL allowReplacement:YES];
-        else [self end:NativeSdkDownloadCancelled];
+        NSURL *url = response == NSModalResponseOK ? dialog.panel.URL : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.ended) return;
+            if (response == NSModalResponseOK && !self.host.didShutdown) [self useDestination:url allowReplacement:YES];
+            else [self end:NativeSdkDownloadCancelled];
+        });
     }];
 }
 
