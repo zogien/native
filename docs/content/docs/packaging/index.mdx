@@ -125,6 +125,10 @@ The manifest drives packaging metadata:
       <td><code>Info.plist</code> version, package metadata</td>
     </tr>
     <tr>
+      <td><code>publisher</code></td>
+      <td>Windows: the Publisher in Settings &gt; Apps, and the company name of the installer and the app executable (see <a href="#installer">Installer</a>)</td>
+    </tr>
+    <tr>
       <td><code>icons</code></td>
       <td>A square source image for all platforms, with optional platform-specific icons (see App icons)</td>
     </tr>
@@ -411,7 +415,7 @@ The packager copies the binary and assets into a distributable directory structu
 Every Windows build of the app executable embeds the app icon and version information: `native dev` and `native build`, and the `build.zig` that `native init` writes for zig-core and frontend apps. Explorer, the taskbar, the file's properties and Task Manager read them from the `.exe` itself, so a ZIP of the package or a copied executable shows the app's icon and name too.
 
 - **Icon.** The first `.ico` in `icons`, else the first PNG or SVG source rendered into a multi-size icon, else the SDK's default icon. An entry whose file does not exist is skipped. An icon the build cannot use (a PNG or SVG source that is not square or cannot be decoded, or a prebuilt `.ico` that is not a valid icon file) prints a warning, and the build embeds the SDK's default icon. `native validate` and `native package` reject an unusable PNG or SVG source. App windows and the tray icon use the runtime icon path (`assets/icon.png` by default) when it loads, and fall back to the embedded icon when it does not, such as in a frontend app whose package carries only its frontend build under `resources\`.
-- **Version information.** The display name (`display_name`, else `name`) as `FileDescription` and `ProductName`, the name Task Manager lists; `version` as `FileVersion` and `ProductVersion`, whose numeric fields take its leading major.minor.patch (`1.4.0-beta.2` becomes 1.4.0.0); and the executable's file name as `OriginalFilename`.
+- **Version information.** The display name (`display_name`, else `name`) as `FileDescription` and `ProductName`, the name Task Manager lists; `version` as `FileVersion` and `ProductVersion`, whose numeric fields take its leading major.minor.patch (`1.4.0-beta.2` becomes 1.4.0.0); `publisher` as `CompanyName`, left out when the manifest names no publisher; and the executable's file name as `OriginalFilename`.
 
 The executable's embedded application manifest also declares per-monitor DPI awareness, so the window and its WebView render at the display's scale instead of being stretched, and binds the common-controls v6 library.
 
@@ -461,7 +465,7 @@ Packaging looks for makensis in this order: `--makensis <path>`, `makensis` on `
     </tr>
     <tr>
       <td>Settings &gt; Apps entry</td>
-      <td><code>{"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\<bundle-id>"}</code>, under HKCU for the current user or HKLM for all users</td>
+      <td><code>{"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\<bundle-id>"}</code>, under HKCU for the current user or HKLM for all users, with the display name, the version, the icon and the publisher (see <a href="#the-publisher">The publisher</a>)</td>
     </tr>
     <tr>
       <td>File associations and URL schemes</td>
@@ -473,6 +477,24 @@ Packaging looks for makensis in this order: `--makensis <path>`, `makensis` on `
 Running an installer over an installation asks to close the app while it runs, then replaces the installed version (and any staged or previous one) with its own. It refuses a folder that holds another app. An installation or upgrade that stopped partway, for example because it was killed or the disk filled up, leaves a folder the installer still recognizes, so running it again into the same folder completes the installation. An installation for the current user never asks for administrator rights, so it refuses a folder the user cannot write to.
 
 Uninstall from Settings &gt; Apps. The uninstaller removes the shortcuts, the registry entries (including the notification identity the app registers under `Software\Classes\AppUserModelId\<bundle-id>`), the launcher, the app's folders and itself; other files in the folder, and the app's data under `%LOCALAPPDATA%\<bundle-id>`, stay.
+
+#### The publisher
+
+The manifest's `publisher` names who publishes the app, the way Electron takes it from `author` and Tauri from `bundle.publisher`:
+
+```json:app.json
+{
+  "id": "com.example.myapp",
+  "name": "myapp",
+  "display_name": "My App",
+  "version": "1.0.0",
+  "publisher": "Example Software Ltd."
+}
+```
+
+The installer writes it as the Publisher of the Settings &gt; Apps entry and as the company name (`CompanyName`) in its own version information; the app executable carries it too (see [The executable's icon and version information](#the-executables-icon-and-version-information)). Explorer shows the company name in its Company column. It is one line of at most 256 bytes, any language. Without it, the entry shows no publisher, even over an earlier installation that had one, and `native package --installer` prints a warning (`warning[package.no-publisher]`) but still builds the installer. The SDK does not derive a publisher from the bundle id.
+
+The installer writes the entry, so an update the app installs through its updater keeps the entry as the installer wrote it: a publisher added in a later version shows in Settings &gt; Apps once that version's installer runs.
 
 #### Who it installs for
 

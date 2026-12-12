@@ -210,8 +210,8 @@ fn writeAtomically(io: std.Io, path: []const u8, parts: []const []const u8) !voi
     try atomic.replace(io);
 }
 
-/// The install configuration for an app: its identity, executable and
-/// icon, the Software\Classes values its file associations and URL
+/// The install configuration for an app: its identity and publisher,
+/// executable and icon, the Software\Classes values its file associations and URL
 /// schemes need, pointing at the installed launcher so a pending version
 /// switch also applies when a document or link opens the app, and the
 /// update keys its manifest trusts.
@@ -262,6 +262,10 @@ pub fn installConfig(allocator: std.mem.Allocator, metadata: manifest_tool.Metad
         .name = metadata.name,
         .display_name = metadata.displayName(),
         .version = metadata.version,
+        // The uninstall entry's Publisher and the installer's CompanyName;
+        // empty means no Publisher value and an empty CompanyName
+        // (windows_nsis.zig).
+        .publisher = metadata.publisher orelse "",
         .executable = executable,
         .icon = if (has_icon) "app-icon.ico" else "",
         .registry = try registry.toOwnedSlice(allocator),
@@ -287,6 +291,8 @@ test "an app's associations and URL schemes register through the installed launc
     const config = try installConfig(arena, metadata, "notes.exe", true);
     try install_config.validate(config);
     try std.testing.expectEqualStrings("Acme Notes", config.display_name);
+    // No publisher in the manifest, none in the configuration.
+    try std.testing.expectEqualStrings("", config.publisher);
     try std.testing.expectEqualStrings("app-icon.ico", config.icon);
     try std.testing.expectEqualStrings("Software\\Classes\\.md", config.registry[0].key);
     try std.testing.expectEqualStrings("dev.example.notes.Markdown", config.registry[0].value);
@@ -302,6 +308,53 @@ test "an app's associations and URL schemes register through the installed launc
     // No updates block, no keys.
     try std.testing.expectEqualStrings("", config.update_public_keys);
     try std.testing.expectEqual(Scope.user, config.scope);
+}
+
+test "the manifest's publisher reaches the install configuration and the installer script" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const publisher = "示例软件 \"Beta\" & Co.";
+    const metadata: manifest_tool.Metadata = .{
+        .id = "dev.example.notes",
+        .name = "notes",
+        .display_name = "Acme Notes",
+        .version = "1.2.3",
+        .publisher = publisher,
+    };
+    const config = try installConfig(arena, metadata, "notes.exe", false);
+    try install_config.validate(config);
+    try std.testing.expectEqualStrings(publisher, config.publisher);
+    // The longest publisher the manifest accepts fits the configuration's
+    // text limit.
+    var longest = metadata;
+    longest.publisher = "x" ** @import("app_manifest").max_publisher_bytes;
+    try install_config.validate(try installConfig(arena, longest, "notes.exe", false));
+
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-windows-installer-publisher";
+    try cwd.deleteTree(io, root);
+    defer cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root ++ "/artifact/bin");
+    try cwd.writeFile(io, .{ .sub_path = root ++ "/artifact/bin/notes.exe", .data = "app" });
+    const options: Options = .{ .artifact_dir = root ++ "/artifact", .metadata = metadata, .executable = "notes.exe", .arch = .x86_64, .output_path = root ++ "/notes-setup.exe", .project_dir = root };
+    try prepareImage(allocator, io, options);
+    // The image's configuration records it too.
+    const config_bytes = try cwd.readFileAlloc(io, root ++ "/artifact/" ++ install_config.file_name, allocator, .limited(install_config.max_config_bytes));
+    defer allocator.free(config_bytes);
+    var parsed = try install_config.parse(allocator, config_bytes);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(publisher, parsed.value.publisher);
+
+    const script = try nsisScript(arena, io, options);
+    try std.testing.expectEqualStrings(publisher, script.publisher);
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try windows_nsis.write(&text.writer, script);
+    const key = "\"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\dev.example.notes\"";
+    try std.testing.expect(std.mem.indexOf(u8, text.written(), "WriteRegStr SHCTX " ++ key ++ " \"Publisher\" \"示例软件 $\\\"Beta$\\\" & Co.\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text.written(), "\"CompanyName\" \"示例软件 $\\\"Beta$\\\" & Co.\"\n") != null);
 }
 
 test "the image carries the launcher and the update keys, and the update archive is the image" {

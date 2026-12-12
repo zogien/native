@@ -10,6 +10,9 @@ pub const RawManifest = struct {
     name: []const u8,
     display_name: ?[]const u8 = null,
     description: ?[]const u8 = null,
+    /// Who publishes the app: the Windows uninstall entry's Publisher and
+    /// the CompanyName of the Windows installer and app executable.
+    publisher: ?[]const u8 = null,
     version: []const u8,
     icons: []const []const u8 = &.{},
     info_plist: struct { macos: ?[]const u8 = null } = .{},

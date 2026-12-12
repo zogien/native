@@ -64,6 +64,7 @@ void require(bool condition, const char *message) {
 const wchar_t kProductName[] = L"图标测试 \"Icon\" Test";
 const wchar_t kVersion[] = L"1.2.3-test.4";
 const wchar_t kOriginalFilename[] = L"windows-window-icon-resource-test.exe";
+const wchar_t kCompanyName[] = L"图标测试公司 \"Co\" \\ Ltd.";
 
 std::wstring versionString(const std::vector<uint8_t> &data, const wchar_t *key) {
     std::wstring query = std::wstring(L"\\StringFileInfo\\040904b0\\") + key;
@@ -96,6 +97,7 @@ void checkResources() {
     require(versionString(data, L"FileVersion") == kVersion, "FileVersion is the manifest version as written");
     require(versionString(data, L"ProductVersion") == kVersion, "ProductVersion is the manifest version as written");
     require(versionString(data, L"OriginalFilename") == kOriginalFilename, "OriginalFilename is the exe's file name");
+    require(versionString(data, L"CompanyName") == kCompanyName, "CompanyName is the manifest's publisher, non-ASCII, quotes and backslash intact");
 }
 
 /* Whether two icons draw the same color pixels at the same size. */

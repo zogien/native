@@ -2064,6 +2064,7 @@ pub fn addAppArtifacts(b: *std.Build, dep: *std.Build.Dependency, app_options: A
             .exe_name = app_options.name,
             .product_name = app_config.display_name,
             .version = app_config.version,
+            .company_name = app_config.publisher,
         });
     }
     const install = b.addInstallArtifact(exe, .{});
@@ -2431,6 +2432,8 @@ pub const WindowsResourceOptions = struct {
     /// file's properties show for the app.
     product_name: []const u8,
     version: []const u8,
+    /// CompanyName: the manifest's `publisher`, or null (or empty) for none.
+    company_name: ?[]const u8 = null,
 };
 
 /// The app icon and version information compiled into a Windows
@@ -2458,6 +2461,9 @@ pub fn addWindowsResources(b: *std.Build, sdk: *std.Build, exe: *std.Build.Step.
     run.addFileArg(options.icon);
     run.addFileArg(sdk.path("assets/icon.ico"));
     run.addArgs(&.{ options.exe_name, options.product_name, options.version });
+    if (options.company_name) |company_name| {
+        if (company_name.len > 0) run.addArg(company_name);
+    }
     exe.root_module.addWin32ResourceFile(.{ .file = out.path(b, "app.rc") });
 }
 
@@ -3192,10 +3198,12 @@ const AppManifestBuildConfig = struct {
     /// NOT web intent — it is the default in many canvas manifests.
     web_declaration: ?web_layer_contract.Declaration = null,
     /// What a Windows exe carries in its version information and icon
-    /// (see addWindowsResources): the display name, the version, and the
-    /// manifest's icon list, relative to the manifest's directory.
+    /// (see addWindowsResources): the display name, the version, the
+    /// publisher, and the manifest's icon list, relative to the manifest's
+    /// directory.
     display_name: []const u8 = "This app",
     version: []const u8 = "0.0.0",
+    publisher: ?[]const u8 = null,
     icons: []const []const u8 = &.{},
 };
 
@@ -3213,6 +3221,7 @@ const InferenceManifest = struct {
     name: []const u8 = "This app",
     display_name: ?[]const u8 = null,
     version: []const u8 = "0.0.0",
+    publisher: ?[]const u8 = null,
     icons: []const []const u8 = &.{},
     webview: struct {
         permissions: struct {
@@ -3320,6 +3329,7 @@ fn appManifestBuildConfig(b: *std.Build, app_root: []const u8, manifest_name: []
         .web_declaration = web_layer_contract.manifestDeclaration(raw),
         .display_name = raw.display_name orelse raw.name,
         .version = raw.version,
+        .publisher = raw.publisher,
         .icons = raw.icons,
     };
 }

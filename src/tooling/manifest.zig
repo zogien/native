@@ -22,6 +22,11 @@ pub const Metadata = struct {
     /// One human-facing sentence about the app: the About panel credits
     /// line on macOS. Optional — absent means no credits line.
     description: ?[]const u8 = null,
+    /// Who publishes the app: the Publisher of the Windows uninstall entry
+    /// and the CompanyName of the Windows installer and app executable.
+    /// Optional — absent leaves all three empty, and `native package
+    /// --installer` warns.
+    publisher: ?[]const u8 = null,
     version: []const u8,
     icons: []const []const u8 = &.{},
     macos_minimum: ?[]const u8 = null,
@@ -102,6 +107,7 @@ pub const Metadata = struct {
         allocator.free(self.name);
         if (self.display_name) |value| allocator.free(value);
         if (self.description) |value| allocator.free(value);
+        if (self.publisher) |value| allocator.free(value);
         if (self.theme) |value| allocator.free(value);
         if (self.theme_accent) |value| allocator.free(value);
         allocator.free(self.version);
@@ -503,6 +509,16 @@ pub const InstallerMetadata = struct {
 
 pub const installer_settings_message = "app manifest installer settings are invalid - install_mode is \"current_user\", \"per_machine\" or \"both\"; license is a project-relative .txt or .rtf file and hooks a project-relative .nsh file, neither with $ or quotes; languages lists distinct supported tags (en-US, zh-CN); webview2 is \"download_bootstrapper\" or \"skip\"; webview2_min_version is a dotted version such as \"110.0.1587.40\"";
 
+/// The manifest's `publisher` rules (app_manifest.validatePublisher).
+pub const validatePublisher = app_manifest.validatePublisher;
+
+pub const publisher_message = "app manifest publisher is invalid - it must be one non-empty line of at most 256 bytes of UTF-8 with no control characters (it becomes the Publisher in Windows Settings > Apps and the CompanyName of the Windows installer and app executable)";
+
+/// What `native package --installer` prints when the manifest names no
+/// publisher: the installer's Settings > Apps entry then shows none.
+pub const missing_publisher_warning = "warning[package.no-publisher]: app manifest has no \"publisher\" - the installed app's entry in Windows Settings > Apps shows no publisher, and the installer and the app executable carry no company name\n" ++
+    "  add \"publisher\": \"<company or developer name>\" to the manifest\n";
+
 pub const signing_settings_message = "app manifest signing settings are invalid - signing.windows.command (or the earlier installer.sign_command) is a command line naming the file as %1, without $, ', ` or other %";
 pub const duplicate_sign_command_message = "app manifest signing settings are invalid - set the Windows sign command once, in signing.windows.command; installer.sign_command is its earlier spelling";
 
@@ -710,6 +726,9 @@ pub fn validateFileWithEngine(allocator: std.mem.Allocator, io: std.Io, path: []
             .message = "app manifest description is invalid - it must be one non-empty line of at most 256 bytes with no control characters (it becomes the About panel credits line)",
         };
     }
+    if (metadata.publisher) |publisher| {
+        app_manifest.validatePublisher(publisher) catch return .{ .ok = false, .message = publisher_message };
+    }
     if (metadata.theme) |theme_name| {
         if (!isKnownThemePack(theme_name)) return .{
             .ok = false,
@@ -818,7 +837,7 @@ pub fn validateFileWithEngine(allocator: std.mem.Allocator, io: std.Io, path: []
     defer allocator.free(platform_settings);
 
     const manifest: app_manifest.Manifest = .{
-        .identity = .{ .id = metadata.id, .name = metadata.name, .display_name = metadata.display_name, .description = metadata.description },
+        .identity = .{ .id = metadata.id, .name = metadata.name, .display_name = metadata.display_name, .description = metadata.description, .publisher = metadata.publisher },
         .version = parseVersion(metadata.version) catch return .{ .ok = false, .message = "app manifest version is invalid" },
         .permissions = permissions,
         .capabilities = capabilities,
@@ -932,6 +951,7 @@ fn metadataFromRaw(allocator: std.mem.Allocator, raw: RawManifest) !Metadata {
         .name = try allocator.dupe(u8, raw.name),
         .display_name = if (raw.display_name) |value| try allocator.dupe(u8, value) else null,
         .description = if (raw.description) |value| try allocator.dupe(u8, value) else null,
+        .publisher = if (raw.publisher) |value| try allocator.dupe(u8, value) else null,
         .theme = if (raw.theme) |value| try allocator.dupe(u8, value) else null,
         .theme_accent = if (raw.theme_accent) |value| try allocator.dupe(u8, value) else null,
         .version = try allocator.dupe(u8, raw.version),
@@ -3010,6 +3030,59 @@ test "JSON manifest parser accepts schema metadata and rejects unknown fields" {
     try std.testing.expectError(error.NullNotAllowed, parseJsonText(std.testing.allocator,
         \\{ "id": "com.example.json", "name": "json-app", "version": "1.2.3", "theme": null }
     ));
+}
+
+test "the publisher parses from app.json and app.zon, and validation refuses a malformed one" {
+    const allocator = std.testing.allocator;
+    const json = try parseJsonText(allocator,
+        \\{ "id": "com.example.json", "name": "json-app", "version": "1.2.3", "publisher": "示例软件 \"Beta\" & Co." }
+    );
+    defer json.deinit(allocator);
+    try std.testing.expectEqualStrings("示例软件 \"Beta\" & Co.", json.publisher.?);
+    const zon = try parseText(allocator,
+        \\.{ .id = "com.example.zon", .name = "zon-app", .version = "1.2.3", .publisher = "示例软件 \"Beta\" & Co." }
+    );
+    defer zon.deinit(allocator);
+    try std.testing.expectEqualStrings("示例软件 \"Beta\" & Co.", zon.publisher.?);
+    const absent = try parseJsonText(allocator,
+        \\{ "id": "com.example.json", "name": "json-app", "version": "1.2.3" }
+    );
+    defer absent.deinit(allocator);
+    try std.testing.expect(absent.publisher == null);
+    if (parseJsonText(allocator,
+        \\{ "id": "com.example.json", "name": "json-app", "version": "1.2.3", "publisher": 7 }
+    )) |unexpected| {
+        unexpected.deinit(allocator);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+
+    var cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-validate-publisher";
+    try cwd.deleteTree(std.testing.io, root);
+    defer cwd.deleteTree(std.testing.io, root) catch {};
+    try cwd.createDirPath(std.testing.io, root);
+    const cases = [_]struct { file: []const u8, text: []const u8, ok: bool }{
+        .{ .file = "app.json", .text = "{ \"id\": \"com.example.json\", \"name\": \"json-app\", \"version\": \"1.2.3\", \"publisher\": \"示例软件\" }", .ok = true },
+        .{ .file = "app.zon", .text = ".{ .id = \"com.example.zon\", .name = \"zon-app\", .version = \"1.2.3\", .publisher = \"Acme\" }", .ok = true },
+        .{ .file = "app.json", .text = "{ \"id\": \"com.example.json\", \"name\": \"json-app\", \"version\": \"1.2.3\", \"publisher\": \"\" }", .ok = false },
+        .{ .file = "app.json", .text = "{ \"id\": \"com.example.json\", \"name\": \"json-app\", \"version\": \"1.2.3\", \"publisher\": \"two\\nlines\" }", .ok = false },
+        .{ .file = "app.zon", .text = ".{ .id = \"com.example.zon\", .name = \"zon-app\", .version = \"1.2.3\", .publisher = \"tab\\there\" }", .ok = false },
+    };
+    for (cases) |case| {
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, case.file });
+        defer allocator.free(path);
+        try cwd.writeFile(std.testing.io, .{ .sub_path = path, .data = case.text });
+        const result = try validateFile(allocator, std.testing.io, path);
+        try std.testing.expectEqual(case.ok, result.ok);
+        if (!case.ok) try std.testing.expectEqualStrings(publisher_message, result.message);
+    }
+    // A publisher one byte past the limit.
+    const long = try std.fmt.allocPrint(allocator, "{{ \"id\": \"com.example.json\", \"name\": \"json-app\", \"version\": \"1.2.3\", \"publisher\": \"{s}\" }}", .{"x" ** (app_manifest.max_publisher_bytes + 1)});
+    defer allocator.free(long);
+    try cwd.writeFile(std.testing.io, .{ .sub_path = root ++ "/app.json", .data = long });
+    const result = try validateFile(allocator, std.testing.io, root ++ "/app.json");
+    try std.testing.expect(!result.ok);
+    try std.testing.expectEqualStrings(publisher_message, result.message);
 }
 
 test "JSON manifest parser carries native update configuration" {

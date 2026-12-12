@@ -12,6 +12,13 @@
     "name": { "type": "string", "minLength": 1, "description": "Short machine-readable app name." },
     "display_name": { "type": "string", "minLength": 1, "description": "Human-readable app name." },
     "description": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "publisher": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
+      "description": "Who publishes the app: the Publisher in Windows Settings > Apps and the CompanyName of the Windows installer and app executable. One line, at most 256 bytes of UTF-8."
+    },
     "version": { "type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$" },
     "icons": { "$ref": "#/$defs/stringArray" },
     "platforms": {

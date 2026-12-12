@@ -620,7 +620,15 @@ fn writeInstallSection(w: *std.Io.Writer, script: Script, key: []const u8, sep: 
     // Settings > Apps.
     try writeRegString(w, key, "DisplayName", script.display_name);
     try writeRegString(w, key, "DisplayVersion", script.version);
-    if (script.publisher.len > 0) try writeRegString(w, key, "Publisher", script.publisher);
+    // An installation over an earlier version keeps the entry, so a
+    // version without a publisher removes the one an earlier one wrote.
+    if (script.publisher.len > 0) {
+        try writeRegString(w, key, "Publisher", script.publisher);
+    } else {
+        try w.writeAll("  DeleteRegValue SHCTX ");
+        try writeQuoted(w, key);
+        try w.writeAll(" \"Publisher\"\n");
+    }
     try w.writeAll("  WriteRegStr SHCTX ");
     try writeQuoted(w, key);
     try w.writeAll(" \"DisplayIcon\" ");
@@ -1619,6 +1627,21 @@ test "text from the manifest is escaped and paths the compiler reads are checked
     try std.testing.expectError(error.InvalidInstallerPath, render(testScript(.{ .license = "C:\\a\"b.txt" })));
     const bad_image = [_]ImageEntry{.{ .path = "bin/$x.dll", .kind = .file }};
     try std.testing.expectError(error.InvalidInstallerPath, render(testScript(.{ .image = @as([]const ImageEntry, &bad_image) })));
+}
+
+test "the publisher is the uninstall entry's Publisher and the setup program's CompanyName" {
+    const text = try render(testScript(.{ .publisher = "示例软件 \"Beta\"" }));
+    defer std.testing.allocator.free(text);
+    try expectLine(text, "WriteRegStr SHCTX " ++ test_key ++ " \"Publisher\" \"示例软件 $\\\"Beta$\\\"\"");
+    try expectLine(text, "VIAddVersionKey /LANG=${LANG_ENGLISH} \"CompanyName\" \"示例软件 $\\\"Beta$\\\"\"");
+
+    // Without one, the entry has no Publisher value (an earlier version's
+    // goes) and the company name stays empty.
+    const without = try render(testScript(.{ .publisher = "" }));
+    defer std.testing.allocator.free(without);
+    try expectNoText(without, "WriteRegStr SHCTX " ++ test_key ++ " \"Publisher\"");
+    try expectLine(without, "DeleteRegValue SHCTX " ++ test_key ++ " \"Publisher\"");
+    try expectLine(without, "VIAddVersionKey /LANG=${LANG_ENGLISH} \"CompanyName\" \"\"");
 }
 
 test "the image omits the portable registration script and keeps empty folders" {

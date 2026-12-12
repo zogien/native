@@ -974,7 +974,7 @@ pub fn build(b: *std.Build) void {
         // layout. A second build carries the resources every app build
         // embeds (addWindowsResources, from a PNG source so the icon
         // pipeline runs): it checks the embedded icon group and version
-        // information, that a missing, empty or unreadable icon_path
+        // information (the publisher as CompanyName included), that a missing, empty or unreadable icon_path
         // falls back to the embedded icon for windows and the tray, and
         // that a readable icon_path (a PNG unlike the embedded one) wins
         // over it.
@@ -985,9 +985,10 @@ pub fn build(b: *std.Build) void {
         app_build.addWindowsResources(b, b, icon_resource_test, .{
             .icon = b.path("assets/icon.png"),
             .exe_name = "windows-window-icon-resource-test",
-            // Must match kProductName and kVersion in the harness.
+            // Must match kProductName, kVersion and kCompanyName in the harness.
             .product_name = "图标测试 \"Icon\" Test",
             .version = "1.2.3-test.4",
+            .company_name = "图标测试公司 \"Co\" \\ Ltd.",
         });
         const icon_step = b.step("test-windows-window-icon", "Verify the Windows host gives every window and the tray the app icon: icon_path, else the exe's embedded icon");
         const icon_resource_cases = [_]struct { path: []const u8, exists: bool, expect: []const u8 = "embedded" }{

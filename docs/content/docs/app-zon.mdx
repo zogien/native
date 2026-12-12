@@ -146,6 +146,10 @@ A fuller manifest for an app that also [embeds web content](/docs/frontend) and 
       <td>Optional one-line description shown in the About panel (max 256 bytes, single line)</td>
     </tr>
     <tr>
+      <td><code>publisher</code></td>
+      <td>Optional company or developer name that publishes the app (max 256 bytes, single line). On Windows it is the Publisher that Settings &gt; Apps shows for an app the installer installed, and the company name (<code>CompanyName</code>) in the version information of the installer and the app executable, which Explorer shows in its Company column. Without it, building a Windows installer prints a warning (see <a href="/docs/packaging#installer">Installer</a>)</td>
+    </tr>
+    <tr>
       <td><code>version</code></td>
       <td>Canonical <code>X.Y.Z</code> version with no leading zeroes — also the version the About panel shows</td>
     </tr>
