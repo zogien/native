@@ -84,6 +84,7 @@ const AppIdMode = validation.AppIdMode;
 const validateAppId = validation.validateAppId;
 const validateName = validation.validateName;
 const validateDescription = validation.validateDescription;
+const validatePublisher = validation.validatePublisher;
 const validateUrl = validation.validateUrl;
 const validateIcons = validation.validateIcons;
 const validatePermissions = validation.validatePermissions;
@@ -655,6 +656,7 @@ test "valid rich manifest" {
             .name = "example",
             .display_name = "Example App",
             .description = "An example app exercising every manifest field.",
+            .publisher = "Example Software Ltd.",
             .organization = "Example",
             .homepage = "https://example.com/app",
         },
@@ -720,6 +722,23 @@ test "description validation" {
     try std.testing.expectError(error.InvalidDescription, validateDescription("two\nlines"));
     try std.testing.expectError(error.InvalidDescription, validateDescription("tab\tcharacter"));
     try std.testing.expectError(error.InvalidDescription, validateDescription("x" ** 257));
+}
+
+test "publisher validation" {
+    try validatePublisher("Acme Software, Inc.");
+    try validatePublisher("示例软件有限公司 \"Beta\" & Co. / Labs");
+    try validatePublisher("x" ** types.max_publisher_bytes);
+
+    try std.testing.expectError(error.InvalidPublisher, validatePublisher(""));
+    try std.testing.expectError(error.InvalidPublisher, validatePublisher("x" ** (types.max_publisher_bytes + 1)));
+    try std.testing.expectError(error.InvalidPublisher, validatePublisher("two\nlines"));
+    try std.testing.expectError(error.InvalidPublisher, validatePublisher("tab\tcharacter"));
+    try std.testing.expectError(error.InvalidPublisher, validatePublisher("nul\x00byte"));
+    try std.testing.expectError(error.InvalidPublisher, validatePublisher("delete\x7f"));
+    try std.testing.expectError(error.InvalidPublisher, validatePublisher("broken \xe7\xa4"));
+    // validateIdentity carries it.
+    try std.testing.expectError(error.InvalidPublisher, validateIdentity(.{ .id = "com.example.app", .name = "example", .publisher = "" }));
+    try validateIdentity(.{ .id = "com.example.app", .name = "example", .publisher = "Acme" });
 }
 
 test "version validation and formatting" {

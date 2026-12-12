@@ -4,6 +4,7 @@ pub const ValidationError = error{
     InvalidId,
     InvalidName,
     InvalidDescription,
+    InvalidPublisher,
     InvalidVersion,
     InvalidDimension,
     DuplicateIcon,
@@ -65,6 +66,10 @@ pub const max_file_association_mime_types: usize = 32;
 pub const max_url_schemes: usize = 32;
 /// Cap for the identity `description` — one sentence, not a README.
 pub const max_description_bytes: usize = 256;
+/// Cap for the identity `publisher` — a company or developer name. It is
+/// also the Windows install configuration's text limit, which carries the
+/// value to the uninstall entry (windows_install/config.zig).
+pub const max_publisher_bytes: usize = 256;
 
 pub const Platform = enum {
     macos,
@@ -219,6 +224,10 @@ pub const AppIdentity = struct {
     /// One human-facing sentence about the app (the About-panel credits
     /// line on macOS). Single line, at most `max_description_bytes`.
     description: ?[]const u8 = null,
+    /// Who publishes the app: the Publisher of its Windows uninstall entry
+    /// and the CompanyName of its Windows installer and app executable.
+    /// Single line, valid UTF-8, at most `max_publisher_bytes`.
+    publisher: ?[]const u8 = null,
     organization: ?[]const u8 = null,
     homepage: ?[]const u8 = null,
 };

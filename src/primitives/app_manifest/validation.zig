@@ -126,6 +126,7 @@ pub fn validateIdentity(identity: AppIdentity) ValidationError!void {
     try validateName(identity.name);
     if (identity.display_name) |display_name| try validateName(display_name);
     if (identity.description) |description| try validateDescription(description);
+    if (identity.publisher) |publisher| try validatePublisher(publisher);
     if (identity.organization) |organization| try validateName(organization);
     if (identity.homepage) |homepage| try validateUrl(homepage);
 }
@@ -461,6 +462,17 @@ pub fn validateDescription(description: []const u8) ValidationError!void {
     if (description.len > types.max_description_bytes) return error.InvalidDescription;
     for (description) |ch| {
         if (ch < 0x20 or ch == 0x7f) return error.InvalidDescription;
+    }
+}
+
+/// The identity `publisher` names who publishes the app (Settings > Apps
+/// and the file properties on Windows): non-empty, valid UTF-8, a single
+/// line (no control bytes), and at most `max_publisher_bytes`.
+pub fn validatePublisher(publisher: []const u8) ValidationError!void {
+    if (publisher.len == 0 or publisher.len > types.max_publisher_bytes) return error.InvalidPublisher;
+    if (!std.unicode.utf8ValidateSlice(publisher)) return error.InvalidPublisher;
+    for (publisher) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return error.InvalidPublisher;
     }
 }
 
