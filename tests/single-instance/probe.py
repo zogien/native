@@ -1,6 +1,6 @@
-"""Build and drive a real single-instance TypeScript app on macOS or Linux."""
+"""Build and drive a real single-instance TypeScript app on a desktop host."""
+import argparse
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -13,8 +13,12 @@ import tempfile
 import time
 
 
+if os.name != "nt":
+    import fcntl
+
+
 REPO = Path(__file__).resolve().parents[2]
-CLI = REPO / "zig-out/bin/native"
+EXE = ".exe" if os.name == "nt" else ""
 
 
 def wait_for(check, process, timeout=30):
@@ -289,7 +293,7 @@ def exercise(binary, work, bundle_id):
 
 
 def build_probe(work, *, slow=False, repo=REPO):
-    cli = repo / "zig-out/bin/native"
+    cli = repo / "zig-out/bin" / ("native" + EXE)
     name = "slow-stop" if slow else "launch-probe"
     template = ["--template", "zig-core"] if slow else []
     subprocess.run([cli, "init", name, *template, "--framework", repo], cwd=work, check=True)
@@ -298,6 +302,7 @@ def build_probe(work, *, slow=False, repo=REPO):
     config = json.loads(manifest.read_text())
     config["single_instance"] = True
     if slow:
+        config["version"] = "2.13.47"
         # The generated native shell also runs in the GTK-only Linux smoke job.
         (app / "src/main.zig").write_bytes(Path(__file__).with_name("slow-stop.zig").read_bytes())
     else:
@@ -306,7 +311,39 @@ def build_probe(work, *, slow=False, repo=REPO):
         (app / "src/app.native").write_text("<column><text>Launch probe</text></column>\n")
     manifest.write_text(json.dumps(config))
     subprocess.run([cli, "build"], cwd=app, check=True)
-    return app / "zig-out/bin" / name, config["id"]
+    return app / "zig-out/bin" / (name + EXE), config["id"]
+
+
+def exercise_launcher_info(owner_binary, caller_binary, work):
+    # The two fixtures share a data root, but have different executable paths
+    # and manifest versions. The fields must come from the secondary.
+    alias = caller_binary
+    if os.name != "nt":
+        alias = work / "symlink to launcher"
+        alias.symlink_to(caller_binary)
+    base = os.fsencode(work.resolve()) + b"\0two words\0"
+    cases = (
+        ("LAUNCH_INFO_LOG", owner_binary, True, False),
+        ("LAUNCH_CONFIRM_INFO_LOG", alias, True, True),
+        ("LAUNCH_PROBE_LOG", alias, False, False),
+    )
+    for key, launcher, include_info, confirm in cases:
+        executable = launcher.resolve()
+        version = json.loads((executable.parents[2] / "app.json").read_text())["version"]
+        prefix = b"\xfe" + version.encode() + b"\0" + os.fsencode(executable) + b"\0" if include_info else b""
+        log = work / (key + ".bin")
+        env = dict(os.environ, NATIVE_SDK_DATA_DIR=str(work / "info-profile"), **{key: str(log)})
+        with primary(owner_binary, work, env) as owner:
+            wait_for(log.exists, owner)
+            secondary(launcher, work, dict(env, LAUNCH_PROBE_LOG=str(log)), "two words", "")
+            expected = prefix + base
+            wait_for(lambda: log.read_bytes().endswith(expected), owner)
+            data = log.read_bytes()
+            if confirm:
+                token, data = data.split(b"\0", 1)
+                assert re.fullmatch(b"[0-9a-f]{16}", token)
+            assert data == expected, data
+            print(f"{key}: exit=0, record={data!r}", flush=True)
 
 
 def exercise_closing(binary, work, delay=3000, expected=None):
@@ -386,10 +423,17 @@ def exercise_confirm(binary, work):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--launch-info-only", action="store_true", help="run the cross-platform launcher info cases")
+    options = parser.parse_args()
     subprocess.run(["zig", "build", "cli", "test-single-instance"], cwd=REPO, check=True)
-    with tempfile.TemporaryDirectory(prefix="nsl-", dir="/tmp") as temp:
+    with tempfile.TemporaryDirectory(prefix="nsl-", dir=None if os.name == "nt" else "/tmp") as temp:
         work = Path(temp).resolve()
         binary, bundle_id = build_probe(work)
+        slow, _ = build_probe(work, slow=True)
+        exercise_launcher_info(binary, slow, work)
+        if options.launch_info_only or os.name == "nt":
+            return
         exercise_confirm(binary, work)
         exercise_fast_close(binary, work)
         if sys.platform == "darwin":
@@ -398,7 +442,6 @@ def main():
         exercise(binary, work, bundle_id)
         exercise_routing(binary, work / "different-runtime", distinct_runtime=True)
         exercise_routing(binary, work / "different-home", distinct_runtime=False)
-        slow, _ = build_probe(work, slow=True)
         exercise_closing(slow, work)
         exercise_closing(slow, work, delay=11500, expected=9)
 

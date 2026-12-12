@@ -59,6 +59,59 @@ export type BootImageResult = {
 
 export type { TextCaretDirection, TextCaretMove, TextSelection, TextInputEvent } from "./text.ts";
 
+/** One single-instance launch. Missing launcher information, and a missing
+ * confirmation token, are represented by empty byte arrays. Paths and argv
+ * stay in their native byte encoding.
+ */
+export interface LaunchRecord {
+  readonly version: Uint8Array;
+  readonly executablePath: Uint8Array;
+  readonly token: Uint8Array;
+  readonly cwd: Uint8Array;
+  readonly args: readonly Uint8Array[];
+}
+
+function launchFieldEnd(bytes: Uint8Array, start: number): number {
+  let end = start;
+  while (end < bytes.length && bytes[end] !== 0) end++;
+  return end;
+}
+
+/** Parse a data event from native-sdk.app.launches. Pass true for a source
+ * opened with confirmation. A malformed prefix returns null.
+ */
+export function parseLaunch(bytes: Uint8Array, confirm: boolean): LaunchRecord | null {
+  let at = 0;
+  const empty = new Uint8Array(0);
+  let token: Uint8Array = empty;
+  let version: Uint8Array = empty;
+  let executablePath: Uint8Array = empty;
+  if (confirm) {
+    const end = launchFieldEnd(bytes, at);
+    if (end === bytes.length) return null;
+    token = bytes.slice(at, end);
+    at = end + 1;
+  }
+  if (at < bytes.length && bytes[at] === 254) {
+    const versionEnd = launchFieldEnd(bytes, at + 1);
+    if (versionEnd === at + 1 || versionEnd === bytes.length) return null;
+    const pathEnd = launchFieldEnd(bytes, versionEnd + 1);
+    if (pathEnd === versionEnd + 1 || pathEnd === bytes.length) return null;
+    version = bytes.slice(at + 1, versionEnd);
+    executablePath = bytes.slice(versionEnd + 1, pathEnd);
+    at = pathEnd + 1;
+  }
+  let end = launchFieldEnd(bytes, at);
+  const cwd = bytes.slice(at, end);
+  const args: Uint8Array[] = [];
+  while (end < bytes.length) {
+    at = end + 1;
+    end = launchFieldEnd(bytes, at);
+    args.push(bytes.slice(at, end));
+  }
+  return { version, executablePath, token, cwd, args };
+}
+
 /// One scene-declared WebView driven by committed model state. Export
 /// `webPanes(model): readonly WebViewPane[]` to anchor it to a canvas widget
 /// label, or provide an explicit frame when `anchor` is null. Changing `url`

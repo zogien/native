@@ -328,6 +328,25 @@ case "launch":
 
 A launch is at most 4096 bytes. The runtime waits about 5 seconds (polled every 25 milliseconds). Each poll tries the current listener first, including the first poll at or after the deadline. On macOS, any instance can open this source to receive system file and URL opens, including when `single_instance` is disabled or the app falls back to standalone. System opens have an empty working directory even on cold start. On Windows and Linux, a process without ownership gets a failed `started` event with `SingleInstanceNotOwned`. Other hosts report `UnsupportedChannelSource`. On Windows, the later launch also grants the owner permission to take the foreground, so `Cmd.showWindow` can bring its window to the front.
 
+### Launcher information
+
+Open the source with `utf8Bytes("info")` to receive the later process's manifest version and absolute executable path. Use `utf8Bytes("confirm,info")` to request both launcher information and application confirmation. Empty and `confirm` source payloads keep their existing byte layouts.
+
+```ts
+import { parseLaunch } from "@native-sdk/core/events";
+
+// In the launch handler for a source opened with "info":
+const launch = parseLaunch(msg.bytes, false);
+if (launch === null) return model;
+return { ...model, launcherVersion: launch.version, launcherPath: launch.executablePath };
+```
+
+Pass `true` as the second argument when the source uses confirmation. The helper returns the token and each field as bytes, preserving empty arguments. Zig apps can call `try native_sdk.single_instance.parseLaunch(bytes, confirm)` and read `cwd`, iterate `arguments.next()`, and access `info.?.version` and `info.?.executable_path` when `info` is present.
+
+In the channel record, an optional confirmation token comes first. When information is present, byte `0xfe`, the version, NUL, the executable path and NUL precede the usual working directory and arguments. An older launcher or a macOS system open supplies the usual record without that prefix. A new launcher retries an older owner's supported format after the owner rejects the newer format before delivery.
+
+The same 4096-byte limit applies. The SDK omits the entire information prefix when it cannot resolve the executable path or when the prefix would displace the working directory, arguments, deadline or confirmation token. Missing information takes zero bytes. TypeScript then returns empty `version` and `executablePath` fields, and Zig returns `info == null`.
+
 ### Application confirmation
 
 Pass `utf8Bytes("confirm")` as the source payload to have the later process wait for an application decision. The first field of each record is then a single-use token of 16 lowercase hexadecimal bytes, followed by NUL and the usual working directory and arguments. The 4096-byte limit includes the prefix. A macOS system open has an empty token and an empty working directory, so its paths or URLs follow two NUL bytes.
@@ -345,7 +364,7 @@ return [model, Cmd.request("native-sdk.app.launchReply", {
 }, { ok: "replied", err: "reply_failed" })];
 ```
 
-Reply promptly. For expensive work, accept the launch first, then start the work. The listener serves one launcher at a time. To decline, set `accepted: false` and supply a UTF-8 reason of up to 1024 bytes. The launcher prints the reason to stderr. The `ok` arm receives empty bytes. The `err` arm receives `unknown_token` for a missing, expired, consumed, or closing token, `invalid_request` for malformed input, or `unsupported` when the process has no single-instance ownership. Older launchers receive exit 4 on rejection or shutdown.
+Reply promptly. For expensive work, accept the launch first, then start the work. The listener serves one launcher at a time. To decline, set `accepted: false` and supply a UTF-8 reason of up to 1024 bytes. Only the launcher prints the reason to stderr. Windows release builds use the GUI subsystem and normally have no console. When declining, have the owner activate its window and show the reason there so the user sees it. The `ok` arm receives empty bytes. The `err` arm receives `unknown_token` for a missing, expired, consumed, or closing token, `invalid_request` for malformed input, or `unsupported` when the process has no single-instance ownership. Older launchers receive exit 4 on rejection or shutdown.
 
 A later launch's exit code reports what happened, and a failure also prints the reason to stderr:
 

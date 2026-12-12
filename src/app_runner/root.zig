@@ -806,7 +806,7 @@ pub fn enforceSingleInstance(init: std.process.Init, data: *const native_sdk.app
     }
     if (comptime !manifestSingleInstance()) return;
     const scope = instanceScope(init.environ_map, app_manifest.id, data) orelse return;
-    const outcome = native_sdk.single_instance.claim(init.io, init.gpa, init.minimal.args, scope) orelse return;
+    const outcome = native_sdk.single_instance.claimWithVersion(init.io, init.gpa, init.minimal.args, scope, manifestStringField("version")) orelse return;
     switch (outcome) {
         .primary => {},
         .standalone => |reason| std.log.warn("single_instance: {s}; running without instance ownership", .{reason}),

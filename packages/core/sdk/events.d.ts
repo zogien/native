@@ -11,6 +11,21 @@ export type BootImageResult = {
     readonly errorName: Uint8Array;
 };
 export type { TextCaretDirection, TextCaretMove, TextSelection, TextInputEvent } from "./text.js";
+/** One single-instance launch. Missing launcher information, and a missing
+ * confirmation token, are represented by empty byte arrays. Paths and argv
+ * stay in their native byte encoding.
+ */
+export interface LaunchRecord {
+    readonly version: Uint8Array;
+    readonly executablePath: Uint8Array;
+    readonly token: Uint8Array;
+    readonly cwd: Uint8Array;
+    readonly args: readonly Uint8Array[];
+}
+/** Parse a data event from native-sdk.app.launches. Pass true for a source
+ * opened with confirmation. A malformed prefix returns null.
+ */
+export declare function parseLaunch(bytes: Uint8Array, confirm: boolean): LaunchRecord | null;
 export interface WebViewPane {
     readonly label: Uint8Array;
     readonly anchor: Uint8Array | null;
