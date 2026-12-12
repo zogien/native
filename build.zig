@@ -281,6 +281,14 @@ pub fn build(b: *std.Build) void {
     gtk_pixels_test_run.expectExitCode(0);
     const gtk_pixels_test_step = b.step("test-gtk-pixels", "Run GTK software pixel conversion tests");
     gtk_pixels_test_step.dependOn(&gtk_pixels_test_run.step);
+    // The external-link rules every host matches page links by
+    // (src/platform/external_url_policy.h), on their own in a C-only
+    // executable, so they run on every platform's `zig build test`.
+    const external_url_policy_test_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc", "-cflags", "-std=c11", "-Wall", "-Wextra", "-Werror", "--" });
+    external_url_policy_test_run.addFileArg(b.path("src/platform/external_url_policy_test.c"));
+    external_url_policy_test_run.addFileInput(b.path("src/platform/external_url_policy.h"));
+    external_url_policy_test_run.expectExitCode(0);
+    b.step("test-external-url-policy", "Run the external-link rules every host matches page links by").dependOn(&external_url_policy_test_run.step);
     // Only GLib is required, so the GTK text and shared button layout can
     // also be checked on a development host without GTK or a display.
     const message_dialog_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
@@ -325,6 +333,19 @@ pub fn build(b: *std.Build) void {
         open_path_run.has_side_effects = true;
         b.step("test-linux-open-path", "Verify the GTK host's open-path and default-app answers without launching apps").dependOn(&open_path_run.step);
 
+        // External links against the same production host (see
+        // src/platform/linux/external_links_test.c): which URLs the stored
+        // external_links list hands to the system, with nothing launched
+        // and no display. It links GTK, so it is its own step.
+        const external_links_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+        external_links_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/external_links_test.c"), .flags = &.{"-DNATIVE_SDK_ALLOW_WEBKITGTK_STUB"} });
+        external_links_mod.linkSystemLibrary("gtk4", .{});
+        external_links_mod.linkSystemLibrary("dl", .{});
+        const external_links_test = b.addExecutable(.{ .name = "linux-external-links-test", .root_module = external_links_mod });
+        const external_links_run = b.addRunArtifact(external_links_test);
+        external_links_run.expectExitCode(0);
+        b.step("test-linux-external-links", "Verify which URLs the GTK host hands to the system as external links").dependOn(&external_links_run.step);
+
         // The clipboard against the same production host (see
         // src/platform/linux/clipboard_test.c): an unowned clipboard and a
         // missing type are empty reads, not failed ones, and written text
@@ -341,15 +362,32 @@ pub fn build(b: *std.Build) void {
         clipboard_run.has_side_effects = true;
         b.step("test-linux-clipboard", "Verify the GTK host's clipboard reads tell empty from failed (needs a display)").dependOn(&clipboard_run.step);
 
+        // The WebView sandbox check against the same production host (see
+        // src/platform/linux/webview_sandbox_test.c): bwrap decides
+        // readiness, a blocked sandbox creates no WebView and reports
+        // launch_failed, the explanation and the AppArmor profile install.
+        // Stand-in bwrap, sysctl, apparmor_parser and pkexec scripts take
+        // the system's place, so it needs WebKitGTK but no display, no
+        // AppArmor setting and no administrator.
+        const sandbox_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+        sandbox_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/webview_sandbox_test.c") });
+        sandbox_mod.linkSystemLibrary("gtk4", .{});
+        sandbox_mod.linkSystemLibrary("webkitgtk-6.0", .{});
+        sandbox_mod.linkSystemLibrary("dl", .{});
+        const sandbox_test = b.addExecutable(.{ .name = "linux-webview-sandbox-test", .root_module = sandbox_mod });
+        const sandbox_run = b.addRunArtifact(sandbox_test);
+        sandbox_run.expectExitCode(0);
+        b.step("test-linux-webview-sandbox", "Verify the GTK host's WebView sandbox check: no WebView without a sandbox, launch_failed, the AppArmor explanation and install (needs WebKitGTK)").dependOn(&sandbox_run.step);
+
         // App assets with Range requests against the same production host
         // and a real WebKitGTK view (see
         // src/platform/linux/webview_asset_range_test.c): 206 slices, 416
         // past the end, 200 for none or several ranges, HEAD, and an
         // <audio> seek near the end of a WAV (skipped on WebKitGTK 2.52 and
         // older, which play no media from custom schemes). It needs the
-        // WebKitGTK 6.0
-        // development package, a display, a session bus and a WebKit
-        // sandbox that can start, so it is its own step, run by hand:
+        // WebKitGTK 6.0 development package, a display, a session bus and
+        // a WebKit sandbox that can start, so it is its own step, run by
+        // hand:
         // GDK_BACKEND=x11 xvfb-run -a dbus-run-session -- zig build test-linux-webview-asset-range
         const asset_range_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
         asset_range_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/webview_asset_range_test.c") });
@@ -877,6 +915,14 @@ pub fn build(b: *std.Build) void {
         b.step("test-windows-webview-new-windows", "Verify the Windows host's answer to new-window requests").dependOn(&new_windows_run.step);
         test_step.dependOn(&new_windows_run.step);
 
+        // External links: "*" opens http(s) URLs only, other schemes open
+        // when external_links names them, for page navigations and
+        // window.open alike (see src/platform/windows/webview_external_links_test.cpp).
+        const external_links_test = windowsHostHarness(b, "windows-webview-external-links-test", "src/platform/windows/webview_external_links_test.cpp", loop_target, optimize);
+        const external_links_run = windowsHostHarnessRun(b, external_links_test, loop_target);
+        b.step("test-windows-webview-external-links", "Verify which URLs the Windows host hands to the system as external links").dependOn(&external_links_run.step);
+        test_step.dependOn(&external_links_run.step);
+
         // App assets with Range requests: 206 slices, 416 past the end,
         // 200 for none or several ranges, HEAD, and an <audio> seek that
         // asks for a range from the middle of the file (see
@@ -919,14 +965,45 @@ pub fn build(b: *std.Build) void {
         b.step("test-windows-window-placement", "Verify the Windows host's window placement: size round trips, settle points, maximized opens").dependOn(&placement_run.step);
         test_step.dependOn(&placement_run.step);
 
-        // Window icons from icon_path against the same production host
-        // (see src/platform/windows/window_icon_test.cpp): a PNG and an
-        // .ico load; a missing path and a file that is not an image leave
-        // the windows on the system default; a relative path resolves
-        // against the working directory in development and against
-        // resources\ beside bin\ in a packaged layout.
+        // Window and tray icons against the same production host (see
+        // src/platform/windows/window_icon_test.cpp): a PNG and an .ico
+        // load; a missing path and a file that is not an image leave the
+        // windows on the system default when the exe embeds no icon; a
+        // relative path resolves against the working directory in
+        // development and against resources\ beside bin\ in a packaged
+        // layout. A second build carries the resources every app build
+        // embeds (addWindowsResources, from a PNG source so the icon
+        // pipeline runs): it checks the embedded icon group and version
+        // information, that a missing, empty or unreadable icon_path
+        // falls back to the embedded icon for windows and the tray, and
+        // that a readable icon_path (a PNG unlike the embedded one) wins
+        // over it.
         const icon_test = windowsHostHarness(b, "windows-window-icon-test", "src/platform/windows/window_icon_test.cpp", loop_target, optimize);
-        const icon_step = b.step("test-windows-window-icon", "Verify the Windows host gives every window the icon_path icon");
+        icon_test.root_module.linkSystemLibrary("version", .{});
+        const icon_resource_test = windowsHostHarness(b, "windows-window-icon-resource-test", "src/platform/windows/window_icon_test.cpp", loop_target, optimize);
+        icon_resource_test.root_module.linkSystemLibrary("version", .{});
+        app_build.addWindowsResources(b, b, icon_resource_test, .{
+            .icon = b.path("assets/icon.png"),
+            .exe_name = "windows-window-icon-resource-test",
+            // Must match kProductName and kVersion in the harness.
+            .product_name = "图标测试 \"Icon\" Test",
+            .version = "1.2.3-test.4",
+        });
+        const icon_step = b.step("test-windows-window-icon", "Verify the Windows host gives every window and the tray the app icon: icon_path, else the exe's embedded icon");
+        const icon_resource_cases = [_]struct { path: []const u8, exists: bool, expect: []const u8 = "embedded" }{
+            .{ .path = "missing-window-icon.png", .exists = false },
+            .{ .path = "", .exists = false },
+            .{ .path = "assets/native-sdk.manifest", .exists = true },
+            .{ .path = "examples/notes/assets/icon.png", .exists = true, .expect = "icon" },
+        };
+        for (icon_resource_cases) |case| {
+            const icon_run = b.addRunArtifact(icon_resource_test);
+            if (case.exists) icon_run.addFileArg(b.path(case.path)) else icon_run.addArg(case.path);
+            icon_run.addArg(case.expect);
+            icon_run.addPathDir(b.pathFromRoot(app_build.webView2LoaderDir(loop_target)));
+            icon_run.expectExitCode(0);
+            icon_step.dependOn(&icon_run.step);
+        }
         const icon_cases = [_]struct { path: []const u8, exists: bool, expect: []const u8 }{
             .{ .path = "assets/icon.png", .exists = true, .expect = "icon" },
             .{ .path = "assets/icon.ico", .exists = true, .expect = "icon" },
@@ -1047,6 +1124,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&app_runner_test_run.step);
     test_step.dependOn(&b.addRunArtifact(canvas_tests).step);
     test_step.dependOn(&gtk_pixels_test_run.step);
+    test_step.dependOn(&external_url_policy_test_run.step);
     test_step.dependOn(&spectrum_bins_test_run.step);
     test_step.dependOn(&asset_range_test_run.step);
     if (b.graph.host.result.os.tag == .macos) {
@@ -1061,6 +1139,7 @@ pub fn build(b: *std.Build) void {
             .{ .file = "webview_downloads_test.m", .step = "test-macos-webview-downloads", .description = "Exercise WKWebView downloads and media permission policies" },
             .{ .file = "webview_page_ui_test.m", .step = "test-macos-webview-page-ui", .description = "Exercise page dialogs, file pickers and printing in system WebViews" },
             .{ .file = "webview_new_windows_test.m", .step = "test-macos-webview-new-windows", .description = "Exercise target=_blank links and window.open in system WebViews" },
+            .{ .file = "webview_external_links_test.m", .step = "test-macos-webview-external-links", .description = "Verify which URLs system WebViews hand to the system as external links" },
             .{ .file = "webview_inspection_test.m", .step = "test-macos-webview-inspection", .description = "Verify inspection capability for primary, lazy, secondary and child WebViews" },
             .{ .file = "webview_asset_range_test.m", .step = "test-macos-webview-asset-range", .description = "Exercise Range requests for app assets in system WebViews" },
             .{ .file = "text_keyboard_test.m", .step = "test-macos-text-keyboard", .description = "Verify native Enter modifiers survive AppKit text interpretation" },
@@ -1081,6 +1160,7 @@ pub fn build(b: *std.Build) void {
             probe_run.addFileInput(b.path("src/platform/macos/window_controls.h"));
             probe_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
             probe_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
+            probe_run.addFileInput(b.path("src/platform/external_url_policy.h"));
             probe_run.addFileInput(b.path("src/platform/asset_range.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_path.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_urls.h"));

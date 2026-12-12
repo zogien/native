@@ -6,6 +6,7 @@
 #import "open_urls.h"
 #import "user_notifications.h"
 #include "../webview_window_drag.h"
+#include "../external_url_policy.h"
 #include "../asset_range.h"
 
 #import <AppKit/AppKit.h>
@@ -140,6 +141,7 @@ static NSURL *NativeSdkAssetEntryURL(NSString *origin, NSString *entryPath);
 static NSArray<NSString *> *NativeSdkPolicyListFromBytes(const char *bytes, size_t len, NSArray<NSString *> *fallback);
 static NSString *NativeSdkOriginForURL(NSURL *url);
 static BOOL NativeSdkPolicyListMatches(NSArray<NSString *> *values, NSURL *url);
+static BOOL NativeSdkExternalURLListMatches(NSArray<NSString *> *values, NSURL *url);
 static NSString *NativeSdkShortcutKeyForEvent(NSEvent *event);
 static BOOL NativeSdkTextNavigationNeedsRawKeyEvent(NSEvent *event);
 static BOOL NativeSdkShortcutUsesImplicitShift(NSString *key, NSEvent *event);
@@ -958,7 +960,9 @@ API_AVAILABLE(macos(11.3))
 @property(nonatomic, strong) NSURL *replacementDirectory;
 @property(nonatomic, strong) NativeSdkDialog *dialog;
 @property(nonatomic, copy) void (^destinationReply)(NSURL *);
+@property(nonatomic) BOOL panelReplyPending;
 @property(nonatomic) BOOL ended;
+@property(nonatomic) BOOL deliveringStarted;
 - (void)end:(NativeSdkDownloadState)state;
 @end
 
@@ -12807,7 +12811,7 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 
 - (BOOL)openExternalURLIfAllowed:(NSURL *)url {
     if (self.externalLinkAction != 1) return NO;
-    if (!NativeSdkPolicyListMatches(self.allowedExternalURLs, url)) return NO;
+    if (!NativeSdkExternalURLListMatches(self.allowedExternalURLs, url)) return NO;
     [[NSWorkspace sharedWorkspace] openURL:url];
     return YES;
 }
@@ -12922,8 +12926,15 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 
 - (void)webView:(WKWebView *)view decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
     decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    NSURLResponse *response = navigationResponse.response;
+    if (response.URL.isFileURL) {
+        BOOL directory = NO;
+        if (![NSFileManager.defaultManager fileExistsAtPath:response.URL.path isDirectory:&directory] || directory) {
+            decisionHandler(WKNavigationResponsePolicyCancel);
+            return;
+        }
+    }
     if (@available(macOS 11.3, *)) {
-        NSURLResponse *response = navigationResponse.response;
         NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (id)response : nil;
         NSString *disposition = [http valueForHTTPHeaderField:@"Content-Disposition"];
         if ((!navigationResponse.canShowMIMEType && http.statusCode != 204) ||
@@ -12932,7 +12943,7 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
             return;
         }
     }
-    decisionHandler(WKNavigationResponsePolicyAllow);
+    decisionHandler(navigationResponse.canShowMIMEType ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
 
 - (void)attachDownload:(WKDownload *)download fromView:(NativeSdkWebView *)view API_AVAILABLE(macos(11.3)) {
@@ -13428,6 +13439,26 @@ static BOOL NativeSdkPolicyListMatches(NSArray<NSString *> *values, NSURL *url) 
     return NO;
 }
 
+/* security.navigation.external_links.allowed_urls against a URL a page
+ * navigates to or asks a new window for, by the rules in
+ * ../external_url_policy.h: "*" is every http(s) URL, other schemes only
+ * when an entry names them. An entry that is exactly an http(s) URL's
+ * origin, such as https://example.com, also allows the URL, as it always
+ * has for page links (app code's openExternalUrl matches it exactly). */
+static BOOL NativeSdkExternalURLListMatches(NSArray<NSString *> *values, NSURL *url) {
+    NSString *absolute = url.absoluteString ?: @"";
+    const char *absoluteBytes = absolute.UTF8String ?: "";
+    const size_t absoluteLength = [absolute lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    const BOOL web = native_sdk_url_is_web(absoluteBytes, absoluteLength) != 0;
+    NSString *origin = web ? NativeSdkOriginForURL(url) : nil;
+    for (NSString *value in values) {
+        const char *entry = value.UTF8String ?: "";
+        if (native_sdk_external_url_entry_matches(entry, [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding], absoluteBytes, absoluteLength)) return YES;
+        if (origin && [value isEqualToString:origin]) return YES;
+    }
+    return NO;
+}
+
 native_sdk_appkit_host_t *native_sdk_appkit_create(const char *app_name, size_t app_name_len, const char *display_name, size_t display_name_len, const char *version, size_t version_len, const char *about_description, size_t about_description_len, int has_web_content, int webview_inspection, int dock_visible, const char *window_title, size_t window_title_len, const char *bundle_id, size_t bundle_id_len, const char *icon_path, size_t icon_path_len, const char *window_label, size_t window_label_len, double x, double y, double width, double height, int restore_frame, int initial_placement, int restore_policy, int resizable, int titlebar_style, int show_policy, uint32_t window_flags) {
     @autoreleasepool {
         NSString *appNameString = [[NSString alloc] initWithBytes:app_name length:app_name_len encoding:NSUTF8StringEncoding] ?: @"native-sdk";
@@ -13508,6 +13539,7 @@ void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const c
 }
 
 void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone) {
+    if (!host) return;
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
     object.downloadPolicy = downloads;
     object.cameraPolicy = camera;
@@ -14725,6 +14757,7 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
 @implementation NativeSdkDownload
 
 - (void)emit:(NativeSdkDownloadState)state {
+    if (self.host.didShutdown) return;
     NSString *path = self.destination.path ?: @"";
     [self.host emitEvent:(native_sdk_appkit_event_t){
         .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_DOWNLOAD,
@@ -14754,7 +14787,13 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
         [NSFileManager.defaultManager removeItemAtURL:self.replacementDirectory error:NULL];
     }
     [self.host.downloads removeObject:self];
-    [self emit:state];
+    // Teardown can win after the panel replied but before its result was
+    // delivered. Resolve WebKit's handler without announcing that download.
+    if (self.panelReplyPending && (state == NativeSdkDownloadCancelled || self.host.stopRequested)) return;
+    // A close inside the started handler ends the transfer immediately. Let
+    // the runtime finish recording started before delivering its terminal event.
+    if (self.deliveringStarted) dispatch_async(dispatch_get_main_queue(), ^{ [self emit:state]; });
+    else [self emit:state];
 }
 
 - (NSURL *)downloadsDirectory {
@@ -14788,7 +14827,9 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
     BOOL inUse = url && [self destinationInUse:url];
     if (url) {
         self.destination = url;
+        self.deliveringStarted = YES;
         [self emit:NativeSdkDownloadStarted];
+        self.deliveringStarted = NO;
         // The app can synchronously close the view in its started handler.
         if (self.ended) return;
     }
@@ -14836,8 +14877,19 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
     self.dialog = dialog;
     [self.page present:dialog inView:download.webView reply:^(NSModalResponse response) {
         self.dialog = nil;
-        if (response == NSModalResponseOK) [self useDestination:dialog.panel.URL allowReplacement:YES];
-        else [self end:NativeSdkDownloadCancelled];
+        if (self.ended) return;
+        self.panelReplyPending = YES;
+        NSURL *url = response == NSModalResponseOK ? dialog.panel.URL : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.ended) return;
+            if (self.host.stopRequested || self.host.didShutdown) {
+                [self end:NativeSdkDownloadCancelled];
+                return;
+            }
+            self.panelReplyPending = NO;
+            if (response == NSModalResponseOK) [self useDestination:url allowReplacement:YES];
+            else [self end:NativeSdkDownloadCancelled];
+        });
     }];
 }
 

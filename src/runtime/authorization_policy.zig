@@ -117,7 +117,8 @@ pub fn validateExternalUrl(policy: ?Policy, value: security.ExternalLinkPolicy, 
     const compiled = policy orelse {
         if (url.len == 0) return error.InvalidExternalUrl;
         if (url.len > platform.max_external_url_bytes) return error.ExternalUrlTooLarge;
-        if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://")) return error.InvalidExternalUrl;
+        const scheme = security.urlScheme(url) orelse return error.InvalidExternalUrl;
+        if (security.neverExternalScheme(scheme)) return error.InvalidExternalUrl;
         for (url) |ch| if (ch <= 0x20 or ch == 0x7f) return error.InvalidExternalUrl;
         if (!security.allowsExternalUrl(value, url)) return error.NavigationDenied;
         return;

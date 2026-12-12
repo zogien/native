@@ -1,6 +1,7 @@
 #include "gtk_host.h"
 #include "alert_text.h"
 #include "../dialog_buttons.h"
+#include "../external_url_policy.h"
 #include "../asset_range.h"
 #include "gtk_pixels.h"
 
@@ -15,6 +16,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "../webview_window_drag.h"
 
@@ -362,6 +364,18 @@ typedef struct native_sdk_gtk_window {
      * reload after a web process exit loads the same declaration. */
     char *main_source;
     int main_source_kind;
+    /* A main WebView load the sandbox check turned away
+     * (native_sdk_web_sandbox_ready), kept so a reload checks again and
+     * loads it: the source, its kind, and the asset fields as the runtime
+     * passed them. */
+    int has_blocked_load;
+    char *blocked_source;
+    size_t blocked_source_len;
+    int blocked_source_kind;
+    char *blocked_asset_root;
+    char *blocked_asset_entry;
+    char *blocked_asset_origin;
+    int blocked_spa_fallback;
     /* The create-time origin, passed through: GTK 4 cannot place a
      * toplevel (the compositor owns positions), so frame events and the
      * placement cache carry back exactly what the window was created
@@ -562,6 +576,15 @@ struct native_sdk_gtk_host {
     char *web_profile_root;
 #if NATIVE_SDK_HAS_WEBKITGTK
     WebKitNetworkSession *network_session;
+    /* Whether WebKit's sandbox can start (native_sdk_web_sandbox_ready): a
+     * NATIVE_SDK_SANDBOX_* value, bwrap's message when it cannot, whether
+     * the explanation was given, the install it offered, and the
+     * launch_failed reports still queued. */
+    int web_sandbox_state;
+    char *web_sandbox_error;
+    gboolean web_sandbox_explained;
+    struct native_sdk_sandbox_fix *web_sandbox_fix;
+    GSList *web_sandbox_reports;
 #endif
     /* The app's WebView settings (native_sdk_gtk_set_webview_features),
      * applied to every WebView as it is created: whether the build allows
@@ -711,6 +734,21 @@ static void native_sdk_clear_menu_actions(native_sdk_gtk_host_t *host) {
         memset(action, 0, sizeof(*action));
     }
     host->menu_action_count = 0;
+}
+
+static void native_sdk_clear_blocked_load(native_sdk_gtk_window_t *win) {
+    free(win->blocked_source);
+    free(win->blocked_asset_root);
+    free(win->blocked_asset_entry);
+    free(win->blocked_asset_origin);
+    win->has_blocked_load = 0;
+    win->blocked_source = NULL;
+    win->blocked_source_len = 0;
+    win->blocked_source_kind = 0;
+    win->blocked_asset_root = NULL;
+    win->blocked_asset_entry = NULL;
+    win->blocked_asset_origin = NULL;
+    win->blocked_spa_fallback = 0;
 }
 
 static void native_sdk_clear_window_source(native_sdk_gtk_window_t *win) {
@@ -2069,6 +2107,7 @@ static void native_sdk_clear_window(native_sdk_gtk_window_t *win) {
     native_sdk_clear_native_views(win);
     native_sdk_clear_webviews(win);
     native_sdk_clear_window_source(win);
+    native_sdk_clear_blocked_load(win);
     free(win->label);
     free(win->title);
     memset(win, 0, sizeof(*win));
@@ -2077,7 +2116,20 @@ static void native_sdk_clear_window(native_sdk_gtk_window_t *win) {
 static char *native_sdk_origin_for_uri(const char *uri) {
     if (!uri || !uri[0]) return g_strdup("zero://inline");
     const char *scheme_end = strstr(uri, "://");
-    if (!scheme_end) return g_strdup("zero://inline");
+    if (!scheme_end) {
+        /* No authority. about:, data: and blob: are inline content; any
+         * other scheme (mailto:, tel:) names another app, so it is
+         * "<scheme>://local" as the macOS host names it, and the app's own
+         * zero://inline never covers it: external_links decides. */
+        const size_t uri_len = strlen(uri);
+        const size_t scheme_len = native_sdk_url_scheme_length(uri, uri_len);
+        if (scheme_len == 0 || native_sdk_url_scheme_is(uri, scheme_len, "about") || native_sdk_url_scheme_is(uri, scheme_len, "data") || native_sdk_url_scheme_is(uri, scheme_len, "blob"))
+            return g_strdup("zero://inline");
+        char *scheme = g_ascii_strdown(uri, (gssize)scheme_len);
+        char *origin = g_strdup_printf("%s://local", scheme);
+        g_free(scheme);
+        return origin;
+    }
     size_t scheme_len = (size_t)(scheme_end - uri);
     if (scheme_len == 5 && strncmp(uri, "about", 5) == 0) {
         return g_strdup("zero://inline");
@@ -2117,6 +2169,26 @@ static int native_sdk_policy_list_matches(char **values, int count, const char *
             size_t prefix_len = len - 1;
             matched = uri && native_sdk_policy_wildcard_prefix_has_path(value, prefix_len) && strncmp(uri, value, prefix_len) == 0;
         }
+    }
+    g_free(origin);
+    return matched;
+}
+
+/* security.navigation.external_links.allowed_urls against a URL a page
+ * navigates to or asks a new window for, by the rules in
+ * ../external_url_policy.h: "*" is every http(s) URL, other schemes only
+ * when an entry names them. An entry that is exactly an http(s) URL's
+ * origin, such as https://example.com, also allows the URL, as it always
+ * has for page links (app code's openExternalUrl matches it exactly). */
+static int native_sdk_external_list_matches(char **values, int count, const char *uri) {
+    if (!uri) return 0;
+    const size_t uri_len = strlen(uri);
+    const int web = native_sdk_url_is_web(uri, uri_len);
+    char *origin = web ? native_sdk_origin_for_uri(uri) : NULL;
+    int matched = 0;
+    for (int i = 0; i < count && !matched; i++) {
+        const char *value = values[i];
+        matched = native_sdk_external_url_entry_matches(value, strlen(value), uri, uri_len) || (origin && strcmp(value, origin) == 0);
     }
     g_free(origin);
     return matched;
@@ -3318,7 +3390,7 @@ static void native_sdk_refuse_new_window(native_sdk_gtk_window_t *win, const cha
     char *origin = blank ? NULL : native_sdk_origin_for_uri(policy_uri);
     const int own = blank || (origin && native_sdk_window_allows_asset_origin(win, origin)) ||
         native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, policy_uri);
-    if (!own && host->external_link_action == 1 && native_sdk_policy_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
+    if (!own && host->external_link_action == 1 && native_sdk_external_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
         native_sdk_open_external_uri(win->gtk_window, uri);
         g_free(origin);
         return;
@@ -3367,7 +3439,7 @@ static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *
         return TRUE;
     }
 
-    if (host->external_link_action == 1 && native_sdk_policy_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
+    if (host->external_link_action == 1 && native_sdk_external_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
         native_sdk_open_external_uri(win->gtk_window, uri);
         webkit_policy_decision_ignore(decision);
         return TRUE;
@@ -3399,7 +3471,7 @@ static gboolean on_webview_decide_policy(WebKitWebView *web_view, WebKitPolicyDe
         webkit_policy_decision_use(decision);
         return TRUE;
     }
-    if (host->external_link_action == 1 && native_sdk_policy_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
+    if (host->external_link_action == 1 && native_sdk_external_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
         native_sdk_open_external_uri(win->gtk_window, uri);
     }
     webkit_policy_decision_ignore(decision);
@@ -3961,6 +4033,540 @@ static gboolean native_sdk_permission_request(WebKitWebView *web_view, WebKitPer
     return TRUE;
 }
 
+/* ---------------------------------------------------------------------------
+ * The WebView sandbox check
+ *
+ * WebKitGTK 6.0 always runs its web content in a bubblewrap sandbox and has
+ * no fallback: when bwrap cannot set up its user namespace, xdg-dbus-proxy
+ * (started inside bwrap) exits and WebKit's g_error ends the app with
+ * SIGTRAP (XDGDBusProxy.cpp, webkitgtk-2.54.4). Ubuntu 23.10 and later
+ * restrict unprivileged user namespaces through AppArmor
+ * (kernel.apparmor_restrict_unprivileged_userns), and on 24.04 nothing
+ * exempts bwrap: every WebView app crashes at its first WebView unless an
+ * AppArmor profile grants it userns. Ubuntu ships such profiles only for
+ * apps at fixed paths (/etc/apparmor.d/epiphany); 25.04 and later also load
+ * one for /usr/bin/bwrap itself.
+ *
+ * So before a WebView is created the host runs bwrap with the namespaces
+ * and mounts WebKit's own container check uses (WTF/wtf/glib/Sandbox.cpp):
+ * bwrap itself, never a bare unshare(), which 25.04's bwrap profile would
+ * turn into a false alarm. When it fails, no WebView is created: a main
+ * WebView's load reports launch_failed and is kept for a reload to retry, a
+ * child WebView's creation fails, and the user gets one explanation. Where
+ * AppArmor is the cause and an administrator can fix it, the explanation
+ * offers to install a profile for this app's launch path and restart (as
+ * Tauri's CEF AppImages do). The sandbox itself is never turned off.
+ * ------------------------------------------------------------------------- */
+
+enum {
+    NATIVE_SDK_SANDBOX_UNCHECKED = 0,
+    NATIVE_SDK_SANDBOX_READY,
+    NATIVE_SDK_SANDBOX_BLOCKED,
+};
+
+/* Test seams (webview_sandbox_test.c): the bwrap, sysctl, apparmor_parser
+ * and pkexec the host looks for (NULL: the system's), and hooks that take
+ * the place of the dialogs and the restart. explain returns the choice the
+ * user would make (1: Allow). */
+typedef struct {
+    const char *bwrap;
+    const char *sysctl;
+    const char *apparmor_parser;
+    const char *pkexec;
+    int (*explain)(native_sdk_gtk_host_t *host, const char *title, const char *detail, int installable);
+    void (*install_failed)(native_sdk_gtk_host_t *host, int exit_code, const char *message);
+    void (*relaunch)(native_sdk_gtk_host_t *host, char **argv);
+} native_sdk_sandbox_seams_t;
+static native_sdk_sandbox_seams_t native_sdk_sandbox_seams;
+
+/* WebKit starts no bwrap of its own here: the user turned its sandbox off,
+ * it spawns through Flatpak's portal, a Snap's confinement replaces it, or
+ * (in a Podman or Toolbx container) WebKit runs this same check itself and
+ * falls back. */
+static int native_sdk_sandbox_not_bwrap(void) {
+    const char *disabled = g_getenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS");
+    if (disabled && strcmp(disabled, "0") != 0) return 1;
+    if (g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS)) return 1;
+    if (g_getenv("SNAP") && g_getenv("SNAP_NAME") && g_getenv("SNAP_REVISION")) return 1;
+    if (g_file_test("/run/.containerenv", G_FILE_TEST_EXISTS)) return 1;
+    return 0;
+}
+
+/* Runs bwrap as WebKit's container check does. Returns 1 when bwrap set up
+ * its namespaces, or when there is no bwrap to try (WebKit's own build then
+ * decides); otherwise 0, with bwrap's first line of output in *error. */
+static int native_sdk_sandbox_probe(char **error) {
+    *error = NULL;
+    char *bwrap = native_sdk_sandbox_seams.bwrap ? g_strdup(native_sdk_sandbox_seams.bwrap)
+        : g_file_test("/usr/bin/bwrap", G_FILE_TEST_IS_EXECUTABLE) ? g_strdup("/usr/bin/bwrap")
+        : g_find_program_in_path("bwrap");
+    if (!bwrap) return 1;
+    char *argv[] = { bwrap, (char *)"--ro-bind", (char *)"/", (char *)"/", (char *)"--proc", (char *)"/proc", (char *)"--dev", (char *)"/dev", (char *)"--unshare-all", (char *)"--die-with-parent", (char *)"true", NULL };
+    char *output = NULL;
+    int status = 0;
+    GError *spawn_error = NULL;
+    const gboolean spawned = g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL, &output, &status, &spawn_error);
+    g_free(bwrap);
+    if (!spawned) {
+        g_clear_error(&spawn_error);
+        g_free(output);
+        return 1;
+    }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        g_free(output);
+        return 1;
+    }
+    char *line = output ? g_strstrip(g_strdup(output)) : NULL;
+    if (line) {
+        char *newline = strchr(line, '\n');
+        if (newline) *newline = '\0';
+    }
+    if (line && line[0]) {
+        *error = line;
+    } else {
+        g_free(line);
+        *error = g_strdup_printf("bwrap exited with status %d", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    }
+    g_free(output);
+    return 0;
+}
+
+static int native_sdk_apparmor_restricts_userns(void) {
+    const char *path = native_sdk_sandbox_seams.sysctl ? native_sdk_sandbox_seams.sysctl : "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+    char *contents = NULL;
+    if (!g_file_get_contents(path, &contents, NULL, NULL)) return 0;
+    const int restricted = contents[0] == '1';
+    g_free(contents);
+    return restricted;
+}
+
+/* The path the system starts this app from: the AppImage file the user
+ * runs (its runtime sets APPIMAGE, and APPDIR to the mount this executable
+ * lives in), else this executable. An AppArmor profile attaches to that
+ * path, and every process the app starts inherits it. */
+static char *native_sdk_launch_path(void) {
+    char *self = g_file_read_link("/proc/self/exe", NULL);
+    const char *appimage = g_getenv("APPIMAGE");
+    const char *appdir = g_getenv("APPDIR");
+    if (self && appimage && appdir && g_path_is_absolute(appimage) && appdir[0] == '/') {
+        size_t appdir_len = strlen(appdir);
+        while (appdir_len > 1 && appdir[appdir_len - 1] == '/') appdir_len--;
+        if (appdir_len > 1 && strncmp(self, appdir, appdir_len) == 0 && self[appdir_len] == '/') {
+            g_free(self);
+            return g_strdup(appimage);
+        }
+    }
+    return self;
+}
+
+/* The profile's name and file name: the bundle id, in the characters a
+ * profile name and an /etc/apparmor.d file name both take. */
+static char *native_sdk_apparmor_profile_name(const char *bundle_id) {
+    GString *name = g_string_new("native-sdk.");
+    const char *id = bundle_id && bundle_id[0] ? bundle_id : "app";
+    for (const char *c = id; *c; c++) {
+        const unsigned char ch = (unsigned char)*c;
+        g_string_append_c(name, g_ascii_isalnum(ch) || ch == '.' || ch == '-' || ch == '_' ? (char)ch : '_');
+    }
+    return g_string_free(name, FALSE);
+}
+
+/* Whether a profile can carry the path literally: absolute, with none of
+ * the characters AppArmor reads as quoting, globbing or variables, and no
+ * control characters. The root script checks the same. */
+static int native_sdk_apparmor_path_fits(const char *path) {
+    if (!path || path[0] != '/') return 0;
+    for (const unsigned char *ch = (const unsigned char *)path; *ch; ch++) {
+        if (*ch < 0x20 || *ch == 0x7f || strchr("\"\\*?[]{}^@", *ch)) return 0;
+    }
+    return 1;
+}
+
+/* The profile that lets the sandbox start: Ubuntu's own shape for apps that
+ * need user namespaces (/etc/apparmor.d/epiphany), a userns grant and no
+ * other confinement, attached to the launch path. The root script writes
+ * the same text itself; this copy is what stderr shows for installing by
+ * hand. NULL when the path does not fit a profile. */
+static char *native_sdk_apparmor_profile(const char *name, const char *path) {
+    if (!name || !native_sdk_apparmor_path_fits(path)) return NULL;
+    return g_strdup_printf(
+        "# Lets the app at the path below start the sandbox its web content runs\n"
+        "# in, under the restriction Ubuntu puts on unprivileged user namespaces.\n"
+        "# Installed at an administrator's request. To remove it:\n"
+        "#   sudo apparmor_parser -R /etc/apparmor.d/%s && sudo rm /etc/apparmor.d/%s\n"
+        "abi <abi/4.0>,\n"
+        "include <tunables/global>\n"
+        "\n"
+        "profile %s \"%s\" flags=(unconfined) {\n"
+        "  userns,\n"
+        "\n"
+        "  include if exists <local/%s>\n"
+        "}\n",
+        name, name, name, path, name);
+}
+
+/* What pkexec runs as root, given only the profile's name ($1) and the
+ * launch path ($2). It trusts nothing the user's processes could change:
+ * it checks both arguments again, writes the profile itself into a file of
+ * its own, finds apparmor_parser in the system's places, checks that the
+ * profile parses (a broken one never lands where the system loads profiles
+ * at boot), then installs and loads it. */
+static const char native_sdk_apparmor_install_script[] =
+    "set -e\n"
+    "umask 022\n"
+    "case \"$1\" in native-sdk.?*) ;; *) echo \"invalid profile name\" >&2; exit 64 ;; esac\n"
+    "case \"$1\" in *[!A-Za-z0-9._-]*) echo \"invalid profile name\" >&2; exit 64 ;; esac\n"
+    "case \"$2\" in /*) ;; *) echo \"invalid path\" >&2; exit 64 ;; esac\n"
+    "case \"$2\" in *\\\"*|*\\\\*|*\\**|*\\?*|*\\[*|*\\]*|*\\{*|*\\}*|*\\^*|*@*|*[[:cntrl:]]*) echo \"invalid path\" >&2; exit 64 ;; esac\n"
+    "parser=\n"
+    "for candidate in /usr/sbin/apparmor_parser /sbin/apparmor_parser; do\n"
+    "  if [ -x \"$candidate\" ]; then parser=$candidate; break; fi\n"
+    "done\n"
+    "[ -n \"$parser\" ] || { echo \"apparmor_parser not found\" >&2; exit 69; }\n"
+    "dir=/etc/apparmor.d\n"
+    "profile=$(mktemp)\n"
+    "trap 'rm -f \"$profile\"' EXIT\n"
+    "{\n"
+    "  printf '%s\\n' '# Lets the app at the path below start the sandbox its web content runs'\n"
+    "  printf '%s\\n' '# in, under the restriction Ubuntu puts on unprivileged user namespaces.'\n"
+    "  printf '%s\\n' \"# Installed at an administrator's request. To remove it:\"\n"
+    "  printf '#   sudo apparmor_parser -R /etc/apparmor.d/%s && sudo rm /etc/apparmor.d/%s\\n' \"$1\" \"$1\"\n"
+    "  printf '%s\\n' 'abi <abi/4.0>,' 'include <tunables/global>' ''\n"
+    "  printf 'profile %s \"%s\" flags=(unconfined) {\\n' \"$1\" \"$2\"\n"
+    "  printf '%s\\n' '  userns,' ''\n"
+    "  printf '  include if exists <local/%s>\\n' \"$1\"\n"
+    "  printf '%s\\n' '}'\n"
+    "} > \"$profile\"\n"
+    "\"$parser\" --skip-kernel-load --skip-cache \"$profile\"\n"
+    "install -m 0644 -o root -g root \"$profile\" \"$dir/$1\"\n"
+    "\"$parser\" --replace \"$dir/$1\"\n";
+
+static char *native_sdk_first_executable(const char *seam, const char *first, const char *second) {
+    if (seam) return g_strdup(seam);
+    if (g_file_test(first, G_FILE_TEST_IS_EXECUTABLE)) return g_strdup(first);
+    if (g_file_test(second, G_FILE_TEST_IS_EXECUTABLE)) return g_strdup(second);
+    return NULL;
+}
+
+/* The restart after an install: a shell holds the read end of a pipe whose
+ * write end only this process keeps (close-on-exec), so it reads EOF once
+ * this process has exited (a single-instance app would otherwise hand the
+ * new launch to this one), then runs the launch path with this run's
+ * arguments. */
+static char **native_sdk_relaunch_argv(const char *launch_path, char **args) {
+    GPtrArray *argv = g_ptr_array_new();
+    g_ptr_array_add(argv, g_strdup("/bin/sh"));
+    g_ptr_array_add(argv, g_strdup("-c"));
+    g_ptr_array_add(argv, g_strdup("cat >/dev/null; exec \"$@\" </dev/null"));
+    g_ptr_array_add(argv, g_strdup("sh"));
+    g_ptr_array_add(argv, g_strdup(launch_path));
+    for (char **arg = args; arg && *arg; arg++) g_ptr_array_add(argv, g_strdup(*arg));
+    g_ptr_array_add(argv, NULL);
+    return (char **)g_ptr_array_free(argv, FALSE);
+}
+
+/* This run's arguments after argv[0], from /proc/self/cmdline. */
+static char **native_sdk_own_arguments(void) {
+    char *contents = NULL;
+    gsize length = 0;
+    GPtrArray *args = g_ptr_array_new();
+    if (g_file_get_contents("/proc/self/cmdline", &contents, &length, NULL)) {
+        gsize start = strlen(contents) + 1;
+        while (start < length) {
+            g_ptr_array_add(args, g_strdup(contents + start));
+            start += strlen(contents + start) + 1;
+        }
+    }
+    g_free(contents);
+    g_ptr_array_add(args, NULL);
+    return (char **)g_ptr_array_free(args, FALSE);
+}
+
+typedef struct native_sdk_sandbox_fix {
+    native_sdk_gtk_host_t *host; /* NULL once the host is destroyed */
+    char *profile_name;
+    char *launch_path;
+    char *pkexec;
+    int error_fd;
+} native_sdk_sandbox_fix_t;
+
+static void native_sdk_sandbox_fix_free(native_sdk_sandbox_fix_t *fix) {
+    if (!fix) return;
+    if (fix->host && fix->host->web_sandbox_fix == fix) fix->host->web_sandbox_fix = NULL;
+    if (fix->error_fd >= 0) close(fix->error_fd);
+    g_free(fix->profile_name);
+    g_free(fix->launch_path);
+    g_free(fix->pkexec);
+    g_free(fix);
+}
+
+static const char *const native_sdk_sandbox_titles[] = { "\xe2\x80\x9c%s\xe2\x80\x9d can\xe2\x80\x99t show web content", "\xe2\x80\x9c%s\xe2\x80\x9d\xe6\x97\xa0\xe6\xb3\x95\xe6\x98\xbe\xe7\xa4\xba\xe7\xbd\x91\xe9\xa1\xb5\xe5\x86\x85\xe5\xae\xb9", "\xe3\x80\x8c%s\xe3\x80\x8d\xe7\x84\xa1\xe6\xb3\x95\xe9\xa1\xaf\xe7\xa4\xba\xe7\xb6\xb2\xe9\xa0\x81\xe5\x85\xa7\xe5\xae\xb9" };
+static const char *const native_sdk_sandbox_apparmor_fix_details[] = { "Ubuntu\xe2\x80\x99s AppArmor settings keep the sandbox that protects web content from starting. An administrator can allow it for this app: Allow installs an AppArmor profile for %s, then restarts the app.", "Ubuntu \xe7\x9a\x84 AppArmor \xe8\xae\xbe\xe7\xbd\xae\xe9\x98\xbb\xe6\xad\xa2\xe4\xba\x86\xe4\xbf\x9d\xe6\x8a\xa4\xe7\xbd\x91\xe9\xa1\xb5\xe5\x86\x85\xe5\xae\xb9\xe7\x9a\x84\xe6\xb2\x99\xe7\xae\xb1\xe5\x90\xaf\xe5\x8a\xa8\xe3\x80\x82\xe7\xae\xa1\xe7\x90\x86\xe5\x91\x98\xe5\x8f\xaf\xe4\xbb\xa5\xe4\xb8\xba\xe8\xbf\x99\xe4\xb8\xaa\xe5\xba\x94\xe7\x94\xa8\xe6\x94\xbe\xe8\xa1\x8c\xef\xbc\x9a\xe7\x82\xb9\xe2\x80\x9c\xe5\x85\x81\xe8\xae\xb8\xe2\x80\x9d\xe4\xbc\x9a\xe4\xb8\xba %s \xe5\xae\x89\xe8\xa3\x85\xe4\xb8\x80\xe4\xbb\xbd AppArmor \xe9\x85\x8d\xe7\xbd\xae\xef\xbc\x8c\xe7\x84\xb6\xe5\x90\x8e\xe9\x87\x8d\xe6\x96\xb0\xe5\x90\xaf\xe5\x8a\xa8\xe5\xba\x94\xe7\x94\xa8\xe3\x80\x82", "Ubuntu \xe7\x9a\x84 AppArmor \xe8\xa8\xad\xe5\xae\x9a\xe9\x98\xbb\xe6\xad\xa2\xe4\xba\x86\xe4\xbf\x9d\xe8\xad\xb7\xe7\xb6\xb2\xe9\xa0\x81\xe5\x85\xa7\xe5\xae\xb9\xe7\x9a\x84\xe6\xb2\x99\xe7\xae\xb1\xe5\x95\x9f\xe5\x8b\x95\xe3\x80\x82\xe7\xae\xa1\xe7\x90\x86\xe5\x93\xa1\xe5\x8f\xaf\xe4\xbb\xa5\xe7\x82\xba\xe9\x80\x99\xe5\x80\x8b\xe6\x87\x89\xe7\x94\xa8\xe7\xa8\x8b\xe5\xbc\x8f\xe6\x94\xbe\xe8\xa1\x8c\xef\xbc\x9a\xe6\x8c\x89\xe3\x80\x8c\xe5\x85\x81\xe8\xa8\xb1\xe3\x80\x8d\xe6\x9c\x83\xe7\x82\xba %s \xe5\xae\x89\xe8\xa3\x9d\xe4\xb8\x80\xe4\xbb\xbd AppArmor \xe8\xa8\xad\xe5\xae\x9a\xe6\xaa\x94\xef\xbc\x8c\xe7\x84\xb6\xe5\xbe\x8c\xe9\x87\x8d\xe6\x96\xb0\xe5\x95\x9f\xe5\x8b\x95\xe6\x87\x89\xe7\x94\xa8\xe7\xa8\x8b\xe5\xbc\x8f\xe3\x80\x82" };
+static const char *const native_sdk_sandbox_apparmor_manual_details[] = { "Ubuntu\xe2\x80\x99s AppArmor settings keep the sandbox that protects web content from starting. An administrator can allow it for this app with an AppArmor profile that lets it create user namespaces.", "Ubuntu \xe7\x9a\x84 AppArmor \xe8\xae\xbe\xe7\xbd\xae\xe9\x98\xbb\xe6\xad\xa2\xe4\xba\x86\xe4\xbf\x9d\xe6\x8a\xa4\xe7\xbd\x91\xe9\xa1\xb5\xe5\x86\x85\xe5\xae\xb9\xe7\x9a\x84\xe6\xb2\x99\xe7\xae\xb1\xe5\x90\xaf\xe5\x8a\xa8\xe3\x80\x82\xe7\xae\xa1\xe7\x90\x86\xe5\x91\x98\xe5\x8f\xaf\xe4\xbb\xa5\xe7\xbb\x99\xe8\xbf\x99\xe4\xb8\xaa\xe5\xba\x94\xe7\x94\xa8\xe5\xae\x89\xe8\xa3\x85\xe4\xb8\x80\xe4\xbb\xbd\xe5\x85\x81\xe8\xae\xb8\xe5\x88\x9b\xe5\xbb\xba\xe7\x94\xa8\xe6\x88\xb7\xe5\x91\xbd\xe5\x90\x8d\xe7\xa9\xba\xe9\x97\xb4\xe7\x9a\x84 AppArmor \xe9\x85\x8d\xe7\xbd\xae\xe6\x9d\xa5\xe6\x94\xbe\xe8\xa1\x8c\xe5\xae\x83\xe3\x80\x82", "Ubuntu \xe7\x9a\x84 AppArmor \xe8\xa8\xad\xe5\xae\x9a\xe9\x98\xbb\xe6\xad\xa2\xe4\xba\x86\xe4\xbf\x9d\xe8\xad\xb7\xe7\xb6\xb2\xe9\xa0\x81\xe5\x85\xa7\xe5\xae\xb9\xe7\x9a\x84\xe6\xb2\x99\xe7\xae\xb1\xe5\x95\x9f\xe5\x8b\x95\xe3\x80\x82\xe7\xae\xa1\xe7\x90\x86\xe5\x93\xa1\xe5\x8f\xaf\xe4\xbb\xa5\xe7\x82\xba\xe9\x80\x99\xe5\x80\x8b\xe6\x87\x89\xe7\x94\xa8\xe7\xa8\x8b\xe5\xbc\x8f\xe5\xae\x89\xe8\xa3\x9d\xe4\xb8\x80\xe4\xbb\xbd\xe5\x85\x81\xe8\xa8\xb1\xe5\xbb\xba\xe7\xab\x8b\xe4\xbd\xbf\xe7\x94\xa8\xe8\x80\x85\xe5\x91\xbd\xe5\x90\x8d\xe7\xa9\xba\xe9\x96\x93\xe7\x9a\x84 AppArmor \xe8\xa8\xad\xe5\xae\x9a\xe6\xaa\x94\xe4\xbe\x86\xe6\x94\xbe\xe8\xa1\x8c\xe5\xae\x83\xe3\x80\x82" };
+static const char *const native_sdk_sandbox_other_details[] = { "This system doesn\xe2\x80\x99t let the app start the sandbox that protects web content: %s", "\xe8\xbf\x99\xe4\xb8\xaa\xe7\xb3\xbb\xe7\xbb\x9f\xe4\xb8\x8d\xe5\x85\x81\xe8\xae\xb8\xe5\xba\x94\xe7\x94\xa8\xe5\x90\xaf\xe5\x8a\xa8\xe4\xbf\x9d\xe6\x8a\xa4\xe7\xbd\x91\xe9\xa1\xb5\xe5\x86\x85\xe5\xae\xb9\xe7\x9a\x84\xe6\xb2\x99\xe7\xae\xb1\xef\xbc\x9a%s", "\xe9\x80\x99\xe5\x80\x8b\xe7\xb3\xbb\xe7\xb5\xb1\xe4\xb8\x8d\xe5\x85\x81\xe8\xa8\xb1\xe6\x87\x89\xe7\x94\xa8\xe7\xa8\x8b\xe5\xbc\x8f\xe5\x95\x9f\xe5\x8b\x95\xe4\xbf\x9d\xe8\xad\xb7\xe7\xb6\xb2\xe9\xa0\x81\xe5\x85\xa7\xe5\xae\xb9\xe7\x9a\x84\xe6\xb2\x99\xe7\xae\xb1\xef\xbc\x9a%s" };
+static const char *const native_sdk_sandbox_failed_titles[] = { "The AppArmor profile wasn\xe2\x80\x99t installed.", "AppArmor \xe9\x85\x8d\xe7\xbd\xae\xe6\xb2\xa1\xe6\x9c\x89\xe5\xae\x89\xe8\xa3\x85\xe6\x88\x90\xe5\x8a\x9f\xe3\x80\x82", "AppArmor \xe8\xa8\xad\xe5\xae\x9a\xe6\xaa\x94\xe6\xb2\x92\xe6\x9c\x89\xe5\xae\x89\xe8\xa3\x9d\xe6\x88\x90\xe5\x8a\x9f\xe3\x80\x82" };
+static const char *const native_sdk_sandbox_close_labels[] = { "Close", "\xe5\x85\xb3\xe9\x97\xad", "\xe9\x97\x9c\xe9\x96\x89" };
+static const char *const native_sdk_sandbox_allow_labels[] = { "Allow\xe2\x80\xa6", "\xe5\x85\x81\xe8\xae\xb8\xe2\x80\xa6", "\xe5\x85\x81\xe8\xa8\xb1\xe2\x80\xa6" };
+
+static GtkWindow *native_sdk_sandbox_dialog_parent(native_sdk_gtk_host_t *host) {
+    for (int i = 0; host && i < host->window_count; i++) {
+        GtkWindow *window = host->windows[i].gtk_window;
+        if (window && gtk_widget_get_visible(GTK_WIDGET(window))) return window;
+    }
+    return NULL;
+}
+
+/* pkexec's last line of output: why the install failed. */
+static char *native_sdk_read_last_line(int fd) {
+    GString *text = g_string_new(NULL);
+    char buffer[512];
+    for (;;) {
+        const ssize_t got = read(fd, buffer, sizeof(buffer));
+        if (got > 0) {
+            g_string_append_len(text, buffer, got);
+            continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        break;
+    }
+    char *all = g_strstrip(g_string_free(text, FALSE));
+    char *last = strrchr(all, '\n');
+    char *line = g_strdup(last ? last + 1 : all);
+    g_free(all);
+    return line;
+}
+
+static void native_sdk_sandbox_relaunch(native_sdk_gtk_host_t *host, const char *launch_path) {
+    char **args = native_sdk_own_arguments();
+    char **argv = native_sdk_relaunch_argv(launch_path, args);
+    g_strfreev(args);
+    if (native_sdk_sandbox_seams.relaunch) {
+        native_sdk_sandbox_seams.relaunch(host, argv);
+        g_strfreev(argv);
+        return;
+    }
+    GError *error = NULL;
+    int hold_fd = -1;
+    if (g_spawn_async_with_pipes(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, &hold_fd, NULL, NULL, &error)) {
+        /* Kept open on purpose until this process exits: its EOF starts
+         * the new launch. Never inherited by anything this process starts. */
+        fcntl(hold_fd, F_SETFD, FD_CLOEXEC);
+        native_sdk_gtk_stop(host);
+    } else {
+        fprintf(stderr, "native-sdk: could not restart the app: %s\n", error ? error->message : "unknown error");
+        g_clear_error(&error);
+    }
+    g_strfreev(argv);
+}
+
+static void native_sdk_sandbox_install_done(GPid pid, gint wait_status, gpointer data) {
+    native_sdk_sandbox_fix_t *fix = data;
+    g_spawn_close_pid(pid);
+    char *message = fix->error_fd >= 0 ? native_sdk_read_last_line(fix->error_fd) : g_strdup("");
+    native_sdk_gtk_host_t *host = fix->host;
+    const int exit_code = WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : -1;
+    if (host && !host->did_shutdown) {
+        if (exit_code == 0) {
+            fprintf(stderr, "native-sdk: installed the AppArmor profile /etc/apparmor.d/%s; restarting\n", fix->profile_name);
+            native_sdk_sandbox_relaunch(host, fix->launch_path);
+        } else if (exit_code != 126) {
+            /* 126: the administrator dismissed pkexec's prompt, a choice that
+             * needs no answer. Everything else, 127 included (no
+             * authorization agent, a refused password, pkexec's own errors),
+             * failed after the user asked for the install. */
+            if (!message[0]) {
+                g_free(message);
+                message = g_strdup_printf("exit status %d", exit_code);
+            }
+            fprintf(stderr, "native-sdk: installing the AppArmor profile failed: %s\n", message);
+            if (native_sdk_sandbox_seams.install_failed) {
+                native_sdk_sandbox_seams.install_failed(host, exit_code, message);
+            } else {
+                GtkAlertDialog *alert = gtk_alert_dialog_new("%s", native_sdk_sandbox_failed_titles[native_sdk_prompt_language()]);
+                gtk_alert_dialog_set_detail(alert, message);
+                gtk_alert_dialog_show(alert, native_sdk_sandbox_dialog_parent(host));
+                g_object_unref(alert);
+            }
+        }
+    }
+    g_free(message);
+    native_sdk_sandbox_fix_free(fix);
+}
+
+/* Allow: pkexec asks for an administrator's password and runs the install
+ * script, which takes nothing but the profile's name and the launch path.
+ * pkexec refuses a SHELL missing from /etc/shells, so it gets /bin/sh. */
+static void native_sdk_sandbox_install(native_sdk_sandbox_fix_t *fix) {
+    char *argv[] = { fix->pkexec, (char *)"/bin/sh", (char *)"-c", (char *)native_sdk_apparmor_install_script, (char *)"sh", fix->profile_name, fix->launch_path, NULL };
+    char **env = g_environ_setenv(g_get_environ(), "SHELL", "/bin/sh", TRUE);
+    GError *error = NULL;
+    GPid pid = 0;
+    const gboolean spawned = g_spawn_async_with_pipes(NULL, argv, env, G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL, &pid, NULL, NULL, &fix->error_fd, &error);
+    g_strfreev(env);
+    if (!spawned) {
+        fprintf(stderr, "native-sdk: could not run pkexec: %s\n", error ? error->message : "unknown error");
+        g_clear_error(&error);
+        native_sdk_sandbox_fix_free(fix);
+        return;
+    }
+    g_child_watch_add(pid, native_sdk_sandbox_install_done, fix);
+}
+
+static void native_sdk_sandbox_dialog_done(GObject *source, GAsyncResult *result, gpointer data) {
+    native_sdk_sandbox_fix_t *fix = data;
+    GError *error = NULL;
+    const int choice = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source), result, &error);
+    g_clear_error(&error);
+    if (choice == 1 && fix->host && !fix->host->did_shutdown) {
+        native_sdk_sandbox_install(fix);
+    } else {
+        native_sdk_sandbox_fix_free(fix);
+    }
+}
+
+/* The one explanation: on stderr always, with the profile to install by
+ * hand where AppArmor is the cause, and in a dialog over the window that
+ * asked, which offers the install when an administrator can do it (AppArmor
+ * restricts user namespaces, the launch path exists and fits a profile, and
+ * pkexec and apparmor_parser are in the system's places). */
+static void native_sdk_explain_sandbox(native_sdk_gtk_host_t *host, GtkWindow *parent) {
+    if (host->web_sandbox_explained) return;
+    host->web_sandbox_explained = TRUE;
+    const int language = native_sdk_prompt_language();
+    const char *display = host->webview_display_name && host->webview_display_name[0] ? host->webview_display_name : (host->app_name ? host->app_name : "");
+    const char *error = host->web_sandbox_error ? host->web_sandbox_error : "";
+    const int apparmor = native_sdk_apparmor_restricts_userns();
+    char *name = native_sdk_apparmor_profile_name(host->bundle_id);
+    char *launch = native_sdk_launch_path();
+    char *profile = apparmor && launch && g_file_test(launch, G_FILE_TEST_EXISTS) ? native_sdk_apparmor_profile(name, launch) : NULL;
+    char *parser = profile ? native_sdk_first_executable(native_sdk_sandbox_seams.apparmor_parser, "/usr/sbin/apparmor_parser", "/sbin/apparmor_parser") : NULL;
+    char *pkexec = parser ? native_sdk_first_executable(native_sdk_sandbox_seams.pkexec, "/usr/bin/pkexec", "/bin/pkexec") : NULL;
+    const int installable = profile && parser && pkexec;
+
+    fprintf(stderr, "native-sdk: the WebView sandbox cannot start, so no WebView is created: %s\n", error);
+    if (apparmor) {
+        fprintf(stderr, "native-sdk: Ubuntu's AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1), which WebKitGTK's sandbox needs.\n");
+        if (profile) {
+            fprintf(stderr, "native-sdk: to allow this app, save this profile as /etc/apparmor.d/%s and load it with `sudo apparmor_parser -r /etc/apparmor.d/%s`:\n%s", name, name, profile);
+        }
+    }
+
+    char *title = g_strdup_printf(native_sdk_sandbox_titles[language], display);
+    char *detail = !apparmor ? g_strdup_printf(native_sdk_sandbox_other_details[language], error)
+        : installable ? g_strdup_printf(native_sdk_sandbox_apparmor_fix_details[language], launch)
+        : g_strdup(native_sdk_sandbox_apparmor_manual_details[language]);
+    native_sdk_sandbox_fix_t *fix = NULL;
+    if (installable) {
+        fix = g_new0(native_sdk_sandbox_fix_t, 1);
+        fix->host = host;
+        fix->profile_name = g_strdup(name);
+        fix->launch_path = g_strdup(launch);
+        fix->pkexec = g_strdup(pkexec);
+        fix->error_fd = -1;
+        host->web_sandbox_fix = fix;
+    }
+    if (native_sdk_sandbox_seams.explain) {
+        const int choice = native_sdk_sandbox_seams.explain(host, title, detail, installable);
+        if (fix && choice == 1) native_sdk_sandbox_install(fix);
+        else native_sdk_sandbox_fix_free(fix);
+    } else {
+        GtkAlertDialog *dialog = gtk_alert_dialog_new("%s", title);
+        gtk_alert_dialog_set_detail(dialog, detail);
+        if (fix) {
+            const char *buttons[] = { native_sdk_sandbox_close_labels[language], native_sdk_sandbox_allow_labels[language], NULL };
+            gtk_alert_dialog_set_buttons(dialog, buttons);
+            gtk_alert_dialog_set_cancel_button(dialog, 0);
+            gtk_alert_dialog_set_default_button(dialog, -1);
+            gtk_alert_dialog_choose(dialog, parent, NULL, native_sdk_sandbox_dialog_done, fix);
+        } else {
+            const char *buttons[] = { native_sdk_sandbox_close_labels[language], NULL };
+            gtk_alert_dialog_set_buttons(dialog, buttons);
+            gtk_alert_dialog_show(dialog, parent);
+        }
+        g_object_unref(dialog);
+    }
+    g_free(title);
+    g_free(detail);
+    g_free(name);
+    g_free(launch);
+    g_free(profile);
+    g_free(parser);
+    g_free(pkexec);
+}
+
+/* Whether WebKit's sandbox can start. A passed check holds for the
+ * process. A failed one is repeated only when recheck is set (a load, a
+ * reload or a child WebView's creation, not every placement call): an
+ * administrator who lifts the restriction with the sysctl helps the
+ * running app on its next load; an installed profile helps only a new
+ * process, as AppArmor attaches profiles when a program starts. */
+static int native_sdk_web_sandbox_ready(native_sdk_gtk_host_t *host, GtkWindow *parent, int recheck) {
+    if (!host || host->web_sandbox_state == NATIVE_SDK_SANDBOX_READY) return 1;
+    if (host->web_sandbox_state == NATIVE_SDK_SANDBOX_BLOCKED && !recheck) return 0;
+    char *error = NULL;
+    if (native_sdk_sandbox_not_bwrap() || native_sdk_sandbox_probe(&error)) {
+        host->web_sandbox_state = NATIVE_SDK_SANDBOX_READY;
+        return 1;
+    }
+    host->web_sandbox_state = NATIVE_SDK_SANDBOX_BLOCKED;
+    g_free(host->web_sandbox_error);
+    host->web_sandbox_error = error;
+    native_sdk_explain_sandbox(host, parent);
+    return 0;
+}
+
+typedef struct {
+    native_sdk_gtk_host_t *host;
+    uint64_t window_id;
+    guint source;
+} native_sdk_sandbox_report_t;
+
+static gboolean native_sdk_sandbox_report_idle(gpointer data) {
+    native_sdk_sandbox_report_t *report = data;
+    native_sdk_gtk_host_t *host = report->host;
+    host->web_sandbox_reports = g_slist_remove(host->web_sandbox_reports, report);
+    if (!host->did_shutdown && native_sdk_find_window(host, report->window_id)) {
+        native_sdk_emit(host, (native_sdk_gtk_event_t){
+            .kind = NATIVE_SDK_GTK_EVENT_WEBVIEW_PROCESS_GONE,
+            .window_id = report->window_id,
+            .view_label = "main",
+            .view_label_len = 4,
+            .timestamp_ns = native_sdk_gpu_timestamp_ns(),
+            .process_gone_reason = NATIVE_SDK_GTK_PROCESS_LAUNCH_FAILED,
+        });
+    }
+    g_free(report);
+    return G_SOURCE_REMOVE;
+}
+
+/* A main WebView whose sandbox cannot start reports launch_failed, on the
+ * next loop turn: the load that asked is a runtime call still in progress.
+ * The runtime's recovery reloads it, which checks again, at most once
+ * within its interval. */
+static void native_sdk_report_sandbox_launch_failed(native_sdk_gtk_host_t *host, uint64_t window_id) {
+    native_sdk_sandbox_report_t *report = g_new0(native_sdk_sandbox_report_t, 1);
+    report->host = host;
+    report->window_id = window_id;
+    report->source = g_idle_add(native_sdk_sandbox_report_idle, report);
+    host->web_sandbox_reports = g_slist_prepend(host->web_sandbox_reports, report);
+}
+
+static void native_sdk_release_web_sandbox(native_sdk_gtk_host_t *host) {
+    for (GSList *item = host->web_sandbox_reports; item; item = item->next) {
+        native_sdk_sandbox_report_t *report = item->data;
+        g_source_remove(report->source);
+        g_free(report);
+    }
+    g_slist_free(host->web_sandbox_reports);
+    host->web_sandbox_reports = NULL;
+    if (host->web_sandbox_fix) {
+        host->web_sandbox_fix->host = NULL;
+        host->web_sandbox_fix = NULL;
+    }
+    g_free(host->web_sandbox_error);
+    host->web_sandbox_error = NULL;
+}
+
 /* A new WebView in this host's network session: a data-directory
  * override's own session when one is set (native_sdk_gtk_set_web_profile),
  * WebKit's default session otherwise. The session is construct-only. It
@@ -4233,6 +4839,7 @@ static WebKitWebView *native_sdk_ensure_main_webview(native_sdk_gtk_window_t *wi
     if (!win) return NULL;
     if (win->web_view) return win->web_view;
     if (!win->stack_root) return NULL;
+    if (!native_sdk_web_sandbox_ready(win->host, win->gtk_window, 0)) return NULL;
 
     win->content_manager = webkit_user_content_manager_new();
     WebKitWebView *wv = native_sdk_new_web_view(win->host, win->content_manager);
@@ -4617,6 +5224,7 @@ void native_sdk_gtk_destroy(native_sdk_gtk_host_t *host) {
     native_sdk_detach_dialogs(host);
 #if NATIVE_SDK_HAS_WEBKITGTK
     native_sdk_detach_downloads(host);
+    native_sdk_release_web_sandbox(host);
 #endif
     if (host->dialog_wake_source) g_source_remove(host->dialog_wake_source);
     if (host->frame_timer) g_source_remove(host->frame_timer);
@@ -4921,7 +5529,22 @@ void native_sdk_gtk_load_window_webview(native_sdk_gtk_host_t *host, uint64_t wi
      * WebView; the runtime never issues a load for a canvas-first app
      * with the default empty source (sceneNeedsMainWebView), so a window
      * that never reaches here never starts WebKit. */
-    if (!win || !native_sdk_ensure_main_webview(win)) return;
+    if (!win) return;
+    if (!win->web_view && win->stack_root && !native_sdk_web_sandbox_ready(host, win->gtk_window, 1)) {
+        native_sdk_clear_blocked_load(win);
+        win->has_blocked_load = 1;
+        win->blocked_source = native_sdk_strndup(source ? source : "", source ? source_len : 0);
+        win->blocked_source_len = source ? source_len : 0;
+        win->blocked_source_kind = source_kind;
+        win->blocked_asset_root = native_sdk_strndup(asset_root ? asset_root : "", asset_root ? asset_root_len : 0);
+        win->blocked_asset_entry = native_sdk_strndup(asset_entry ? asset_entry : "", asset_entry ? asset_entry_len : 0);
+        win->blocked_asset_origin = native_sdk_strndup(asset_origin ? asset_origin : "", asset_origin ? asset_origin_len : 0);
+        win->blocked_spa_fallback = spa_fallback;
+        native_sdk_report_sandbox_launch_failed(host, win->id);
+        return;
+    }
+    if (!native_sdk_ensure_main_webview(win)) return;
+    native_sdk_clear_blocked_load(win);
 
     char *src = native_sdk_strndup(source, source_len);
     if (!src) return;
@@ -6021,7 +6644,7 @@ int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_i
         free(url_copy);
         return 0;
     }
-    if (native_sdk_find_webview(win, label_copy) || !native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, url_copy)) {
+    if (native_sdk_find_webview(win, label_copy) || !native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, url_copy) || !native_sdk_web_sandbox_ready(host, win->gtk_window, 1)) {
         free(label_copy);
         free(url_copy);
         return 0;
@@ -6161,7 +6784,31 @@ int native_sdk_gtk_reload_webview(native_sdk_gtk_host_t *host, uint64_t window_i
     char *label_copy = native_sdk_strndup(label, label_len);
     if (!label_copy) return 0;
     int reloaded = 0;
-    if (strcmp(label_copy, "main") == 0) {
+    if (strcmp(label_copy, "main") == 0 && !win->web_view && win->has_blocked_load) {
+        /* A load the sandbox check turned away: load it again, which
+         * checks again (and reports launch_failed again if it still
+         * cannot start). The load replaces the kept copy, so it works
+         * from its own. */
+        char *blocked_source = win->blocked_source;
+        char *blocked_root = win->blocked_asset_root;
+        char *blocked_entry = win->blocked_asset_entry;
+        char *blocked_origin = win->blocked_asset_origin;
+        const size_t blocked_len = win->blocked_source_len;
+        const int blocked_kind = win->blocked_source_kind;
+        const int blocked_fallback = win->blocked_spa_fallback;
+        win->blocked_source = win->blocked_asset_root = win->blocked_asset_entry = win->blocked_asset_origin = NULL;
+        win->has_blocked_load = 0;
+        native_sdk_gtk_load_window_webview(host, window_id, blocked_source ? blocked_source : "", blocked_source ? blocked_len : 0, blocked_kind,
+            blocked_root ? blocked_root : "", blocked_root ? strlen(blocked_root) : 0,
+            blocked_entry ? blocked_entry : "", blocked_entry ? strlen(blocked_entry) : 0,
+            blocked_origin ? blocked_origin : "", blocked_origin ? strlen(blocked_origin) : 0,
+            blocked_fallback);
+        free(blocked_source);
+        free(blocked_root);
+        free(blocked_entry);
+        free(blocked_origin);
+        reloaded = 1;
+    } else if (strcmp(label_copy, "main") == 0) {
         if (win->web_view && win->main_source) {
             if (win->main_source_kind == 1) {
                 webkit_web_view_load_uri(win->web_view, win->main_source);
