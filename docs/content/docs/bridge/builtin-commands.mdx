@@ -58,7 +58,7 @@ Native controls can also bind a `command` when created with `runtime.createView(
 
 Use `window.zero.platform.supports(...)` when `js_window_api` is enabled. It accepts a `PlatformFeature` name, such as `gpu_surfaces` or `audio_playback`, or a selector object with `feature` or `name`. JavaScript aliases include `gpuSurfaces` and `audioPlayback`. See [Platform Support](/docs/platform-support) for the capability matrix. Use an explicit `builtin_bridge` policy for per-command origin lists.
 
-`window.zero.platform.webEngine()` takes no arguments and resolves to an object such as `{ engine: "webview2", version: "143.0.3650.80" }`. `engine` is `webview2`, `wkwebview`, `webkitgtk` or `chromium`. [Web Engines](/docs/web-engines#engine-version) lists each engine's version format and when the value is read. The command is gated like the rest of the platform family, so only origins the app allows can read the exact version.
+`window.zero.platform.webEngine()` takes no arguments and resolves to an object such as `{ engine: "webview2", version: "143.0.3650.80" }`. `engine` is `webview2`, `wkwebview`, `webkitgtk` or `chromium`; the package's declarations type the result as `NativeSdkWebEngineInfo`. A page never sees `none`: the core and Zig get it only where there is no engine (a build without a web layer, or the headless null platform), and there are no pages there. [Web Engines](/docs/web-engines#engine-version) lists each engine's version format and when the value is read. The command is gated like the rest of the platform family, so only origins the app allows can read the exact version.
 
 ## Window commands
 

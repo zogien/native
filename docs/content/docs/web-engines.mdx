@@ -161,9 +161,9 @@ From a TypeScript core, with a built-in request and an empty payload:
 Cmd.request("native-sdk.platform.webEngine", new Uint8Array(0), { ok: "engine_read", err: "engine_failed" })
 ```
 
-The `ok` bytes are the engine name, then a space and the version when it is known: `webview2 143.0.3650.80`. An engine name holds no space, so the first space splits the two. `err` carries `unsupported` on a host that cannot report the engine (the mobile hosts) and `invalid_request` for a non-empty payload. Like every `Cmd.request` result, the answer is journaled, and replay delivers the recorded one.
+The `ok` bytes are the engine name, then a space and the version when it is known: `webview2 143.0.3650.80`, or `none` alone where there is no engine: a build without a web layer, or the headless null platform. An engine name holds no space, so the first space splits the two. `err` carries `unsupported` on a host that cannot report the engine (the mobile hosts) and `invalid_request` for a non-empty payload. Like every `Cmd.request` result, the answer is journaled, and replay delivers the recorded one.
 
-From a page, `await window.zero.platform.webEngine()` resolves to `{ engine, version }` once the app allows `native-sdk.platform.webEngine` (see [Built-in commands](/docs/bridge/builtin-commands#platform-support-commands)). The command belongs to the platform family and needs the same `window` permission and allowed origin as `platform.supports`. Pages already see the engine family and major version in the user agent; the exact build stays with the origins the app allows.
+From a page, `await window.zero.platform.webEngine()` resolves to `{ engine, version }` once the app allows `native-sdk.platform.webEngine` (see [Built-in commands](/docs/bridge/builtin-commands#platform-support-commands)). The command belongs to the platform family and needs the same `window` permission and allowed origin as `platform.supports`. A page never gets `none`, since a page needs an engine. Pages already see the engine family and major version in the user agent; the exact build stays with the origins the app allows.
 
 <table>
   <thead>
