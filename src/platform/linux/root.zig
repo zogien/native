@@ -187,6 +187,7 @@ extern fn native_sdk_gtk_open_external_url(host: *GtkHost, url: [*]const u8, url
 extern fn native_sdk_gtk_reveal_path(host: *GtkHost, path: [*]const u8, path_len: usize) c_int;
 extern fn native_sdk_gtk_open_path(host: *GtkHost, path: [*]const u8, path_len: usize, app: ?[*]const u8, app_len: usize) c_int;
 extern fn native_sdk_gtk_default_app(host: *GtkHost, scheme: [*]const u8, scheme_len: usize, buffer: [*]u8, buffer_len: usize, out_len: *usize) c_int;
+extern fn native_sdk_gtk_web_engine_version(host: *GtkHost, buffer: [*]u8, buffer_len: usize, out_len: *usize) c_int;
 extern fn native_sdk_gtk_show_notification(host: *GtkHost, title: [*]const u8, title_len: usize, subtitle: [*]const u8, subtitle_len: usize, body: [*]const u8, body_len: usize, notification_id: [*]const u8, notification_id_len: usize, action_label: [*]const u8, action_label_len: usize, token: [*]const u8, token_len: usize) c_int;
 extern fn native_sdk_gtk_add_recent_document(host: *GtkHost, path: [*]const u8, path_len: usize) c_int;
 extern fn native_sdk_gtk_clear_recent_documents(host: *GtkHost) c_int;
@@ -468,6 +469,7 @@ pub const LinuxPlatform = struct {
                 .reveal_path_fn = revealPath,
                 .open_path_fn = openPath,
                 .default_app_fn = defaultApp,
+                .web_engine_info_fn = webEngineInfo,
                 .show_notification_fn = showNotification,
                 .add_recent_document_fn = addRecentDocument,
                 .clear_recent_documents_fn = clearRecentDocuments,
@@ -1589,6 +1591,15 @@ fn openPath(context: ?*anyopaque, path: []const u8, app: ?[]const u8) anyerror!v
         -4 => error.OpenPathFailed,
         else => error.UnsupportedService,
     };
+}
+
+/// WebKitGTK's version, or `chromium` with no version under the
+/// placeholder Chromium host (it links no CEF).
+fn webEngineInfo(context: ?*anyopaque, buffer: []u8) anyerror!platform_mod.WebEngineInfo {
+    const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
+    var len: usize = 0;
+    if (native_sdk_gtk_web_engine_version(self.host, buffer.ptr, buffer.len, &len) != 1 or len > buffer.len) return error.UnsupportedService;
+    return .{ .name = if (self.web_engine == .chromium) .chromium else .webkitgtk, .version = buffer[0..len] };
 }
 
 fn defaultApp(context: ?*anyopaque, scheme: []const u8, buffer: []u8) anyerror![]const u8 {

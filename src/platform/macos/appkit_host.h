@@ -769,6 +769,12 @@ int native_sdk_appkit_open_external_url(native_sdk_appkit_host_t *host, const ch
 int native_sdk_appkit_reveal_path(native_sdk_appkit_host_t *host, const char *path, size_t path_len);
 int native_sdk_appkit_open_path(native_sdk_appkit_host_t *host, const char *path, size_t path_len, const char *app, size_t app_len);
 int native_sdk_appkit_default_app(native_sdk_appkit_host_t *host, const char *scheme, size_t scheme_len, char *buffer, size_t buffer_len, size_t *out_len);
+/* The WebView engine's version text (web_engine_version.h has the
+ * formats): WebKit.framework's bundle version in the AppKit host, the
+ * Chromium and CEF versions in the CEF host. Returns 1 with the text in
+ * `buffer` (empty when unknown) and 0 for an invalid call. Starts no
+ * engine. */
+int native_sdk_appkit_web_engine_version(native_sdk_appkit_host_t *host, char *buffer, size_t buffer_len, size_t *out_len);
 int native_sdk_appkit_add_recent_document(native_sdk_appkit_host_t *host, const char *path, size_t path_len);
 int native_sdk_appkit_clear_recent_documents(native_sdk_appkit_host_t *host);
 int native_sdk_appkit_set_credential(native_sdk_appkit_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len);

@@ -83,6 +83,13 @@ Web content itself is declare-to-use: an app ships the embedded web layer only w
       <td>macOS model cores with either engine, and Windows and Linux model cores with the system engine</td>
     </tr>
     <tr>
+      <td>WebView engine and version</td>
+      <td><code>Cmd.request("native-sdk.platform.webEngine", ...)</code> / <code>runtime.webEngine(buffer)</code></td>
+      <td><code>native-sdk.platform.webEngine</code></td>
+      <td><code>window</code></td>
+      <td>Windows, macOS and Linux system WebView; macOS Chromium. Apps without a web layer get <code>none</code>. See <a href="/docs/web-engines#engine-version">Engine Version</a>.</td>
+    </tr>
+    <tr>
       <td>Recent documents</td>
       <td><code>runtime.addRecentDocument(path)</code> / <code>runtime.clearRecentDocuments()</code></td>
       <td><code>native-sdk.os.addRecentDocument</code> / <code>native-sdk.os.clearRecentDocuments</code></td>

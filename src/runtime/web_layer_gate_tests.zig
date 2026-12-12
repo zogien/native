@@ -91,6 +91,42 @@ test "native-only runtime answers webview bridge verbs with the teaching error" 
     try std.testing.expectEqual(@as(usize, 0), harness.null_platform.webview_count);
 }
 
+test "native-only runtime reports no WebView engine and never asks the host" {
+    const Probe = struct {
+        engine_records: usize = 0,
+
+        fn write(context: *anyopaque, record: support.trace.Record) support.trace.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.eql(u8, record.name, "webview.engine")) self.engine_records += 1;
+        }
+    };
+    const harness = try TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    harness.null_platform.gpu_surfaces = true;
+    harness.null_platform.web_engine_info = .{ .name = .webview2, .version = "143.0.3650.80" };
+    harness.runtime.options.web_layer = false;
+    harness.runtime.options.js_window_api = true;
+    const origins = [_][]const u8{"zero://inline"};
+    harness.runtime.options.security.navigation.allowed_origins = &origins;
+    var probe: Probe = .{};
+    harness.runtime.options.trace_sink = .{ .context = &probe, .write_fn = Probe.write };
+    var app_state: CanvasApp = .{};
+    try harness.start(app_state.app());
+
+    // No engine line at startup, and no engine in the answers.
+    try std.testing.expectEqual(@as(usize, 0), probe.engine_records);
+    var buffer: [platform.max_web_engine_version_bytes]u8 = undefined;
+    const info = try harness.runtime.webEngine(&buffer);
+    try std.testing.expectEqual(platform.WebEngineName.none, info.name);
+    try harness.runtime.dispatchPlatformEvent(app_state.app(), .{ .bridge_message = .{
+        .bytes = "{\"id\":\"1\",\"command\":\"native-sdk.platform.webEngine\",\"payload\":{}}",
+        .origin = "zero://inline",
+        .window_id = 1,
+    } });
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "\"result\":{\"engine\":\"none\",\"version\":\"\"}") != null);
+    try std.testing.expectEqual(@as(usize, 0), harness.null_platform.web_engine_query_count);
+}
+
 test "native-only runtime fails fast when a source app reaches webview startup" {
     const SourceApp = struct {
         fn app(self: *@This()) App {

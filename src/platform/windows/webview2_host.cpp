@@ -1198,6 +1198,11 @@ struct Host {
     /* The window that owns the notification icon (ensureTrayWindow). */
     HWND tray_window = nullptr;
     int external_link_action = 0;
+    /* The BrowserVersionString of the newest WebView2 environment, for
+     * native_sdk_windows_web_engine_version; empty until a WebView has
+     * created one. Written on the UI thread, read from any. */
+    std::mutex engine_version_mutex;
+    std::string engine_version;
     bool app_active = false;
     /* Follows the foreground across the app's own threads (setAppActive). */
     HWINEVENTHOOK foreground_hook = nullptr;
@@ -6981,7 +6986,8 @@ static const wchar_t *nativeSdkBridgeScript() {
 	});
 	function platformFeaturePayload(value){if(typeof value==='string'){return {feature:ensureString(value,'feature')};}value=value||{};return {feature:ensureString(value.feature!=null?value.feature:value.name,'feature')};}
 	var platform=Object.freeze({
-	supports:function(value){return invoke('native-sdk.platform.supports',platformFeaturePayload(value));}
+	supports:function(value){return invoke('native-sdk.platform.supports',platformFeaturePayload(value));},
+	webEngine:function(){return invoke('native-sdk.platform.webEngine',{});}
 	});
 	function zoomPayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId,zoom:ensureNumber(options.zoom,'zoom')};}
 	function layerPayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId,layer:ensureNumber(options.layer,'layer')};}
@@ -7311,10 +7317,46 @@ static bool webViewEngineClosed(HRESULT result) {
     return result == HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
 }
 
-static CreateEnvironmentFn webView2Factory() {
+static HMODULE webView2Loader() {
     static HMODULE loader = LoadLibraryW(L"WebView2Loader.dll");
+    return loader;
+}
+
+static CreateEnvironmentFn webView2Factory() {
+    HMODULE loader = webView2Loader();
     if (!loader) return nullptr;
     return reinterpret_cast<CreateEnvironmentFn>(GetProcAddress(loader, "CreateCoreWebView2EnvironmentWithOptions"));
+}
+
+/* The runtime a new environment would load, found the way environments
+ * are created here: no browser folder, so the loader's own search, which
+ * honors WEBVIEW2_BROWSER_EXECUTABLE_FOLDER (a fixed-version runtime),
+ * the release-channel overrides and policy. Starts no browser process.
+ * Empty when no runtime is installed. */
+static std::string availableEngineVersion() {
+    using VersionFn = HRESULT (STDAPICALLTYPE *)(PCWSTR, LPWSTR *);
+    HMODULE loader = webView2Loader();
+    if (!loader) return {};
+    auto available = reinterpret_cast<VersionFn>(GetProcAddress(loader, "GetAvailableCoreWebView2BrowserVersionString"));
+    if (!available) return {};
+    LPWSTR version = nullptr;
+    const HRESULT hr = available(nullptr, &version);
+    std::string text = SUCCEEDED(hr) && version ? narrow(version) : std::string();
+    if (version) CoTaskMemFree(version);
+    return text;
+}
+
+/* The runtime this environment's WebViews run. After an evergreen update
+ * a running environment keeps its version until every WebView on it has
+ * closed, which is why this, not a fresh lookup, is the answer once a
+ * WebView exists. */
+static void rememberEngineVersion(Host *host, ICoreWebView2Environment *environment) {
+    LPWSTR version = nullptr;
+    if (FAILED(environment->get_BrowserVersionString(&version)) || !version) return;
+    std::string text = narrow(version);
+    CoTaskMemFree(version);
+    std::lock_guard<std::mutex> lock(host->engine_version_mutex);
+    host->engine_version = std::move(text);
 }
 
 static bool webViewDirectoryExists(const std::wstring &path) {
@@ -7513,6 +7555,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
             }
             ComPtr<ICoreWebView2Environment> environment_ref = environment;
             found->second.environment = environment_ref;
+            rememberEngineVersion(host, environment);
             /* After a browser exit, a replacement environment may start
              * only once the old browser process has released the user
              * data folder. Without Environment5 the release cannot be
@@ -11534,6 +11577,29 @@ int native_sdk_windows_default_app(Host *host, const char *scheme, size_t scheme
     if (id.size() > buffer_len) return -2;
     memcpy(buffer, id.data(), id.size());
     *out_len = id.size();
+    return 1;
+}
+
+// The WebView2 runtime version the app's WebViews run: the newest
+// environment's BrowserVersionString once a WebView has created one, else
+// the version the loader picks for a new environment. Neither starts the
+// engine. Returns 1 with the UTF-8 version in `buffer` (empty when no
+// runtime is found, and always in a build without the web layer) and 0
+// for an invalid call.
+int native_sdk_windows_web_engine_version(Host *host, char *buffer, size_t buffer_len, size_t *out_len) {
+    if (!host || !buffer || !out_len) return 0;
+    *out_len = 0;
+#if NATIVE_SDK_HAS_WEBVIEW2
+    std::string version;
+    {
+        std::lock_guard<std::mutex> lock(host->engine_version_mutex);
+        version = host->engine_version;
+    }
+    if (version.empty()) version = availableEngineVersion();
+    if (version.size() > buffer_len) return 0;
+    memcpy(buffer, version.data(), version.size());
+    *out_len = version.size();
+#endif
     return 1;
 }
 

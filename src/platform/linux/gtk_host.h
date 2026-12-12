@@ -334,6 +334,11 @@ int native_sdk_gtk_open_external_url(native_sdk_gtk_host_t *host, const char *ur
 int native_sdk_gtk_reveal_path(native_sdk_gtk_host_t *host, const char *path, size_t path_len);
 int native_sdk_gtk_open_path(native_sdk_gtk_host_t *host, const char *path, size_t path_len, const char *app, size_t app_len);
 int native_sdk_gtk_default_app(native_sdk_gtk_host_t *host, const char *scheme, size_t scheme_len, char *buffer, size_t buffer_len, size_t *out_len);
+/* The WebView engine's version: WebKitGTK's "major.minor.micro" in the
+ * GTK host, empty in a build without the web layer and in the Chromium
+ * placeholder host. Returns 1 with the text in `buffer` and 0 for an
+ * invalid call. Starts no web process. */
+int native_sdk_gtk_web_engine_version(native_sdk_gtk_host_t *host, char *buffer, size_t buffer_len, size_t *out_len);
 int native_sdk_gtk_show_notification(native_sdk_gtk_host_t *host, const char *title, size_t title_len, const char *subtitle, size_t subtitle_len, const char *body, size_t body_len, const char *notification_id, size_t notification_id_len, const char *action_label, size_t action_label_len, const char *token, size_t token_len);
 int native_sdk_gtk_add_recent_document(native_sdk_gtk_host_t *host, const char *path, size_t path_len);
 int native_sdk_gtk_clear_recent_documents(native_sdk_gtk_host_t *host);

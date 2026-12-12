@@ -67,6 +67,7 @@ const NSC_BUILTIN_VERBS: nscContracts.Immutable<NscBuiltinVerb[]> = [
   {"name": "native-sdk.updates.notes", "family": 10, "operation": 48},
   {"name": "native-sdk.updates.restart", "family": 10, "operation": 49},
   {"name": "native-sdk.updates.channel", "family": 10, "operation": 50},
+  {"name": "native-sdk.platform.webEngine", "family": 5, "operation": 51},
 ];
 const NSC_BUILTIN_ERRORS: nscContracts.Immutable<NscBuiltinError[]> = [
   {"name": "UnsupportedService", "code": 0, "message": "Native service is not available on this platform"},

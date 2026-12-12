@@ -1727,6 +1727,7 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
                 .reveal_path_fn = effectsRevealPath,
                 .open_path_fn = effectsOpenPath,
                 .default_app_fn = effectsDefaultApp,
+                .web_engine_fn = effectsWebEngine,
                 .format_local_time_fn = effectsFormatLocalTime,
                 .execute_capability_fn = effectsExecuteCapability,
                 .start_capability_fn = effectsStartCapability,
@@ -7286,6 +7287,11 @@ fn effectsOpenPath(context: *anyopaque, path: []const u8, app: ?[]const u8) anye
 fn effectsDefaultApp(context: *anyopaque, scheme: []const u8, buffer: []u8) anyerror![]const u8 {
     const runtime: *Runtime = @ptrCast(@alignCast(context));
     return runtime.defaultApp(scheme, buffer);
+}
+
+fn effectsWebEngine(context: *anyopaque, buffer: []u8) anyerror!platform.WebEngineInfo {
+    const runtime: *Runtime = @ptrCast(@alignCast(context));
+    return runtime.webEngine(buffer);
 }
 
 fn effectsFormatLocalTime(context: *anyopaque, timestamp_ms: i64, style: platform.LocalTimeStyle, buffer: []u8) anyerror![]const u8 {

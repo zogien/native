@@ -2368,7 +2368,8 @@ static const char *native_sdk_bridge_script(void) {
         "});"
         "function platformFeaturePayload(value){if(typeof value==='string'){return {feature:ensureString(value,'feature')};}value=value||{};return {feature:ensureString(value.feature!=null?value.feature:value.name,'feature')};}"
         "var platform=Object.freeze({"
-        "supports:function(value){return invoke('native-sdk.platform.supports',platformFeaturePayload(value));}"
+        "supports:function(value){return invoke('native-sdk.platform.supports',platformFeaturePayload(value));},"
+        "webEngine:function(){return invoke('native-sdk.platform.webEngine',{});}"
         "});"
         "function zoomPayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId,zoom:ensureNumber(options.zoom,'zoom')};}"
         "function layerPayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId,layer:ensureNumber(options.layer,'layer')};}"
@@ -7062,6 +7063,19 @@ int native_sdk_gtk_default_app(native_sdk_gtk_host_t *host, const char *scheme, 
     }
     g_object_unref(info);
     return result;
+}
+
+/* The running library's version, which can be newer than the headers
+ * this host was built against. */
+int native_sdk_gtk_web_engine_version(native_sdk_gtk_host_t *host, char *buffer, size_t buffer_len, size_t *out_len) {
+    if (!host || !buffer || !out_len) return 0;
+    *out_len = 0;
+#if NATIVE_SDK_HAS_WEBKITGTK
+    const int written = snprintf(buffer, buffer_len, "%u.%u.%u", webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version());
+    if (written < 0 || (size_t)written >= buffer_len) return 0;
+    *out_len = (size_t)written;
+#endif
+    return 1;
 }
 
 /* A notification click. A click on the notification itself brings the

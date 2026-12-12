@@ -604,6 +604,10 @@ pub const NullPlatform = struct {
     /// The app id `defaultApp` answers for every scheme; empty answers
     /// `error.NoApplication`.
     default_app_id: []const u8 = "",
+    /// What `webEngineInfo` answers. The null platform has no engine, so
+    /// it reports `none` unless a test stands one in.
+    web_engine_info: types.WebEngineInfo = .{},
+    web_engine_query_count: usize = 0,
     recent_document_path: [max_recent_document_path_bytes]u8 = undefined,
     recent_document_path_len: usize = 0,
     recent_documents_cleared_count: usize = 0,
@@ -1079,6 +1083,7 @@ pub const NullPlatform = struct {
                 .reveal_path_fn = revealPath,
                 .open_path_fn = openPath,
                 .default_app_fn = defaultApp,
+                .web_engine_info_fn = webEngineInfo,
                 .send_key_chord_fn = if (self.keyboard_input) sendKeyChord else null,
                 .keyboard_input_access_fn = if (self.keyboard_input) keyboardInputAccess else null,
                 .add_recent_document_fn = addRecentDocument,
@@ -2291,6 +2296,12 @@ pub const NullPlatform = struct {
         _ = scheme;
         if (self.default_app_id.len == 0) return error.NoApplication;
         return copyInto(buffer, self.default_app_id);
+    }
+
+    fn webEngineInfo(context: ?*anyopaque, buffer: []u8) anyerror!types.WebEngineInfo {
+        const self: *NullPlatform = @ptrCast(@alignCast(context.?));
+        self.web_engine_query_count += 1;
+        return .{ .name = self.web_engine_info.name, .version = try copyInto(buffer, self.web_engine_info.version) };
     }
 
     fn sendKeyChord(context: ?*anyopaque, chord: types.KeyChord) anyerror!void {

@@ -681,6 +681,86 @@ test "runtime handles built-in JavaScript platform support commands" {
     try std.testing.expect(std.mem.indexOf(u8, chromium_platform.lastBridgeResponse(), "Platform feature is invalid") != null);
 }
 
+test "runtime reports the WebView engine to Zig, the bridge and the startup trace" {
+    const TestApp = struct {
+        fn app(self: *@This()) App {
+            return .{ .context = self, .name = "web-engine", .source = platform.WebViewSource.html("<p>Engine</p>") };
+        }
+    };
+    const Probe = struct {
+        lines: [4][512]u8 = undefined,
+        lens: [4]usize = @splat(0),
+        count: usize = 0,
+
+        fn write(context: *anyopaque, record: trace.Record) trace.WriteError!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (!std.mem.eql(u8, record.name, "webview.engine") or self.count == self.lines.len) return;
+            self.lens[self.count] = trace.formatJsonLineBounded(record, &self.lines[self.count]).len;
+            self.count += 1;
+        }
+        fn line(self: *const @This(), index: usize) []const u8 {
+            return self.lines[index][0..self.lens[index]];
+        }
+    };
+
+    const harness = try TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    harness.runtime.options.js_window_api = true;
+    harness.runtime.options.security.navigation.allowed_origins = &.{"zero://inline"};
+    harness.null_platform.web_engine_info = .{ .name = .webkitgtk, .version = "2.52.6" };
+    var probe: Probe = .{};
+    harness.runtime.options.trace_sink = .{ .context = &probe, .write_fn = Probe.write };
+    var app_state: TestApp = .{};
+    try harness.start(app_state.app());
+
+    // The startup trace names the engine once.
+    try std.testing.expectEqual(@as(usize, 1), probe.count);
+    try std.testing.expect(std.mem.indexOf(u8, probe.line(0), "\"engine\":\"webkitgtk\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, probe.line(0), "\"version\":\"2.52.6\"") != null);
+
+    var buffer: [platform.max_web_engine_version_bytes]u8 = undefined;
+    const info = try harness.runtime.webEngine(&buffer);
+    try std.testing.expectEqual(platform.WebEngineName.webkitgtk, info.name);
+    try std.testing.expectEqualStrings("2.52.6", info.version);
+
+    try harness.runtime.dispatchPlatformEvent(app_state.app(), .{ .bridge_message = .{
+        .bytes = "{\"id\":\"engine\",\"command\":\"native-sdk.platform.webEngine\",\"payload\":{}}",
+        .origin = "zero://inline",
+        .window_id = 1,
+    } });
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "\"result\":{\"engine\":\"webkitgtk\",\"version\":\"2.52.6\"}") != null);
+
+    // The null platform itself has no engine.
+    harness.null_platform.web_engine_info = .{};
+    try harness.runtime.dispatchPlatformEvent(app_state.app(), .{ .bridge_message = .{
+        .bytes = "{\"id\":\"none\",\"command\":\"native-sdk.platform.webEngine\"}",
+        .origin = "zero://inline",
+        .window_id = 1,
+    } });
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "\"result\":{\"engine\":\"none\",\"version\":\"\"}") != null);
+
+    // A build without the web layer answers none without asking the host.
+    harness.null_platform.web_engine_info = .{ .name = .webkitgtk, .version = "2.52.6" };
+    const queries = harness.null_platform.web_engine_query_count;
+    harness.runtime.options.web_layer = false;
+    const absent = try harness.runtime.webEngine(&buffer);
+    try std.testing.expectEqual(platform.WebEngineName.none, absent.name);
+    try std.testing.expectEqualStrings("", absent.version);
+    try std.testing.expectEqual(queries, harness.null_platform.web_engine_query_count);
+    harness.runtime.options.web_layer = true;
+
+    // A host that cannot report answers the bridge's unsupported error.
+    harness.runtime.options.platform.services.web_engine_info_fn = null;
+    try std.testing.expectError(error.UnsupportedService, harness.runtime.webEngine(&buffer));
+    try harness.runtime.dispatchPlatformEvent(app_state.app(), .{ .bridge_message = .{
+        .bytes = "{\"id\":\"unsupported\",\"command\":\"native-sdk.platform.webEngine\",\"payload\":{}}",
+        .origin = "zero://inline",
+        .window_id = 1,
+    } });
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "\"ok\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "not available on this platform") != null);
+}
+
 test "reusing a closed window slot preserves every shifted window's owned fields" {
     const TestApp = struct {
         fn app(self: *@This()) App {

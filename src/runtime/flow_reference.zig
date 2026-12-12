@@ -282,6 +282,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     launch_timing.lap("scene_loaded");
                     self.invalidateFor(.startup, null);
                     log(self, "app.start", "app started", &.{trace.string("app", app.name)});
+                    logWebEngine(self);
                 },
                 .app_activated => {
                     try WindowViewMethods().setAppActive(self, true);
@@ -1393,6 +1394,19 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             }
             try writer.writeAll("]}");
             try emitWindowEvent(self, drop.window_id, "drop:files", writer.buffered());
+        }
+
+        /// One record naming the WebView engine and its version, for bug
+        /// reports. A build without the web layer has no engine and logs
+        /// nothing. A run without a trace sink skips the host query too.
+        fn logWebEngine(self: *Runtime) void {
+            if (!self.options.web_layer or self.options.trace_sink == null) return;
+            var buffer: [platform.max_web_engine_version_bytes]u8 = undefined;
+            const info = self.webEngine(&buffer) catch |err| {
+                if (err != error.UnsupportedService) logAt(self, .warn, "webview.engine", "engine version unavailable", &.{trace.string("error", @errorName(err))});
+                return;
+            };
+            log(self, "webview.engine", null, &.{ trace.string("engine", @tagName(info.name)), trace.string("version", info.version) });
         }
 
         /// Trace logging never fails dispatch: a full or failing
