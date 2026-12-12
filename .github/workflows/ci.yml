@@ -222,6 +222,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
       - name: Test message dialog button roles and GTK text layout
         run: zig build test-message-dialog-layout
+      # The WebView sandbox check (see
+      # src/platform/linux/webview_sandbox_test.c): with bwrap unable to
+      # set up its namespaces, as under Ubuntu 24.04's AppArmor
+      # restriction, no WebView is created, the main WebView reports
+      # launch_failed, and the explanation offers an AppArmor profile for
+      # the app's launch path. Stand-in scripts replace bwrap and pkexec.
+      - name: Test the WebView sandbox check
+        run: zig build test-linux-webview-sandbox
       - run: zig build test-webview-system-link -Dplatform=linux
       # Declare-to-use, proven on real Linux executables WITH the
       # WebKitGTK dev package installed — the seam, not the environment:
