@@ -1409,6 +1409,11 @@ pub fn testConcurrentImageDecode() !void {
     try @import("../image_decode_test.zig").compareWorkers(decodeImage);
 }
 
+/// Used by the host-linked codec test.
+pub fn testImageExifOrientation() !void {
+    try @import("../image_decode_test.zig").checkExifOrientation(decodeImage);
+}
+
 test "mac image decoder keeps ImageIO thumbnail rounding inside the pixel cap" {
     // The Objective-C probe is compiled and linked only for macOS test
     // artifacts (build.zig's target-gated image_fit_test.m source). Keep

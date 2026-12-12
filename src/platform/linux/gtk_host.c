@@ -5358,9 +5358,19 @@ static void native_sdk_gtk_image_size_prepared(GdkPixbufLoader *loader, int widt
     double scale = MIN(1.0, MIN(area_scale, axis_scale));
     int fitted_width = MAX(1, (int)floor((double)width * scale));
     int fitted_height = MAX(1, (int)floor((double)height * scale));
+    /* Shrink the longer side, both on a tie: the fit treats the two axes
+     * alike, so fitting a transposed size transposes the result. That is
+     * what makes this callback right for quarter-turn EXIF orientations:
+     * it sees the STORED size (the JPEG loader publishes the orientation
+     * only after it), yet the upright pixels come out at exactly the fit
+     * of the upright size, the size Windows and Apple hosts fit. */
     while ((size_t)fitted_width * (size_t)fitted_height > fit->max_pixels) {
-        if (fitted_width > 1 && (fitted_height == 1 || fitted_width > fitted_height)) fitted_width -= 1;
-        else fitted_height -= 1;
+        if (fitted_width > fitted_height) fitted_width -= 1;
+        else if (fitted_height > fitted_width) fitted_height -= 1;
+        else {
+            fitted_width -= 1;
+            fitted_height -= 1;
+        }
     }
     gdk_pixbuf_loader_set_size(loader, fitted_width, fitted_height);
 }
@@ -5382,11 +5392,25 @@ int native_sdk_gtk_decode_image(const uint8_t *bytes, size_t bytes_len, uint8_t 
         return 0;
     }
 
+    /* Turn the stored pixels upright, as ImageIO's transformed thumbnail
+     * does on Apple platforms: loaders hand out the stored layout and
+     * record the EXIF orientation as the "orientation" option, which
+     * GdkPixbufLoader copies onto the pixbuf it rescales to the size the
+     * fit above requests (codecs such as JPEG reach only some sizes).
+     * Returns a new pixbuf, or another reference to `decoded` when there
+     * is nothing to turn. */
+    GdkPixbuf *upright = gdk_pixbuf_apply_embedded_orientation(decoded);
+    if (!upright) {
+        g_object_unref(loader);
+        return 0;
+    }
+
     /* Normalize to 8-bit RGBA (palette/grayscale decode as RGB(A)); the
      * added alpha channel is opaque, gdk-pixbuf alpha is already straight. */
-    GdkPixbuf *rgba = gdk_pixbuf_get_has_alpha(decoded)
-        ? g_object_ref(decoded)
-        : gdk_pixbuf_add_alpha(decoded, FALSE, 0, 0, 0);
+    GdkPixbuf *rgba = gdk_pixbuf_get_has_alpha(upright)
+        ? g_object_ref(upright)
+        : gdk_pixbuf_add_alpha(upright, FALSE, 0, 0, 0);
+    g_object_unref(upright);
     if (!rgba || gdk_pixbuf_get_bits_per_sample(rgba) != 8 || gdk_pixbuf_get_n_channels(rgba) != 4) {
         if (rgba) g_object_unref(rgba);
         g_object_unref(loader);

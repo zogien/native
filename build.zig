@@ -3259,7 +3259,7 @@ pub fn build(b: *std.Build) void {
         .macos, .linux, .windows => |os| {
             const mod = module(b, target, optimize, "src/image_decoder_tests.zig");
             mod.addImport("native_sdk", desktop_mod);
-            const tests = filteredTestArtifact(b, mod, "desktop-image-decode-tests", &.{"concurrent image decode"});
+            const tests = filteredTestArtifact(b, mod, "desktop-image-decode-tests", &.{ "concurrent image decode", "image decode turns EXIF orientations upright" });
             // LazyPath retains this dependency until the compile step resolves its sources.
             const sdk = b.allocator.create(std.Build.Dependency) catch @panic("OOM");
             sdk.* = .{ .builder = b };
@@ -3270,7 +3270,7 @@ pub fn build(b: *std.Build) void {
                 else => unreachable,
             }, .system, false, "", false);
             const run = b.addRunArtifact(tests);
-            b.step("test-platform-image-decode", "Compare concurrent decodes through the native desktop codec").dependOn(&run.step);
+            b.step("test-platform-image-decode", "Check the native desktop codec: concurrent decodes and EXIF orientation").dependOn(&run.step);
             // All three native desktop CI jobs exercise the system host here.
             if (os == b.graph.host.result.os.tag and target.result.cpu.arch == b.graph.host.result.cpu.arch)
                 webview_system_link_step.dependOn(&run.step);

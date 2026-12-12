@@ -717,7 +717,7 @@ Windows implements hidden titlebars with DWM non-client handling, and Linux uses
 
 ## Images
 
-Images are runtime-registered resources. The app chooses an `ImageId` (`u64`; 0 means no image), registers decoded straight-alpha RGBA8 pixels, and binds that id on `image` or `avatar`. Encoded images use platform decoders: CGImageSource on macOS/iOS, gdk-pixbuf on Linux, WIC on Windows, and BitmapFactory on Android. An embed host without an image service reports `error.UnsupportedService`.
+Images are runtime-registered resources. The app chooses an `ImageId` (`u64`; 0 means no image), registers decoded straight-alpha RGBA8 pixels, and binds that id on `image` or `avatar`. Encoded images use platform decoders: CGImageSource on macOS/iOS, gdk-pixbuf on Linux, WIC on Windows, and BitmapFactory on Android. On macOS, iOS, Windows, and Linux the decoder turns a JPEG upright according to its EXIF orientation tag, the way an `<img>` in a WebView shows it (`image-orientation: from-image`). A portrait phone photo whose pixels are stored sideways registers as a portrait image, and the registered width and height, including any downscale to the decode budget, are the upright ones. Android currently registers the stored pixels without applying the orientation. An embed host without an image service reports `error.UnsupportedService`.
 
 Use `fx.loadImage` or `Cmd.imageLoad` to resolve a local or URL source, cache it, decode it, and register it. The result arrives as a message. [Dynamic Images](/docs/dynamic-images) covers cancellation, cache limits, and offline replay. Direct registration is also available when the app already owns encoded bytes or pixels:
 
