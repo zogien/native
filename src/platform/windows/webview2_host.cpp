@@ -37,6 +37,7 @@
 #include "../webview_window_drag.h"
 #include "../dialog_buttons.h"
 #include "../external_url_policy.h"
+#include "../asset_range.h"
 
 /* NATIVE_SDK_ALLOW_WEBVIEW2_STUB is the build graph's declaration that
  * this app uses no web layer, and it wins over header visibility: on a
@@ -1753,27 +1754,6 @@ static bool readFileBytes(const std::wstring &path, std::string *out) {
     }
     CloseHandle(file);
     return true;
-}
-
-static std::string mimeTypeForPath(const std::string &path) {
-    size_t dot = path.find_last_of('.');
-    std::string ext = dot == std::string::npos ? std::string() : path.substr(dot + 1);
-    for (char &ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (ext == "html" || ext == "htm") return "text/html";
-    if (ext == "js" || ext == "mjs") return "text/javascript";
-    if (ext == "css") return "text/css";
-    if (ext == "json") return "application/json";
-    if (ext == "svg") return "image/svg+xml";
-    if (ext == "png") return "image/png";
-    if (ext == "jpg" || ext == "jpeg") return "image/jpeg";
-    if (ext == "gif") return "image/gif";
-    if (ext == "webp") return "image/webp";
-    if (ext == "woff") return "font/woff";
-    if (ext == "woff2") return "font/woff2";
-    if (ext == "ttf") return "font/ttf";
-    if (ext == "otf") return "font/otf";
-    if (ext == "wasm") return "application/wasm";
-    return "application/octet-stream";
 }
 
 static bool policyWildcardPrefixHasPath(const std::string &prefix) {
@@ -7097,7 +7077,181 @@ static ComPtr<ICoreWebView2WebResourceResponse> textWebResourceResponse(ICoreWeb
     return webResourceResponse(environment, status, reason, "text/plain", message ? std::string(message) : std::string());
 }
 
-static ComPtr<ICoreWebView2WebResourceResponse> assetWebResourceResponse(ICoreWebView2Environment *environment, const ChildWebView &webview, const std::string &uri) {
+/* An IStream over bytes [start, start + length) of an open file, read as
+ * WebView2 asks for them, so the host never holds a copy of the file.
+ * WebView2 reads response content on a thread of its own: the stream
+ * aggregates the free-threaded marshaler so those reads reach it directly,
+ * and every read names its file offset under a lock. */
+class AssetFileStream final : public IStream {
+public:
+    /* Takes the file handle, which the stream closes. */
+    static ComPtr<IStream> create(HANDLE file, uint64_t start, uint64_t length) {
+        ComPtr<IStream> stream;
+        AssetFileStream *created = new AssetFileStream(file, start, length);
+        if (FAILED(CoCreateFreeThreadedMarshaler(static_cast<IStream *>(created), &created->marshaler_))) created->marshaler_ = nullptr;
+        stream.Attach(created);
+        return stream;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ISequentialStream) || IsEqualIID(riid, IID_IStream)) {
+            *object = static_cast<IStream *>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(riid, IID_IMarshal) && marshaler_) return marshaler_->QueryInterface(riid, object);
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refs_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG remaining = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (remaining == 0) delete this;
+        return remaining;
+    }
+
+    /* Fewer bytes than asked, with S_OK, at the end of the range (as an
+     * HGLOBAL stream answers at its end); the end comes early only when the
+     * file shrank after it was opened. */
+    HRESULT STDMETHODCALLTYPE Read(void *buffer, ULONG wanted, ULONG *read) override {
+        if (read) *read = 0;
+        if (!buffer && wanted > 0) return STG_E_INVALIDPOINTER;
+        std::lock_guard<std::mutex> lock(mutex_);
+        ULONG total = 0;
+        while (total < wanted && position_ < length_) {
+            const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(wanted - total, length_ - position_));
+            const uint64_t offset = start_ + position_;
+            OVERLAPPED at = {};
+            at.Offset = static_cast<DWORD>(offset);
+            at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+            DWORD got = 0;
+            if (!ReadFile(file_, static_cast<char *>(buffer) + total, chunk, &got, &at)) {
+                if (GetLastError() == ERROR_HANDLE_EOF) break;
+                if (read) *read = total;
+                return STG_E_READFAULT;
+            }
+            if (got == 0) break;
+            total += got;
+            position_ += got;
+        }
+        if (read) *read = total;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Write(const void *, ULONG, ULONG *written) override {
+        if (written) *written = 0;
+        return STG_E_ACCESSDENIED;
+    }
+    HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER *moved) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        int64_t base = 0;
+        if (origin == STREAM_SEEK_CUR) base = static_cast<int64_t>(position_);
+        else if (origin == STREAM_SEEK_END) base = static_cast<int64_t>(length_);
+        else if (origin != STREAM_SEEK_SET) return STG_E_INVALIDFUNCTION;
+        const int64_t target = base + move.QuadPart;
+        if (target < 0) return STG_E_INVALIDFUNCTION;
+        position_ = static_cast<uint64_t>(target);
+        if (moved) moved->QuadPart = position_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return STG_E_ACCESSDENIED; }
+    HRESULT STDMETHODCALLTYPE CopyTo(IStream *target, ULARGE_INTEGER count, ULARGE_INTEGER *read_total, ULARGE_INTEGER *written_total) override {
+        if (read_total) read_total->QuadPart = 0;
+        if (written_total) written_total->QuadPart = 0;
+        if (!target) return STG_E_INVALIDPOINTER;
+        char buffer[64 * 1024];
+        uint64_t left = count.QuadPart;
+        while (left > 0) {
+            ULONG got = 0;
+            HRESULT hr = Read(buffer, static_cast<ULONG>(std::min<uint64_t>(left, sizeof(buffer))), &got);
+            if (FAILED(hr)) return hr;
+            if (got == 0) break;
+            if (read_total) read_total->QuadPart += got;
+            ULONG put = 0;
+            hr = target->Write(buffer, got, &put);
+            if (written_total) written_total->QuadPart += put;
+            if (FAILED(hr)) return hr;
+            left -= got;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Revert() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+    HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return STG_E_INVALIDFUNCTION; }
+    HRESULT STDMETHODCALLTYPE Stat(STATSTG *stat, DWORD) override {
+        if (!stat) return STG_E_INVALIDPOINTER;
+        memset(stat, 0, sizeof(*stat));
+        stat->type = STGTY_STREAM;
+        stat->cbSize.QuadPart = length_;
+        stat->grfMode = STGM_READ;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Clone(IStream **clone) override {
+        if (clone) *clone = nullptr;
+        return E_NOTIMPL;
+    }
+
+private:
+    AssetFileStream(HANDLE file, uint64_t start, uint64_t length) : file_(file), start_(start), length_(length) {}
+    ~AssetFileStream() {
+        if (marshaler_) marshaler_->Release();
+        CloseHandle(file_);
+    }
+
+    std::atomic<ULONG> refs_{1};
+    IUnknown *marshaler_ = nullptr;
+    std::mutex mutex_;
+    HANDLE file_;
+    uint64_t start_;
+    uint64_t length_;
+    uint64_t position_ = 0;
+};
+
+/* What an asset request asks beyond its URL: HEAD, Range and If-Range. */
+struct AssetRequest {
+    bool head = false;
+    std::string range;
+    bool has_if_range = false;
+};
+
+static AssetRequest assetRequest(ICoreWebView2WebResourceRequest *request) {
+    AssetRequest out;
+    if (!request) return out;
+    LPWSTR method = nullptr;
+    if (SUCCEEDED(request->get_Method(&method)) && method) {
+        out.head = wcscmp(method, L"HEAD") == 0;
+        CoTaskMemFree(method);
+    }
+    ComPtr<ICoreWebView2HttpRequestHeaders> headers;
+    if (FAILED(request->get_Headers(&headers)) || !headers) return out;
+    BOOL contains = FALSE;
+    if (SUCCEEDED(headers->Contains(L"Range", &contains)) && contains) {
+        LPWSTR value = nullptr;
+        if (SUCCEEDED(headers->GetHeader(L"Range", &value)) && value) {
+            out.range = narrow(value);
+            CoTaskMemFree(value);
+        }
+    }
+    contains = FALSE;
+    out.has_if_range = SUCCEEDED(headers->Contains(L"If-Range", &contains)) && contains;
+    return out;
+}
+
+/* WebView2 reads a response's stream to its end before the page sees any
+ * of it: a 600 MB body was read whole, about 5 s, before its headers
+ * reached the page. An open-ended range, which is how Chromium's media
+ * loader asks (bytes=a-), therefore gets at most this much per answer;
+ * the loader asks again from where the answer ended. */
+constexpr uint64_t kAssetOpenRangeLimit = 4ull << 20;
+
+/* The asset a request names, or the entry for an unknown route when the
+ * view falls back to it: the whole file, one range of it (206), or 416
+ * for a range past its end (src/platform/asset_range.h). The body streams
+ * from the file. */
+static ComPtr<ICoreWebView2WebResourceResponse> assetWebResourceResponse(ICoreWebView2Environment *environment, const ChildWebView &webview, const std::string &uri, ICoreWebView2WebResourceRequest *request) {
     if (!isInternalAssetUrl(webview, uri)) return {};
 
     std::string relative;
@@ -7112,12 +7266,34 @@ static ComPtr<ICoreWebView2WebResourceResponse> assetWebResourceResponse(ICoreWe
         path = assetFilePath(webview, served_relative);
     }
 
-    std::string bytes;
-    if (!readFileBytes(path, &bytes)) {
+    /* The handle lives as long as WebView2 holds the stream, so it shares
+     * writes and deletes as an open file does on macOS and Linux: a build
+     * that rewrites the asset meanwhile is not refused. */
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LARGE_INTEGER size = {};
+    if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &size) || size.QuadPart < 0) {
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
         return textWebResourceResponse(environment, 404, L"Not Found", "Asset not found");
     }
 
-    return webResourceResponse(environment, 200, L"OK", mimeTypeForPath(served_relative), bytes);
+    const AssetRequest asked = assetRequest(request);
+    const native_sdk_asset_range_t range = native_sdk_asset_range_resolve(asked.range.data(), asked.range.size(), asked.has_if_range ? 1 : 0, static_cast<uint64_t>(size.QuadPart), kAssetOpenRangeLimit);
+    const char *type = range.status == 416 ? "text/plain" : native_sdk_asset_mime_type(served_relative.data(), served_relative.size());
+    std::wstring headers = L"Content-Type: " + widen(type) + L"\r\nAccept-Ranges: bytes\r\nContent-Length: " + std::to_wstring(range.length) + L"\r\n";
+    char content_range[NATIVE_SDK_ASSET_CONTENT_RANGE_MAX];
+    if (native_sdk_asset_content_range(range, content_range) > 0) headers += L"Content-Range: " + widen(content_range) + L"\r\n";
+
+    ComPtr<IStream> stream;
+    if (asked.head || range.length == 0) {
+        CloseHandle(file);
+        stream = streamFromBytes(std::string());
+    } else {
+        stream = AssetFileStream::create(file, range.start, range.length);
+    }
+    ComPtr<ICoreWebView2WebResourceResponse> response;
+    if (!environment || !stream) return response;
+    environment->CreateWebResourceResponse(stream.Get(), range.status, widen(native_sdk_asset_range_reason(range)).c_str(), headers.c_str(), &response);
+    return response;
 }
 
 /* Navigate to the view's declared content. Returns WebView2's result, or
@@ -7669,7 +7845,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 CoTaskMemFree(uri_bytes);
                                 std::string uri = narrow(uri_wide);
                                 if (!isInternalAssetUrl(found->second, uri)) return S_OK;
-                                ComPtr<ICoreWebView2WebResourceResponse> response = assetWebResourceResponse(environment_ref.Get(), found->second, uri);
+                                ComPtr<ICoreWebView2WebResourceResponse> response = assetWebResourceResponse(environment_ref.Get(), found->second, uri, request.Get());
                                 if (response) args->put_Response(response.Get());
                                 return S_OK;
                             }).Get(), &asset_token);

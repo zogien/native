@@ -117,6 +117,51 @@ For packaged builds that always use local assets:
 return native_sdk.frontend.productionSource(.{ .dist = "dist", .entry = "index.html" });
 ```
 
+## How bundled assets are served
+
+An assets source needs no server process: the host answers the WebView's requests itself. WKWebView and WebKitGTK load the assets through a `zero://` scheme handler, WebView2 through request interception on `https://native-sdk-app.localhost`, and the macOS Chromium engine from `file://` URLs of the asset folder. A path cannot leave the asset root, and with `spa_fallback` an unknown path gets the entry page.
+
+The `Content-Type` follows the file extension for `html`/`htm`, `js`/`mjs`, `css`, `json`, `svg`, `png`, `jpg`/`jpeg`, `gif`, `webp`, `woff`, `woff2`, `ttf`, `otf` and `wasm` files. Any other file is `application/octet-stream`, audio and video included: WebView2 and WKWebView read media formats from the bytes.
+
+The system engines answer `Range` requests for a single range, so `<audio>` and `<video>` elements can seek in bundled media and `fetch()` can read part of a file:
+
+<table>
+  <thead>
+    <tr>
+      <th>Request</th>
+      <th>Answer</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>No <code>Range</code></td>
+      <td><code>200</code> with the whole file</td>
+    </tr>
+    <tr>
+      <td><code>bytes=a-b</code>, <code>bytes=a-</code> or <code>bytes=-n</code></td>
+      <td><code>206</code> with that range and <code>Content-Range: bytes a-b/size</code>; an end past the file is cut to the file</td>
+    </tr>
+    <tr>
+      <td>A range that starts at or past the end of the file (<code>bytes=0-</code> of an empty file included), or <code>bytes=-0</code></td>
+      <td><code>416</code> with <code>Content-Range: bytes */size</code></td>
+    </tr>
+    <tr>
+      <td>Two or more ranges</td>
+      <td><code>200</code> with the whole file, or <code>416</code> when none of them can be served</td>
+    </tr>
+    <tr>
+      <td>Another unit, a malformed range, or an <code>If-Range</code> header</td>
+      <td>The <code>Range</code> header is ignored: <code>200</code> with the whole file</td>
+    </tr>
+  </tbody>
+</table>
+
+Every `200`, `206` and `416` answer carries `Accept-Ranges: bytes` and `Content-Length`, and a `HEAD` request gets the same status and headers without a body. Several ranges get the whole file rather than a multipart body; media engines ask for one range at a time. The host reads the body from the file in pieces and never holds a whole file in memory; how far ahead of the page an engine buffers is up to the engine. WebView2 reads each answer completely before the page sees any of it, so on Windows an open-ended range (`bytes=a-`, which is how Chromium's media loader asks) gets at most 4 MiB, and the loader asks again from where that answer ended. A bounded range is always answered in full.
+
+The macOS Chromium engine reads assets from `file://` URLs, where Chromium's own file loader serves a single range; `file://` responses have no HTTP status or headers.
+
+On Linux, current WebKitGTK releases (2.52 and earlier) play no `<audio>` or `<video>` from a custom scheme at all, so bundled media does not play in the system engine there yet; `fetch()` of the same files works. WebKit has fixed this upstream ([WebKit bug 146351](https://bugs.webkit.org/show_bug.cgi?id=146351)): with that fix, media loads go through the same scheme handler and its range answers.
+
 ## NATIVE_SDK_FRONTEND_ASSETS
 
 `NATIVE_SDK_FRONTEND_ASSETS` is an app-defined convention (not read by the `frontend` module). Examples use it to signal that pre-built assets should be loaded via `productionSource` instead of the default dev/prod branching.

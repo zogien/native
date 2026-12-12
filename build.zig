@@ -396,6 +396,30 @@ pub fn build(b: *std.Build) void {
             engine_version_run.expectExitCode(0);
             engine_version_step.dependOn(&engine_version_run.step);
         }
+
+        // App assets with Range requests against the same production host
+        // and a real WebKitGTK view (see
+        // src/platform/linux/webview_asset_range_test.c): 206 slices, 416
+        // past the end, 200 for none or several ranges, HEAD, and an
+        // <audio> seek near the end of a WAV (skipped on WebKitGTK 2.52 and
+        // older, which play no media from custom schemes). It needs the
+        // WebKitGTK 6.0 development package, a display, a session bus and
+        // a WebKit sandbox that can start, so it is its own step, run by
+        // hand:
+        // GDK_BACKEND=x11 xvfb-run -a dbus-run-session -- zig build test-linux-webview-asset-range
+        const asset_range_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+        asset_range_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/webview_asset_range_test.c") });
+        asset_range_mod.linkSystemLibrary("gtk4", .{});
+        asset_range_mod.linkSystemLibrary("webkitgtk-6.0", .{});
+        asset_range_mod.linkSystemLibrary("dl", .{});
+        asset_range_mod.linkSystemLibrary("m", .{});
+        const asset_range_linux_test = b.addExecutable(.{ .name = "linux-webview-asset-range-test", .root_module = asset_range_mod });
+        const asset_range_linux_run = b.addRunArtifact(asset_range_linux_test);
+        asset_range_linux_run.expectExitCode(0);
+        // The outcome depends on the display and the WebKit install,
+        // which are no cache inputs: always run it.
+        asset_range_linux_run.has_side_effects = true;
+        b.step("test-linux-webview-asset-range", "Verify the GTK host's Range answers for app assets (needs WebKitGTK, a display and a session bus)").dependOn(&asset_range_linux_run.step);
     }
     const spectrum_bins_test_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc", "-cflags", "-std=c11", "-Wall", "-Wextra", "-Werror", "--" });
     spectrum_bins_test_run.addFileArg(b.path("src/platform/macos/spectrum_bins_test.c"));
@@ -403,6 +427,14 @@ pub fn build(b: *std.Build) void {
     spectrum_bins_test_run.expectExitCode(0);
     const spectrum_bins_test_step = b.step("test-spectrum-bins", "Run audio spectrum bin range tests");
     spectrum_bins_test_step.dependOn(&spectrum_bins_test_run.step);
+    // The status, byte range and content type every WebView host answers
+    // an app asset request with (src/platform/asset_range.h).
+    const asset_range_test_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc", "-cflags", "-std=c11", "-Wall", "-Wextra", "-Werror", "--" });
+    asset_range_test_run.addFileArg(b.path("src/platform/asset_range_test.c"));
+    asset_range_test_run.addFileInput(b.path("src/platform/asset_range.h"));
+    asset_range_test_run.expectExitCode(0);
+    const asset_range_test_step = b.step("test-asset-range", "Run WebView asset Range and content type tests");
+    asset_range_test_step.dependOn(&asset_range_test_run.step);
 
     const desktop_mod = module(b, target, optimize, "src/root.zig");
     desktop_mod.addImport("geometry", geometry_mod);
@@ -918,6 +950,15 @@ pub fn build(b: *std.Build) void {
         b.step("test-windows-webview-engine-version", "Verify the WebView2 version the Windows host reports, before and after the engine starts").dependOn(&engine_version_run.step);
         test_step.dependOn(&engine_version_run.step);
 
+        // App assets with Range requests: 206 slices, 416 past the end,
+        // 200 for none or several ranges, HEAD, and an <audio> seek that
+        // asks for a range from the middle of the file (see
+        // src/platform/windows/webview_asset_range_test.cpp).
+        const asset_range_test = windowsHostHarness(b, "windows-webview-asset-range-test", "src/platform/windows/webview_asset_range_test.cpp", loop_target, optimize);
+        const asset_range_run = windowsHostHarnessRun(b, asset_range_test, loop_target);
+        b.step("test-windows-webview-asset-range", "Verify the Windows host's Range answers for app assets").dependOn(&asset_range_run.step);
+        test_step.dependOn(&asset_range_run.step);
+
         // Session end (logoff, shutdown, Restart Manager) against the same
         // production host, sent from a second process the way Windows
         // sends it (see src/platform/windows/session_end_test.cpp).
@@ -960,7 +1001,7 @@ pub fn build(b: *std.Build) void {
         // layout. A second build carries the resources every app build
         // embeds (addWindowsResources, from a PNG source so the icon
         // pipeline runs): it checks the embedded icon group and version
-        // information, that a missing, empty or unreadable icon_path
+        // information (the publisher as CompanyName included), that a missing, empty or unreadable icon_path
         // falls back to the embedded icon for windows and the tray, and
         // that a readable icon_path (a PNG unlike the embedded one) wins
         // over it.
@@ -971,9 +1012,10 @@ pub fn build(b: *std.Build) void {
         app_build.addWindowsResources(b, b, icon_resource_test, .{
             .icon = b.path("assets/icon.png"),
             .exe_name = "windows-window-icon-resource-test",
-            // Must match kProductName and kVersion in the harness.
+            // Must match kProductName, kVersion and kCompanyName in the harness.
             .product_name = "图标测试 \"Icon\" Test",
             .version = "1.2.3-test.4",
+            .company_name = "图标测试公司 \"Co\" \\ Ltd.",
         });
         const icon_step = b.step("test-windows-window-icon", "Verify the Windows host gives every window and the tray the app icon: icon_path, else the exe's embedded icon");
         const icon_resource_cases = [_]struct { path: []const u8, exists: bool, expect: []const u8 = "embedded" }{
@@ -1112,6 +1154,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&gtk_pixels_test_run.step);
     test_step.dependOn(&external_url_policy_test_run.step);
     test_step.dependOn(&spectrum_bins_test_run.step);
+    test_step.dependOn(&asset_range_test_run.step);
     if (b.graph.host.result.os.tag == .macos) {
         const update_install = b.addSystemCommand(&.{"bash"});
         update_install.addFileArg(b.path("tests/macos-update/run.sh"));
@@ -1127,6 +1170,7 @@ pub fn build(b: *std.Build) void {
             .{ .file = "webview_external_links_test.m", .step = "test-macos-webview-external-links", .description = "Verify which URLs system WebViews hand to the system as external links" },
             .{ .file = "webview_engine_version_test.m", .step = "test-macos-webview-engine-version", .description = "Verify the WebView engine version formats and the WebKit version the AppKit host reports" },
             .{ .file = "webview_inspection_test.m", .step = "test-macos-webview-inspection", .description = "Verify inspection capability for primary, lazy, secondary and child WebViews" },
+            .{ .file = "webview_asset_range_test.m", .step = "test-macos-webview-asset-range", .description = "Exercise Range requests for app assets in system WebViews" },
             .{ .file = "text_keyboard_test.m", .step = "test-macos-text-keyboard", .description = "Verify native Enter modifiers survive AppKit text interpretation" },
         }) |probe| {
             const probe_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc" });
@@ -1146,6 +1190,7 @@ pub fn build(b: *std.Build) void {
             probe_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
             probe_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
             probe_run.addFileInput(b.path("src/platform/external_url_policy.h"));
+            probe_run.addFileInput(b.path("src/platform/asset_range.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_path.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
             probe_run.addFileInput(b.path("src/platform/macos/user_notifications.h"));
@@ -2629,7 +2674,7 @@ pub fn build(b: *std.Build) void {
         .{ .path = "src/platform/windows/webview2_host.cpp", .pattern = "constexpr const char *kAssetVirtualOrigin = \"https://native-sdk-app.localhost\";" },
         .{ .path = "src/platform/windows/webview2_host.cpp", .pattern = "return virtualAssetEntryUrl(webview.asset_entry);" },
         .{ .path = "src/platform/windows/webview2_host.cpp", .pattern = "AddWebResourceRequestedFilter(L\"https://native-sdk-app.localhost/*\"" },
-        .{ .path = "src/platform/windows/webview2_host.cpp", .pattern = "assetWebResourceResponse(environment_ref.Get(), found->second, uri)" },
+        .{ .path = "src/platform/windows/webview2_host.cpp", .pattern = "assetWebResourceResponse(environment_ref.Get(), found->second, uri, request.Get())" },
         .{ .path = "src/platform/windows/webview2_host.cpp", .pattern = "bridgeOriginForWebViewUrl(source_webview->second, source_url)" },
         .{ .path = "src/platform/windows/webview2_host.cpp", .pattern = "webview.spa_fallback = spa_fallback != 0;" },
     });

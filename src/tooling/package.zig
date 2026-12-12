@@ -325,10 +325,17 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
                 return err;
             },
         };
+        // The executables, the install configuration and the installer all
+        // carry the publisher; refuse a malformed one here, by name.
+        if (options.metadata.publisher) |publisher| manifest_tool.validatePublisher(publisher) catch |err| {
+            std.debug.print("error: {s}\n", .{manifest_tool.publisher_message});
+            return err;
+        };
     }
     if (options.target == .windows and (options.installer or options.update_archive)) {
         try checkInstallerSettings(allocator, io, options);
     }
+    if (missingPublisherWarning(options)) |warning| std.debug.print("{s}", .{warning});
     const makensis: ?[]const u8 = if (options.target == .windows and options.installer)
         try windows_nsis.find(allocator, io, .{ .explicit = options.makensis_path, .env_map = options.env_map })
     else
@@ -388,6 +395,15 @@ pub fn createPackage(allocator: std.mem.Allocator, io: std.Io, options: PackageO
     }
     stats.signing_skipped = options.no_sign and options.target != .android;
     return stats;
+}
+
+/// The warning a Windows installer build prints when the manifest names no
+/// publisher: the Settings > Apps entry the installer writes would show
+/// none. Only the installer writes that entry, so a plain artifact or an
+/// update archive alone does not warn.
+fn missingPublisherWarning(options: PackageOptions) ?[]const u8 {
+    if (options.target != .windows or !options.installer or options.metadata.publisher != null) return null;
+    return manifest_tool.missing_publisher_warning;
 }
 
 /// The manifest's `installer` object: its values, and for an installer
@@ -4791,6 +4807,34 @@ test "the Windows installer needs makensis and says how to install it, before ar
         .installer = true,
     }));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, output, .{}));
+}
+
+test "a Windows package refuses a malformed publisher, and only the installer warns about a missing one" {
+    const metadata: manifest_tool.Metadata = .{ .id = "dev.example.publisher", .name = "publisher-demo", .version = "1.0.0" };
+    const output = ".zig-cache/test-package-publisher";
+    var bad = metadata;
+    bad.publisher = "two\nlines";
+    try std.testing.expectError(error.InvalidPublisher, createPackage(std.testing.allocator, std.testing.io, .{
+        .metadata = bad,
+        .target = .windows,
+        .output_path = output,
+    }));
+    bad.publisher = "";
+    try std.testing.expectError(error.InvalidPublisher, createPackage(std.testing.allocator, std.testing.io, .{
+        .metadata = bad,
+        .target = .windows,
+        .output_path = output,
+        .installer = true,
+    }));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, output, .{}));
+
+    try std.testing.expectEqualStrings(manifest_tool.missing_publisher_warning, missingPublisherWarning(.{ .metadata = metadata, .target = .windows, .output_path = output, .installer = true }).?);
+    try std.testing.expect(missingPublisherWarning(.{ .metadata = metadata, .target = .windows, .output_path = output, .update_archive = true }) == null);
+    try std.testing.expect(missingPublisherWarning(.{ .metadata = metadata, .target = .windows, .output_path = output }) == null);
+    try std.testing.expect(missingPublisherWarning(.{ .metadata = metadata, .target = .linux, .output_path = output, .installer = true }) == null);
+    var named = metadata;
+    named.publisher = "Acme";
+    try std.testing.expect(missingPublisherWarning(.{ .metadata = named, .target = .windows, .output_path = output, .installer = true }) == null);
 }
 
 test "a Windows package builds the installer and the update archive from one image (skipped without makensis)" {

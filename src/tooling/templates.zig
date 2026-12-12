@@ -1647,7 +1647,8 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\/// src/tooling/windows_resources.zig writes them). Explorer, the
         \\/// taskbar, file properties and Task Manager read them from the .exe,
         \\/// and the Windows host gives windows and the tray the embedded icon
-        \\/// when the app's icon_path cannot be loaded. The icon is the
+        \\/// when the app's icon_path cannot be loaded. The manifest's publisher,
+        \\/// when it names one, is the CompanyName. The icon is the
         \\/// manifest's first .ico, else its first PNG/SVG source, else the
         \\/// SDK's default icon; an entry whose file is missing is skipped. An
         \\/// icon that cannot be used warns and embeds the SDK's default icon;
@@ -1665,6 +1666,9 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    run.addFileArg(windowsIconSource(b, native_sdk_path, config.icons));
         \\    run.addFileArg(nativeSdkPath(b, native_sdk_path, "assets/icon.ico"));
         \\    run.addArgs(&.{ app_exe_name, config.display_name, config.version });
+        \\    if (config.publisher) |publisher| {
+        \\        if (publisher.len > 0) run.addArg(publisher);
+        \\    }
         \\    exe.root_module.addWin32ResourceFile(.{ .file = out.path(b, "app.rc") });
         \\}
         \\
@@ -2146,6 +2150,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    /// icon (see addWindowsResources).
         \\    display_name: []const u8 = "This app",
         \\    version: []const u8 = "0.0.0",
+        \\    publisher: ?[]const u8 = null,
         \\    icons: []const []const u8 = &.{},
         \\};
         \\
@@ -2156,6 +2161,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    name: []const u8 = "This app",
         \\    display_name: ?[]const u8 = null,
         \\    version: []const u8 = "0.0.0",
+        \\    publisher: ?[]const u8 = null,
         \\    icons: []const []const u8 = &.{},
         \\    webview: struct {
         \\        permissions: struct {
@@ -2220,6 +2226,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\        .updates_enabled = raw.updates != null,
         \\        .display_name = raw.display_name orelse raw.name,
         \\        .version = raw.version,
+        \\        .publisher = raw.publisher,
         \\        .icons = raw.icons,
         \\    };
         \\    config.web_declaration = blk: {
@@ -4373,13 +4380,19 @@ test "frontend build.zig gives its Windows exes the SDK manifest, the app icon a
     try std.testing.expect(std.mem.indexOf(u8, build_zig, "if (target.result.os.tag == .windows) addWindowsResources(b, built, native_sdk_path, app_config);") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig, "exe.root_module.addWin32ResourceFile(.{ .file = out.path(b, \"app.rc\") });") != null);
     // The tool's arguments, in its order: the icon, the default icon it
-    // falls back to, then the names and the version.
+    // falls back to, then the names and the version, and the publisher as
+    // the CompanyName only when the manifest names one.
     try std.testing.expect(std.mem.indexOf(u8, build_zig,
         \\    run.addFileArg(windowsIconSource(b, native_sdk_path, config.icons));
         \\    run.addFileArg(nativeSdkPath(b, native_sdk_path, "assets/icon.ico"));
         \\    run.addArgs(&.{ app_exe_name, config.display_name, config.version });
+        \\    if (config.publisher) |publisher| {
+        \\        if (publisher.len > 0) run.addArg(publisher);
+        \\    }
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig, ".version = raw.version,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, ".publisher = raw.publisher,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig, "    publisher: ?[]const u8 = null,\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig, ".icons = raw.icons,") != null);
     // Every SDK file the generated graph names exists in the SDK tree.
     for ([_][]const u8{

@@ -127,6 +127,10 @@ jobs:
       # as the AppKit host reports it, and window.zero.platform.webEngine.
       - run: zig build test-macos-webview-engine-version
       - run: zig build test-external-url-policy
+      # App assets with Range requests through the zero:// scheme handler:
+      # 206 slices, 416 past the end, HEAD, and an <audio> seek that asks
+      # AVFoundation's loader for a range from the middle of the file.
+      - run: zig build test-macos-webview-asset-range
       - run: zig build test-macos-open-path
       - name: Hand off a second launch to its owning core
         run: python3 tests/single-instance/probe.py
@@ -307,6 +311,10 @@ jobs:
       # environment's BrowserVersionString.
       - run: zig build test-windows-webview-engine-version
       - run: zig build test-external-url-policy
+      # App assets with Range requests in the same host: 206 slices, 416
+      # past the end, HEAD, open-ended ranges answered 4 MiB at a time, and
+      # <audio> seeks and playback that chain those answers.
+      - run: zig build test-windows-webview-asset-range
       # Session end against the same host, sent from a second process:
       # logoff and Restart Manager reach a tray-hidden window, run the
       # stop hook once, and unwind a dialog the app has open first.

@@ -13,7 +13,12 @@
 //! the build.zig `native init --frontend` writes, which builds a frontend
 //! app's executable itself.
 //!
-//!   windows-resources <out-dir> <icon> <fallback-ico> <exe-name> <product-name> <version>
+//!   windows-resources <out-dir> <icon> <fallback-ico> <exe-name> <product-name> <version> [<company-name>]
+//!
+//! <company-name> is the manifest's `publisher`, the CompanyName the
+//! file's properties show (Electron takes it from package.json's author,
+//! Tauri from bundle.publisher). The build graph leaves it out when the
+//! manifest names no publisher, and the script then carries none.
 //!
 //! <icon> is a prebuilt .ico, copied untouched, or a square PNG/SVG
 //! source rendered through the app-icon pipeline `native package` uses for
@@ -74,6 +79,8 @@ pub const Script = struct {
     exe_name: []const u8,
     product_name: []const u8,
     version: []const u8,
+    /// CompanyName, or null to write none.
+    company_name: ?[]const u8 = null,
 };
 
 /// The icon file the script names, written beside it. The resource
@@ -116,7 +123,8 @@ pub fn renderScript(gpa: std.mem.Allocator, script: Script) ![]u8 {
         \\        BEGIN
         \\
     , .{ numbers_rc, numbers_rc });
-    const values = [_]struct { key: []const u8, value: []const u8, exe_suffix: bool = false }{
+    const values = [_]struct { key: []const u8, value: ?[]const u8, exe_suffix: bool = false }{
+        .{ .key = "CompanyName", .value = script.company_name },
         .{ .key = "FileDescription", .value = script.product_name },
         .{ .key = "FileVersion", .value = script.version },
         .{ .key = "InternalName", .value = script.exe_name },
@@ -125,8 +133,9 @@ pub fn renderScript(gpa: std.mem.Allocator, script: Script) ![]u8 {
         .{ .key = "ProductVersion", .value = script.version },
     };
     for (values) |entry| {
+        const value = entry.value orelse continue;
         try out.print(gpa, "            VALUE \"{s}\", L\"", .{entry.key});
-        try appendRcString(&out, gpa, entry.value);
+        try appendRcString(&out, gpa, value);
         if (entry.exe_suffix) try out.appendSlice(gpa, ".exe");
         try out.appendSlice(gpa, "\"\n");
     }
@@ -188,7 +197,7 @@ fn iconBytes(gpa: std.mem.Allocator, io: std.Io, icon_path: []const u8, message_
 }
 
 fn usage() noreturn {
-    std.debug.print("usage: windows-resources <out-dir> <icon> <fallback-ico> <exe-name> <product-name> <version>\n", .{});
+    std.debug.print("usage: windows-resources <out-dir> <icon> <fallback-ico> <exe-name> <product-name> <version> [<company-name>]\n", .{});
     std.process.exit(2);
 }
 
@@ -200,7 +209,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = arena_state.allocator();
 
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 7) usage();
+    if (args.len != 7 and args.len != 8) usage();
     const out_path = args[1];
 
     const cwd = std.Io.Dir.cwd();
@@ -229,6 +238,7 @@ pub fn main(init: std.process.Init) !void {
         .exe_name = args[4],
         .product_name = args[5],
         .version = args[6],
+        .company_name = if (args.len == 8) args[7] else null,
     });
     defer gpa.free(script);
     try out_dir.writeFile(io, .{ .sub_path = script_file_name, .data = script });
@@ -261,6 +271,24 @@ test "the script names the icon and writes every version string" {
     try std.testing.expect(std.mem.indexOf(u8, script, "VALUE \"OriginalFilename\", L\"notes.exe\"\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "VALUE \"ProductName\", L\"Notes\"\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "VALUE \"Translation\", 0x409, 1200\n") != null);
+    // No publisher, no CompanyName.
+    try std.testing.expect(std.mem.indexOf(u8, script, "CompanyName") == null);
+}
+
+test "the publisher is the CompanyName, non-ASCII text and quotes intact" {
+    const gpa = std.testing.allocator;
+    const script = try renderScript(gpa, .{
+        .exe_name = "notes",
+        .product_name = "Notes",
+        .version = "1.0.0",
+        .company_name = "示例软件 \"Beta\" \\ Co.",
+    });
+    defer gpa.free(script);
+    try std.testing.expect(std.mem.indexOf(u8, script, "VALUE \"CompanyName\", L\"示例软件 \"\"Beta\"\" \\\\ Co.\"\n") != null);
+    // Inside the US English string table, before the other names.
+    const table = std.mem.indexOf(u8, script, "BLOCK \"040904b0\"").?;
+    const company = std.mem.indexOf(u8, script, "CompanyName").?;
+    try std.testing.expect(table < company and company < std.mem.indexOf(u8, script, "FileDescription").?);
 }
 
 test "names keep non-ASCII text and escape the literal's own syntax" {

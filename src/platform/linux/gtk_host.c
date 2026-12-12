@@ -2,6 +2,7 @@
 #include "alert_text.h"
 #include "../dialog_buttons.h"
 #include "../external_url_policy.h"
+#include "../asset_range.h"
 #include "gtk_pixels.h"
 
 #include <gtk/gtk.h>
@@ -2397,27 +2398,6 @@ static const char *native_sdk_bridge_script(void) {
         "})();";
 }
 
-static const char *native_sdk_mime_for_ext(const char *path) {
-    const char *dot = strrchr(path, '.');
-    if (!dot) return "application/octet-stream";
-    dot++;
-    if (strcmp(dot, "html") == 0 || strcmp(dot, "htm") == 0) return "text/html";
-    if (strcmp(dot, "js") == 0 || strcmp(dot, "mjs") == 0) return "text/javascript";
-    if (strcmp(dot, "css") == 0) return "text/css";
-    if (strcmp(dot, "json") == 0) return "application/json";
-    if (strcmp(dot, "svg") == 0) return "image/svg+xml";
-    if (strcmp(dot, "png") == 0) return "image/png";
-    if (strcmp(dot, "jpg") == 0 || strcmp(dot, "jpeg") == 0) return "image/jpeg";
-    if (strcmp(dot, "gif") == 0) return "image/gif";
-    if (strcmp(dot, "webp") == 0) return "image/webp";
-    if (strcmp(dot, "woff") == 0) return "font/woff";
-    if (strcmp(dot, "woff2") == 0) return "font/woff2";
-    if (strcmp(dot, "ttf") == 0) return "font/ttf";
-    if (strcmp(dot, "otf") == 0) return "font/otf";
-    if (strcmp(dot, "wasm") == 0) return "application/wasm";
-    return "application/octet-stream";
-}
-
 static native_sdk_gtk_window_t *native_sdk_window_for_asset_uri(native_sdk_gtk_host_t *host, const char *uri, WebKitWebView *request_web_view, int request_web_view_supported) {
     char *origin = native_sdk_origin_for_uri(uri);
     if (!origin) return NULL;
@@ -2480,6 +2460,61 @@ static void native_sdk_fail_scheme_request(WebKitURISchemeRequest *request, GQua
     g_error_free(error);
 }
 
+/* A GInputStream over the next `remaining` bytes of a file stream. WebKit
+ * reads a scheme response's stream until it ends, whatever length the
+ * response declares, so a range has to end the stream. It reads 8 KiB at
+ * a time, and GInputStream runs those reads on a worker thread, so the
+ * host never holds a whole file and never reads one on the main thread;
+ * WebKit buffers what the page has not read yet. */
+typedef struct {
+    GInputStream parent_instance;
+    GInputStream *file;
+    guint64 remaining;
+} NativeSdkAssetRangeStream;
+
+typedef struct {
+    GInputStreamClass parent_class;
+} NativeSdkAssetRangeStreamClass;
+
+GType native_sdk_asset_range_stream_get_type(void);
+G_DEFINE_TYPE(NativeSdkAssetRangeStream, native_sdk_asset_range_stream, G_TYPE_INPUT_STREAM)
+
+static gssize native_sdk_asset_range_stream_read(GInputStream *stream, void *buffer, gsize count, GCancellable *cancellable, GError **error) {
+    NativeSdkAssetRangeStream *self = (NativeSdkAssetRangeStream *)stream;
+    if (self->remaining == 0) return 0;
+    if (count > self->remaining) count = (gsize)self->remaining;
+    const gssize read = g_input_stream_read(self->file, buffer, count, cancellable, error);
+    if (read > 0) self->remaining -= (guint64)read;
+    return read;
+}
+
+static gboolean native_sdk_asset_range_stream_close(GInputStream *stream, GCancellable *cancellable, GError **error) {
+    return g_input_stream_close(((NativeSdkAssetRangeStream *)stream)->file, cancellable, error);
+}
+
+static void native_sdk_asset_range_stream_finalize(GObject *object) {
+    g_clear_object(&((NativeSdkAssetRangeStream *)object)->file);
+    G_OBJECT_CLASS(native_sdk_asset_range_stream_parent_class)->finalize(object);
+}
+
+static void native_sdk_asset_range_stream_class_init(NativeSdkAssetRangeStreamClass *klass) {
+    G_OBJECT_CLASS(klass)->finalize = native_sdk_asset_range_stream_finalize;
+    G_INPUT_STREAM_CLASS(klass)->read_fn = native_sdk_asset_range_stream_read;
+    G_INPUT_STREAM_CLASS(klass)->close_fn = native_sdk_asset_range_stream_close;
+}
+
+static void native_sdk_asset_range_stream_init(NativeSdkAssetRangeStream *self) {
+    (void)self;
+}
+
+/* Takes `file`, positioned at the range's first byte. */
+static GInputStream *native_sdk_asset_range_stream_new(GInputStream *file, guint64 length) {
+    NativeSdkAssetRangeStream *stream = g_object_new(native_sdk_asset_range_stream_get_type(), NULL);
+    stream->file = file;
+    stream->remaining = length;
+    return G_INPUT_STREAM(stream);
+}
+
 static void native_sdk_asset_scheme_request(WebKitURISchemeRequest *request, gpointer data) {
     native_sdk_gtk_host_t *host = data;
     const char *uri = webkit_uri_scheme_request_get_uri(request);
@@ -2505,20 +2540,64 @@ static void native_sdk_asset_scheme_request(WebKitURISchemeRequest *request, gpo
         }
     }
 
-    gchar *contents = NULL;
-    gsize length = 0;
+    /* The whole file, one range of it (206), or 416 for a range past its
+     * end (src/platform/asset_range.h), streamed from the file. */
     GError *read_error = NULL;
-    if (!g_file_get_contents(path, &contents, &length, &read_error)) {
+    GFile *file = g_file_new_for_path(path);
+    GFileInputStream *input = g_file_read(file, NULL, &read_error);
+    g_object_unref(file);
+    GFileInfo *info = input ? g_file_input_stream_query_info(input, G_FILE_ATTRIBUTE_STANDARD_SIZE, NULL, &read_error) : NULL;
+    if (!info) {
+        if (input) g_object_unref(input);
         webkit_uri_scheme_request_finish_error(request, read_error);
         g_error_free(read_error);
         g_free(path);
         g_free(relative);
         return;
     }
+    const goffset size = g_file_info_get_size(info);
+    g_object_unref(info);
 
-    GInputStream *stream = g_memory_input_stream_new_from_data(contents, (gssize)length, g_free);
-    webkit_uri_scheme_request_finish(request, stream, (gint64)length, native_sdk_mime_for_ext(path));
-    g_object_unref(stream);
+    SoupMessageHeaders *request_headers = webkit_uri_scheme_request_get_http_headers(request);
+    const char *range_header = request_headers ? soup_message_headers_get_one(request_headers, "Range") : NULL;
+    const int has_if_range = request_headers && soup_message_headers_get_one(request_headers, "If-Range") != NULL;
+    const char *method = webkit_uri_scheme_request_get_http_method(request);
+    const int head = method && strcmp(method, "HEAD") == 0;
+    const native_sdk_asset_range_t range = native_sdk_asset_range_resolve(range_header, range_header ? strlen(range_header) : 0, has_if_range, size > 0 ? (uint64_t)size : 0, 0);
+
+    GInputStream *body = NULL;
+    if (!head && range.length > 0 && (range.start == 0 || g_seekable_seek(G_SEEKABLE(input), (goffset)range.start, G_SEEK_SET, NULL, &read_error))) {
+        body = native_sdk_asset_range_stream_new(G_INPUT_STREAM(input), range.length);
+        input = NULL;
+    } else if (read_error) {
+        g_object_unref(input);
+        webkit_uri_scheme_request_finish_error(request, read_error);
+        g_error_free(read_error);
+        g_free(path);
+        g_free(relative);
+        return;
+    } else {
+        g_object_unref(input);
+        input = NULL;
+        body = g_memory_input_stream_new();
+    }
+
+    WebKitURISchemeResponse *response = webkit_uri_scheme_response_new(body, (gint64)range.length);
+    webkit_uri_scheme_response_set_status(response, (guint)range.status, NULL);
+    const char *type = range.status == 416 ? "text/plain" : native_sdk_asset_mime_type(path, strlen(path));
+    webkit_uri_scheme_response_set_content_type(response, type);
+    /* The response's type alone is not a header the page can read. */
+    SoupMessageHeaders *headers = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
+    char value[NATIVE_SDK_ASSET_CONTENT_RANGE_MAX];
+    soup_message_headers_append(headers, "Content-Type", type);
+    soup_message_headers_append(headers, "Accept-Ranges", "bytes");
+    value[native_sdk_asset_decimal(value, range.length)] = '\0';
+    soup_message_headers_append(headers, "Content-Length", value);
+    if (native_sdk_asset_content_range(range, value) > 0) soup_message_headers_append(headers, "Content-Range", value);
+    webkit_uri_scheme_response_set_http_headers(response, headers);
+    webkit_uri_scheme_request_finish_with_response(request, response);
+    g_object_unref(response);
+    g_object_unref(body);
     g_free(path);
     g_free(relative);
 }
