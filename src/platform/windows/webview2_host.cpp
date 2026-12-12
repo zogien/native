@@ -1343,16 +1343,19 @@ static NOTIFYICONDATAW notificationIconData(Host *host) {
     return data;
 }
 
+static HICON loadAppIcon(const std::string &icon_path, int size);
+
+/* The tray icon at the small-icon size the notification area draws: the
+ * tray's own icon path, else the app's icon_path, read like a window
+ * icon (an .ico, or a PNG decoded through WIC, relative paths resolved
+ * against a packaged layout), else the executable's embedded icon, else
+ * the shared system default, which the caller must not destroy. */
 static HICON loadNotificationIcon(Host *host, const std::string &icon_path, bool *destroy_icon) {
     *destroy_icon = false;
     std::string path = !icon_path.empty() ? icon_path : (host ? host->icon_path : std::string());
-    if (!path.empty()) {
-        std::wstring wide_path = widen(path);
-        HICON icon = reinterpret_cast<HICON>(LoadImageW(nullptr, wide_path.c_str(), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE));
-        if (icon) {
-            *destroy_icon = true;
-            return icon;
-        }
+    if (HICON icon = loadAppIcon(path, GetSystemMetrics(SM_CXSMICON))) {
+        *destroy_icon = true;
+        return icon;
     }
     return LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
 }
@@ -3326,7 +3329,9 @@ static BOOL adjustWindowRectForDpi(RECT *rect, DWORD style, BOOL menu, DWORD ex_
  * preview and the caption from the window's own icon, which only
  * WM_SETICON (or the class) provides, so each top-level window gets
  * icon_path at its DPI's large and small sizes. An empty or unreadable
- * icon_path leaves windows on the system default. */
+ * icon_path falls back to the icon the build embedded in the executable,
+ * and only an executable without one leaves windows on the system
+ * default. */
 
 extern "C" int native_sdk_windows_decode_image(const uint8_t *bytes, size_t bytes_len, uint8_t *pixels, size_t pixels_len, size_t max_pixels, size_t *out_width, size_t *out_height);
 
@@ -3390,14 +3395,13 @@ static std::wstring iconFilePath(const std::string &icon_path) {
     return regularFileExists(candidate) ? candidate : path;
 }
 
-/* icon_path at exactly `size` pixels, owned by the host (never LR_SHARED:
- * DestroyIcon leaves a shared icon alive). An .ico goes through
- * LoadImageW, which picks the file's best image for the size; any other
- * file (the PNG the SDK passes by default) is decoded through WIC and
- * scaled down to the size. */
-static HICON loadWindowIcon(Host *host, int size) {
-    if (size <= 0 || host->icon_path.empty()) return nullptr;
-    const std::wstring path = iconFilePath(host->icon_path);
+/* An icon file at exactly `size` pixels, owned by the caller (never
+ * LR_SHARED: DestroyIcon leaves a shared icon alive). An .ico goes
+ * through LoadImageW, which picks the file's best image for the size; any
+ * other file (the PNG the SDK passes by default) is decoded through WIC
+ * and scaled down to the size. */
+static HICON loadIconFile(const std::string &icon_path, int size) {
+    const std::wstring path = iconFilePath(icon_path);
     HICON icon = reinterpret_cast<HICON>(LoadImageW(nullptr, path.c_str(), IMAGE_ICON, size, size, LR_LOADFROMFILE));
     if (icon) return icon;
     std::string bytes;
@@ -3410,11 +3414,34 @@ static HICON loadWindowIcon(Host *host, int size) {
     return iconFromRgba(rgba.data(), static_cast<int>(width), static_cast<int>(height));
 }
 
+/* The icon the build compiled into the executable (ICON 1, written by
+ * src/tooling/windows_resources.zig) at exactly `size` pixels, owned by
+ * the caller, or null for an executable built without one. */
+static HICON loadEmbeddedIcon(int size) {
+    return reinterpret_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, 0));
+}
+
+/* The app's icon at `size`: icon_path, else the executable's own icon,
+ * which every app build embeds. A packaged frontend app ships no
+ * assets\icon.png, and an empty or unreadable icon_path is no reason to
+ * show the system default while the exe carries the app's icon. */
+static HICON loadAppIcon(const std::string &icon_path, int size) {
+    if (size <= 0) return nullptr;
+    if (!icon_path.empty()) {
+        if (HICON icon = loadIconFile(icon_path, size)) return icon;
+    }
+    return loadEmbeddedIcon(size);
+}
+
+static HICON loadWindowIcon(Host *host, int size) {
+    return loadAppIcon(host->icon_path, size);
+}
+
 /* At creation, before the first show, and again on WM_DPICHANGED.
  * WM_SETICON takes no ownership: the host's pair for this DPI outlives
  * every window it is set on. */
 static void applyWindowIcon(Host *host, HWND hwnd) {
-    if (!host || !hwnd || host->icon_path.empty()) return;
+    if (!host || !hwnd) return;
     const UINT dpi = dpiForWindow(hwnd);
     WindowIconPair &icons = host->window_icons[dpi];
     if (!icons.large_icon) icons.large_icon = loadWindowIcon(host, systemMetricForDpi(SM_CXICON, dpi));

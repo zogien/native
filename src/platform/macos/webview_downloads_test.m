@@ -46,6 +46,7 @@ static NativeSdkAppKitHost *makeHost(void) {
         "Downloads", 9, "dev.native.downloads", 20, "", 0, "main", 4,
         0, 0, 640, 480, 0, 0, 0, 1, 0, 0, 0);
     NativeSdkAppKitHost *host = CFBridgingRelease(handle);
+    host.context = (__bridge void *)host;
     [host focusWindowWithId:1];
     return host;
 }
@@ -68,6 +69,7 @@ static NSURL *folder;
 static dispatch_semaphore_t breakConnection;
 static atomic_int noContentRequests, blockedRequests;
 static NSMutableArray<NSArray *> *events;
+static void (^onStarted)(void);
 
 static void serve(int client) {
     char request[2048] = {0};
@@ -88,7 +90,7 @@ static void serve(int client) {
     } else if (strstr(request, "GET /empty ")) {
         atomic_fetch_add(&noContentRequests, 1);
         status = "204 No Content";
-        type = "application/x-native-fixture";
+        type = "application/octet-stream";
         body = "";
     } else if (strstr(request, "GET /binary ")) {
         type = "application/x-native-fixture";
@@ -155,6 +157,10 @@ static WKWebView *loadView(NativeSdkAppKitHost *host, NSString *label) {
 
 static void receive(void *context, const native_sdk_appkit_event_t *event) {
     if (event->kind != NATIVE_SDK_APPKIT_EVENT_WEBVIEW_DOWNLOAD) return;
+    NativeSdkAppKitHost *host = (__bridge NativeSdkAppKitHost *)context;
+    assert(!host.didShutdown);
+    // The session recorder commits on return from the application handler.
+    if (event->download_state == NativeSdkDownloadStarted && onStarted) onStarted();
     assert(event->window_id == 1);
     [events addObject:@[@(event->download_id), @(event->download_state),
                         @(event->view_label), @(event->download_url), @(event->download_path)]];
@@ -220,7 +226,7 @@ static NSSavePanel *waitForPanel(WKWebView *view) {
 @implementation SelectedFile
 @end
 
-static void choose(WKWebView *view, NSString *name) {
+static void choose(WKWebView *view, NSString *name, void (^afterReply)(void)) {
     NSSavePanel *panel = waitForPanel(view);
     NativeSdkPageUI *ui = (id)view.UIDelegate;
     NativeSdkDialog *dialog = ui.dialogs.anyObject;
@@ -228,8 +234,11 @@ static void choose(WKWebView *view, NSString *name) {
     selection.URL = [folder URLByAppendingPathComponent:name];
     dialog.panel = (id)selection;
     [ui finishDialog:dialog response:NSModalResponseOK];
+    assert(events.count == 0);
     dialog.panel = panel;
-    [view.window endSheet:panel returnCode:NSModalResponseCancel];
+    NSWindow *parent = panel.sheetParent;
+    if (afterReply) afterReply();
+    if (panel.sheetParent) [parent endSheet:panel returnCode:NSModalResponseCancel];
     waitFor(@"sheet dismissal", ^BOOL{ return view.window.attachedSheet != panel; });
 }
 
@@ -262,18 +271,22 @@ static void checkDownloads(NativeSdkAppKitHost *host, WKWebView *view) API_AVAIL
     eval(view, @"link('/attachment')");
     expect(6, @"main", attachment, nil, NativeSdkDownloadCancelled);
     eval(view, @"link(location.origin.replace('127.0.0.1','localhost')+'/blocked','blocked.txt')");
-    // macOS 15 WebKit can commit an empty document for a 204 response.
-    // Exercise that main-frame navigation in its own view so the save-panel
-    // cases below still click links on the original HTTP fixture.
-    WKWebView *noContentView = loadView(host, @"no-content");
-    eval(noContentView, @"link('/empty')");
-    waitFor(@"204 navigation to finish", ^BOOL{ return atomic_load(&noContentRequests) == 1 && !noContentView.loading; });
+    eval(view, @"link('/empty')");
+    waitFor(@"204 navigation to finish", ^BOOL{ return atomic_load(&noContentRequests) == 1 && !view.loading; });
+    assert([eval(view, @"document.title") isEqual:@"Downloads"] && [view.URL.path isEqual:@"/page"]);
     assert(host.lastDownloadId == 6 && events.count == 0);
-    assert([host closeWebViewInWindow:1 label:@"no-content"]);
 
     setPolicies(host, 0, 0, 0);
     eval(view, @"link('/attachment')");
-    [waitForPanel(view) cancel:nil];
+    NSSavePanel *panel = waitForPanel(view);
+    NativeSdkPageUI *ui = (id)view.UIDelegate;
+    NativeSdkDialog *dialog = ui.dialogs.anyObject;
+    void (^reply)(NSModalResponse) = dialog.pageReply;
+    dialog.pageReply = ^(NSModalResponse response) {
+        reply(response);
+        assert(events.count == 0);
+    };
+    [panel cancel:nil];
     expect(7, @"main", attachment, nil, NativeSdkDownloadCancelled);
     assert(atomic_load(&blockedRequests) == 0);
 
@@ -281,15 +294,85 @@ static void checkDownloads(NativeSdkAppKitHost *host, WKWebView *view) API_AVAIL
     for (NSUInteger i = 0; i < 2; i++) {
         if (i) assert([@"old bytes" writeToURL:chosen atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
         eval(view, @"link('/attachment')");
-        choose(view, chosen.lastPathComponent);
+        choose(view, chosen.lastPathComponent, nil);
         expect(8 + i, @"main", attachment, chosen, NativeSdkDownloadCompleted);
         assertBytes(chosen, @"saved bytes");
     }
     eval(view, @"link('/partial')");
-    choose(view, chosen.lastPathComponent);
+    choose(view, chosen.lastPathComponent, nil);
     dispatch_semaphore_signal(breakConnection);
     expect(10, @"main", [origin stringByAppendingString:@"/partial"], chosen, NativeSdkDownloadFailed);
     assertBytes(chosen, @"saved bytes");
+}
+
+static void checkFileNavigations(NativeSdkAppKitHost *host, WKWebView *view) {
+    NSURL *image = [folder URLByAppendingPathComponent:@"pixel.png"];
+    NSData *png = [[NSData alloc] initWithBase64EncodedString:
+        @"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg==" options:0];
+    assert([png writeToURL:image atomically:YES]);
+    NSURL *missing = [folder URLByAppendingPathComponent:@"missing.html"];
+    [host setAllowedNavigationOrigins:@[image.absoluteString, missing.absoluteString, folder.absoluteString]
+                         externalURLs:@[] externalAction:0];
+    [view loadFileURL:image allowingReadAccessToURL:folder];
+    waitFor(@"PNG navigation", ^BOOL{ return !view.loading && [view.URL isEqual:image]; });
+    assert([eval(view, @"document.contentType") isEqual:@"image/png"]);
+    eval(view, @"void (window.originalImage = document.images[0])");
+    for (NSURL *invalid in @[missing, folder]) {
+        [view loadFileURL:invalid allowingReadAccessToURL:folder];
+        waitFor(@"invalid file navigation", ^BOOL{ return !view.loading; });
+        assert([view.URL isEqual:image]);
+        assert([eval(view, @"window.originalImage === document.images[0] && originalImage.naturalWidth === 1") boolValue]);
+    }
+    assert(events.count == 0);
+}
+
+static void checkCloseFromStarted(NativeSdkAppKitHost *host) API_AVAILABLE(macos(11.3)) {
+    WKWebView *view = loadView(host, @"child");
+    NSURL *chosen = [folder URLByAppendingPathComponent:@"interrupted.txt"];
+    uint64_t identifier = host.lastDownloadId + 1;
+    onStarted = ^{ assert(native_sdk_appkit_close_webview((__bridge native_sdk_appkit_host_t *)host, 1, "child", 5)); };
+    eval(view, @"link('/stall')");
+    choose(view, chosen.lastPathComponent, nil);
+    expect(identifier, @"child", [origin stringByAppendingString:@"/stall"], chosen, NativeSdkDownloadCancelled);
+    onStarted = nil;
+    assert(host.downloads.count == 0 && ![NSFileManager.defaultManager fileExistsAtPath:chosen.path]);
+}
+
+static void checkPendingSave(BOOL quit) API_AVAILABLE(macos(11.3)) {
+    NativeSdkAppKitHost *host = makeHost();
+    host.callback = receive;
+    native_sdk_appkit_host_t *handle = (__bridge native_sdk_appkit_host_t *)host;
+    WKWebView *view = loadView(host, @"child");
+    setPolicies(host, 0, 0, 0);
+    NSURL *chosen = [folder URLByAppendingPathComponent:quit ? @"quit.txt" : @"closed.txt"];
+    eval(view, @"link('/attachment')");
+    waitForPanel(view);
+    if (quit) {
+        // Run the same queue ordering as quitApp in a running app: the save
+        // reply is queued first, then quit requests shutdown on the next turn.
+        NativeSdkNextModalTurn(^{
+            choose(view, chosen.lastPathComponent, ^{
+                assert(NSApp.running);
+                native_sdk_appkit_request_stop(handle);
+                assert(host.stopRequested && !host.didShutdown);
+            });
+        });
+        [NSApp run];
+        assert(host.didShutdown);
+    } else {
+        choose(view, chosen.lastPathComponent, ^{
+            assert(native_sdk_appkit_close_webview(handle, 1, "child", 5));
+        });
+    }
+    // Drain past the queued save reply even when closing the view dismissed
+    // its sheet synchronously.
+    __block BOOL drained = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
+    waitFor(@"queued save reply", ^BOOL{ return drained; });
+    assert(events.count == 0);
+    assert(host.downloads.count == 0 && ![NSFileManager.defaultManager fileExistsAtPath:chosen.path]);
+    [host closeWindowWithId:1];
+    [host stop];
 }
 
 static void checkTeardown(NSString *action, BOOL waitingForPanel) API_AVAILABLE(macos(11.3)) {
@@ -308,8 +391,16 @@ static void checkTeardown(NSString *action, BOOL waitingForPanel) API_AVAILABLE(
     NSWindow *window = view.window;
     if ([action isEqual:@"child"]) assert([host closeWebViewInWindow:1 label:label]);
     else if ([action isEqual:@"window"]) [host closeWindowWithId:1];
-    else [host stop];
-    expect(1, label, [origin stringByAppendingString:@"/stall"], file, NativeSdkDownloadCancelled);
+    else if ([action isEqual:@"stop"]) [host stop];
+    else {
+        native_sdk_appkit_stop((__bridge native_sdk_appkit_host_t *)host);
+        waitFor(@"shutdown", ^BOOL{ return host.didShutdown; });
+        assert(events.count == (waitingForPanel ? 0 : 1));
+        [events removeAllObjects];
+    }
+    if (![action isEqual:@"shutdown"]) {
+        expect(1, label, [origin stringByAppendingString:@"/stall"], file, NativeSdkDownloadCancelled);
+    }
     assert(!window.attachedSheet && host.downloads.count == 0);
     if (host.windows[@1]) [host closeWindowWithId:1];
     [host stop];
@@ -332,9 +423,13 @@ int main(void) {
             WKWebView *view = loadView(host, @"main");
             if (@available(macOS 12.0, *)) checkPermissions(host, view);
             checkDownloads(host, view);
+            checkCloseFromStarted(host);
+            checkFileNavigations(host, view);
             [host closeWindowWithId:1];
             [host stop];
-            for (NSString *action in @[@"child", @"window", @"stop"]) {
+            checkPendingSave(NO);
+            checkPendingSave(YES);
+            for (NSString *action in @[@"child", @"window", @"stop", @"shutdown"]) {
                 checkTeardown(action, YES);
                 checkTeardown(action, NO);
             }

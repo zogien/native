@@ -185,7 +185,7 @@ The system WebViews handle these settings as follows. The Chromium engine uses i
       <td><code>"allow"</code> and <code>"deny"</code></td>
       <td>Answer each request and are not saved in the WebView2 profile. When the app starts, answers the profile saved earlier for these kinds, such as a user's answer to WebView2's prompt, are cleared, so the manifest decides.</td>
       <td>Answer each request. A camera-and-microphone request is allowed only when both are allowed.</td>
-      <td>From macOS 12, camera and microphone follow their individual settings. A combined request is denied if either is denied, granted if both are allowed, and prompts otherwise. On macOS 11, WebKit prompts for capture.</td>
+      <td>From macOS 12, camera and microphone follow their individual settings. A combined request is denied if either is denied, granted if both are allowed, and prompts otherwise.</td>
     </tr>
     <tr>
       <td>Other permission kinds</td>
@@ -364,7 +364,7 @@ The event identifies the view by `windowId` and `label`. `process` is `"content"
 | WKWebView | `"unknown"` | `null` |
 | Chromium (CEF) | Termination status | CEF's error code |
 | WebView2 | Failure reason | Process exit code; the HRESULT for `"launch_failed"` |
-| WebKitGTK | `"crashed"`, `"out_of_memory"` or `"killed"` | `null` |
+| WebKitGTK | `"crashed"`, `"out_of_memory"` or `"killed"`; `"launch_failed"` when the sandbox cannot start ([WebViews on Ubuntu 24.04](/docs/packaging#webviews-on-ubuntu-2404)) | `null` |
 
 On Windows, every WebView in an app shares one WebView2 browser process. When it exits, each view reports its own event. A browser process that shuts down without failing, as WebView2's does once every view's engine is closed, reports `"exited"` with no `platformCode`. Recovering a view starts a new browser process once the old one has released the profile folder. A WebView whose engine fails to start reports `"launch_failed"` and stays in place, so a reload can try again. If WebView2 closes one view's engine while other views keep the browser process running, nothing is reported; reloading or navigating that view starts a new engine.
 
