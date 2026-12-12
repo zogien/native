@@ -142,6 +142,88 @@ The Chromium smoke step requires a local CEF layout or `-Dcef-auto-install=true`
 
 `zig build test-webview-cef-link` builds the WebView example with `-Dweb-engine=chromium` without running it. `zig build test-cef-app-link` does the same for `examples/ui-inbox`, which builds through the same app graph as a `native init` app, and installs it under that example's `zig-out/cef-link`. Use both to check compilation and linking after framework changes. `scripts/gate.sh fast` runs both whenever framework sources change (macOS only; they skip with a warning when no CEF layout is installed), and CI runs both on macOS.
 
+## Engine Version
+
+An app can read which engine renders its WebViews and that engine's version, for bug reports, an About window, or a compatibility check. Reading it never starts the engine.
+
+From Zig, through the runtime:
+
+```zig
+var buffer: [native_sdk.max_web_engine_version_bytes]u8 = undefined;
+const info = try runtime.webEngine(&buffer);
+// info.name: .webview2, .wkwebview, .webkitgtk, .chromium or .none
+// info.version: "143.0.3650.80"
+```
+
+From a TypeScript core, with a built-in request and an empty payload:
+
+```ts
+Cmd.request("native-sdk.platform.webEngine", new Uint8Array(0), { ok: "engine_read", err: "engine_failed" })
+```
+
+The `ok` bytes are the engine name, then a space and the version when it is known: `webview2 143.0.3650.80`. An engine name holds no space, so the first space splits the two. `err` carries `unsupported` on a host that cannot report the engine (the mobile hosts) and `invalid_request` for a non-empty payload. Like every `Cmd.request` result, the answer is journaled, and replay delivers the recorded one.
+
+From a page, `await window.zero.platform.webEngine()` resolves to `{ engine, version }` once the app allows `native-sdk.platform.webEngine` (see [Built-in commands](/docs/bridge/builtin-commands#platform-support-commands)). The command belongs to the platform family and needs the same `window` permission and allowed origin as `platform.supports`. Pages already see the engine family and major version in the user agent; the exact build stays with the origins the app allows.
+
+<table>
+  <thead>
+    <tr>
+      <th>Engine</th>
+      <th><code>engine</code></th>
+      <th>Version</th>
+      <th>Example</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Windows WebView2</td>
+      <td><code>webview2</code></td>
+      <td>The WebView2 runtime's <code>BrowserVersionString</code>. A preview channel appends its name.</td>
+      <td><code>143.0.3650.80</code></td>
+    </tr>
+    <tr>
+      <td>macOS WKWebView</td>
+      <td><code>wkwebview</code></td>
+      <td>WebKit.framework's <code>CFBundleVersion</code>, whose first component is its <code>CFBundleShortVersionString</code>. This is WebKit's version, not Safari's.</td>
+      <td><code>22625.1.29.11.28</code></td>
+    </tr>
+    <tr>
+      <td>Linux WebKitGTK</td>
+      <td><code>webkitgtk</code></td>
+      <td>The running library's major, minor and micro version, which can be newer than the headers the app was built against.</td>
+      <td><code>2.52.6</code></td>
+    </tr>
+    <tr>
+      <td>macOS Chromium (CEF)</td>
+      <td><code>chromium</code></td>
+      <td>The loaded CEF library's Chromium version, then its CEF version.</td>
+      <td><code>144.0.7559.59 (CEF 144.0.6)</code></td>
+    </tr>
+    <tr>
+      <td>No web layer</td>
+      <td><code>none</code></td>
+      <td>Empty.</td>
+      <td></td>
+    </tr>
+  </tbody>
+</table>
+
+The text up to the first space is always the engine's dotted version, so compare that part. An empty version means the host cannot tell: no WebView2 runtime is installed, or the Linux Chromium placeholder host is in use (Linux Chromium builds are refused at configure time, so apps do not reach it).
+
+When the value is read:
+
+- An app without a web layer (no `.frontend` block, `webview` capability or webview view) answers `none` with an empty version, and the host is never asked, so a native-rendered app never touches an engine.
+- There is no "not started yet" state. On Windows, before any WebView has created its WebView2 environment, the version is the one `GetAvailableCoreWebView2BrowserVersionString` finds with the browser folder the host creates environments with. This lookup starts no browser process and honors the same overrides as environment creation, so a fixed-version runtime chosen with `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` is reported correctly. Once a WebView's environment exists, the version is that environment's own `BrowserVersionString`. The two differ only when an Evergreen update is installed while the app runs: the running environment keeps its version until its WebViews close, and the app reports what runs.
+- macOS and Linux read the version of a library the app has already loaded. The CEF host loads libcef before it opens its first window.
+
+Every app with a web layer writes one `webview.engine` record when it starts. The default `events` trace mode keeps it, so it reaches the console and the [persistent log](/docs/debugging#log-paths):
+
+```text
+name="webview.engine" engine="webview2" version="143.0.3650.80"
+```
+
+On Windows this record is written before the first WebView exists, so it shows the version the first environment loads.
+
 ## Choosing An Engine
 
 <table>

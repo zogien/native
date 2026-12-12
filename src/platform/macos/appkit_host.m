@@ -2,6 +2,7 @@
 #import "window_controls.h"
 #import "alert_buttons.h"
 #import "open_path.h"
+#include "web_engine_version.h"
 #import "update/controller.h"
 #import "open_urls.h"
 #import "user_notifications.h"
@@ -10219,7 +10220,8 @@ static NSString *NativeSdkAppKitBridgeScript(void) {
         "});"
         "function platformFeaturePayload(value){if(typeof value==='string'){return {feature:ensureString(value,'feature')};}value=value||{};return {feature:ensureString(value.feature!=null?value.feature:value.name,'feature')};}"
         "var platform=Object.freeze({"
-        "supports:function(value){return invoke('native-sdk.platform.supports',platformFeaturePayload(value));}"
+        "supports:function(value){return invoke('native-sdk.platform.supports',platformFeaturePayload(value));},"
+        "webEngine:function(){return invoke('native-sdk.platform.webEngine',{});}"
         "});"
         "function zoomPayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId,zoom:ensureNumber(options.zoom,'zoom')};}"
         "function layerPayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId,layer:ensureNumber(options.layer,'layer')};}"
@@ -14170,6 +14172,24 @@ int native_sdk_appkit_reveal_path(native_sdk_appkit_host_t *host, const char *pa
     NSURL *fileURL = [NSURL fileURLWithPath:pathString];
     if (!fileURL) return 0;
     [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ fileURL ]];
+    return 1;
+}
+
+/* WebKit.framework is linked into every macOS build, so its bundle is
+ * loaded already; reading its Info.plist starts no WebKit process. */
+int native_sdk_appkit_web_engine_version(native_sdk_appkit_host_t *host, char *buffer, size_t buffer_len, size_t *out_len) {
+    (void)host;
+    if (!buffer || !out_len) return 0;
+    *out_len = 0;
+    @autoreleasepool {
+        NSDictionary *info = [NSBundle bundleWithIdentifier:@"com.apple.WebKit"].infoDictionary;
+        id shortVersion = info[@"CFBundleShortVersionString"];
+        id build = info[@"CFBundleVersion"];
+        *out_len = native_sdk_format_webkit_version(
+            [shortVersion isKindOfClass:[NSString class]] ? [shortVersion UTF8String] : "",
+            [build isKindOfClass:[NSString class]] ? [build UTF8String] : "",
+            buffer, buffer_len);
+    }
     return 1;
 }
 

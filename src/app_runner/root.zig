@@ -1471,7 +1471,10 @@ fn shouldTrace(record: native_sdk.trace.Record) bool {
             std.mem.eql(u8, record.name, "window.state.load_failed") or
             std.mem.eql(u8, record.name, "notification.rejected") or
             std.mem.eql(u8, record.name, "notification.failed") or
-            std.mem.eql(u8, record.name, "update.check_failed");
+            std.mem.eql(u8, record.name, "update.check_failed") or
+            // One line per launch: the WebView engine and version, which
+            // bug reports need from the default log.
+            std.mem.eql(u8, record.name, "webview.engine");
     }
     return std.mem.indexOf(u8, record.name, build_options.trace) != null;
 }

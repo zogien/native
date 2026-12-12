@@ -378,6 +378,24 @@ pub fn build(b: *std.Build) void {
         const sandbox_run = b.addRunArtifact(sandbox_test);
         sandbox_run.expectExitCode(0);
         b.step("test-linux-webview-sandbox", "Verify the GTK host's WebView sandbox check: no WebView without a sandbox, launch_failed, the AppArmor explanation and install (needs WebKitGTK)").dependOn(&sandbox_run.step);
+
+        // The WebKitGTK version the same production host reports (see
+        // src/platform/linux/webview_engine_version_test.c): the running
+        // library's major.minor.micro with WebKitGTK, nothing with the
+        // stub a build without the web layer uses, no WebKit process
+        // started either way. No display needed.
+        const engine_version_step = b.step("test-linux-webview-engine-version", "Verify the WebKitGTK version the GTK host reports, and an empty one without the web layer (needs WebKitGTK)");
+        for ([_]bool{ true, false }) |webkit| {
+            const engine_version_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+            engine_version_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/webview_engine_version_test.c"), .flags = if (webkit) &.{} else &.{"-DNATIVE_SDK_ALLOW_WEBKITGTK_STUB"} });
+            engine_version_mod.linkSystemLibrary("gtk4", .{});
+            if (webkit) engine_version_mod.linkSystemLibrary("webkitgtk-6.0", .{});
+            engine_version_mod.linkSystemLibrary("dl", .{});
+            const engine_version_test = b.addExecutable(.{ .name = if (webkit) "linux-webview-engine-version-test" else "linux-webview-engine-version-stub-test", .root_module = engine_version_mod });
+            const engine_version_run = b.addRunArtifact(engine_version_test);
+            engine_version_run.expectExitCode(0);
+            engine_version_step.dependOn(&engine_version_run.step);
+        }
     }
     const spectrum_bins_test_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc", "-cflags", "-std=c11", "-Wall", "-Wextra", "-Werror", "--" });
     spectrum_bins_test_run.addFileArg(b.path("src/platform/macos/spectrum_bins_test.c"));
@@ -891,6 +909,15 @@ pub fn build(b: *std.Build) void {
         b.step("test-windows-webview-external-links", "Verify which URLs the Windows host hands to the system as external links").dependOn(&external_links_run.step);
         test_step.dependOn(&external_links_run.step);
 
+        // The WebView2 version the host reports: before any WebView, what
+        // a new environment would load (overrides included, no browser
+        // process started); after, the running environment's own (see
+        // src/platform/windows/webview_engine_version_test.cpp).
+        const engine_version_test = windowsHostHarness(b, "windows-webview-engine-version-test", "src/platform/windows/webview_engine_version_test.cpp", loop_target, optimize);
+        const engine_version_run = windowsHostHarnessRun(b, engine_version_test, loop_target);
+        b.step("test-windows-webview-engine-version", "Verify the WebView2 version the Windows host reports, before and after the engine starts").dependOn(&engine_version_run.step);
+        test_step.dependOn(&engine_version_run.step);
+
         // Session end (logoff, shutdown, Restart Manager) against the same
         // production host, sent from a second process the way Windows
         // sends it (see src/platform/windows/session_end_test.cpp).
@@ -1098,6 +1125,7 @@ pub fn build(b: *std.Build) void {
             .{ .file = "webview_page_ui_test.m", .step = "test-macos-webview-page-ui", .description = "Exercise page dialogs, file pickers and printing in system WebViews" },
             .{ .file = "webview_new_windows_test.m", .step = "test-macos-webview-new-windows", .description = "Exercise target=_blank links and window.open in system WebViews" },
             .{ .file = "webview_external_links_test.m", .step = "test-macos-webview-external-links", .description = "Verify which URLs system WebViews hand to the system as external links" },
+            .{ .file = "webview_engine_version_test.m", .step = "test-macos-webview-engine-version", .description = "Verify the WebView engine version formats and the WebKit version the AppKit host reports" },
             .{ .file = "webview_inspection_test.m", .step = "test-macos-webview-inspection", .description = "Verify inspection capability for primary, lazy, secondary and child WebViews" },
             .{ .file = "text_keyboard_test.m", .step = "test-macos-text-keyboard", .description = "Verify native Enter modifiers survive AppKit text interpretation" },
         }) |probe| {
@@ -1121,6 +1149,7 @@ pub fn build(b: *std.Build) void {
             probe_run.addFileInput(b.path("src/platform/macos/open_path.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
             probe_run.addFileInput(b.path("src/platform/macos/user_notifications.h"));
+            probe_run.addFileInput(b.path("src/platform/macos/web_engine_version.h"));
             probe_run.expectExitCode(0);
             b.step(probe.step, probe.description).dependOn(&probe_run.step);
             test_step.dependOn(&probe_run.step);
@@ -1150,6 +1179,7 @@ pub fn build(b: *std.Build) void {
         placement_run.addFileInput(b.path("src/platform/macos/open_path.h"));
         placement_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
         placement_run.addFileInput(b.path("src/platform/macos/user_notifications.h"));
+        placement_run.addFileInput(b.path("src/platform/macos/web_engine_version.h"));
         placement_run.has_side_effects = true;
         placement_run.expectExitCode(0);
         b.step("test-macos-window-placement", "Verify the AppKit host's window placement: size round trips, settle points, zoomed opens (needs a window server session)").dependOn(&placement_run.step);

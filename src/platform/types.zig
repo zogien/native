@@ -93,6 +93,31 @@ pub const WebEngine = enum {
     chromium,
 };
 
+/// The engine that renders a build's WebViews, as `web_engine_info_fn`
+/// reports it. `none` means the app has no WebView: a build without the
+/// web layer, or a platform with no engine (the null platform).
+pub const WebEngineName = enum {
+    none,
+    webview2,
+    wkwebview,
+    webkitgtk,
+    chromium,
+};
+
+/// Room for the engine version text a host writes; every host's string
+/// is far shorter (the longest, Chromium's with its CEF version, is about
+/// 40 bytes).
+pub const max_web_engine_version_bytes: usize = 128;
+
+/// The WebView engine and its version. `version` is empty when the host
+/// cannot tell (the engine's runtime is missing, or a placeholder host).
+/// Its first space-free token is the engine's own dotted version; see
+/// `PlatformServices.web_engine_info_fn` for each host's format.
+pub const WebEngineInfo = struct {
+    name: WebEngineName = .none,
+    version: []const u8 = "",
+};
+
 pub const PlatformFeature = enum {
     main_webview,
     child_webviews,
@@ -3245,6 +3270,22 @@ pub const PlatformServices = struct {
     /// `scheme` (for `https`, the user's default browser), written into
     /// `buffer`; `error.NoApplication` when none is registered.
     default_app_fn: ?*const fn (context: ?*anyopaque, scheme: []const u8, buffer: []u8) anyerror![]const u8 = null,
+    /// The engine behind this host's WebViews and its version, written
+    /// into `buffer` (`max_web_engine_version_bytes`). Reading it never
+    /// starts the engine. Versions per host:
+    /// - WebView2: the environment's `BrowserVersionString` once a
+    ///   WebView's environment exists, else what
+    ///   `GetAvailableCoreWebView2BrowserVersionString` finds with the
+    ///   arguments the host creates environments with (`143.0.3650.80`;
+    ///   a preview channel appends its name, `144.0.3719.11 beta`).
+    /// - WKWebView: WebKit.framework's `CFBundleVersion`, whose first
+    ///   component is its `CFBundleShortVersionString`
+    ///   (`22625.1.29.11.28`).
+    /// - WebKitGTK: `webkit_get_{major,minor,micro}_version` (`2.52.6`).
+    /// - Chromium (CEF): Chromium's version, then CEF's in parentheses
+    ///   (`144.0.7559.59 (CEF 144.0.6)`).
+    /// Null answers `error.UnsupportedService`.
+    web_engine_info_fn: ?*const fn (context: ?*anyopaque, buffer: []u8) anyerror!WebEngineInfo = null,
     /// Keyboard input for the focused app; `prompt` asks the OS to show its grant prompt.
     send_key_chord_fn: ?*const fn (context: ?*anyopaque, chord: KeyChord) anyerror!void = null,
     keyboard_input_access_fn: ?*const fn (context: ?*anyopaque, prompt: bool) anyerror!KeyboardInputAccess = null,
@@ -3893,6 +3934,11 @@ pub const PlatformServices = struct {
     pub fn defaultApp(self: PlatformServices, scheme: []const u8, buffer: []u8) anyerror![]const u8 {
         const default_fn = self.default_app_fn orelse return error.UnsupportedService;
         return default_fn(self.context, scheme, buffer);
+    }
+
+    pub fn webEngineInfo(self: PlatformServices, buffer: []u8) anyerror!WebEngineInfo {
+        const info_fn = self.web_engine_info_fn orelse return error.UnsupportedService;
+        return info_fn(self.context, buffer);
     }
 
     pub fn addRecentDocument(self: PlatformServices, path: []const u8) anyerror!void {

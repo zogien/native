@@ -3,6 +3,7 @@
 #import "update/controller.h"
 #import "alert_buttons.h"
 #import "open_path.h"
+#include "web_engine_version.h"
 #import "open_urls.h"
 #import "user_notifications.h"
 
@@ -33,6 +34,11 @@
 #include "include/cef_load_handler.h"
 #include "include/cef_process_message.h"
 #include "include/cef_values.h"
+#if __has_include("include/cef_version_info.h")
+#include "include/cef_version_info.h"
+#else
+#include "include/cef_version.h"
+#endif
 #include "include/cef_v8.h"
 #include "include/wrapper/cef_library_loader.h"
 #include <math.h>
@@ -625,7 +631,8 @@ static const char *NativeSdkCefBridgeScript() {
         "});"
         "function platformFeaturePayload(value){if(typeof value==='string'){return {feature:ensureString(value,'feature')};}value=value||{};return {feature:ensureString(value.feature!=null?value.feature:value.name,'feature')};}"
         "var platform=Object.freeze({"
-        "supports:function(value){return invoke('native-sdk.platform.supports',platformFeaturePayload(value));}"
+        "supports:function(value){return invoke('native-sdk.platform.supports',platformFeaturePayload(value));},"
+        "webEngine:function(){return invoke('native-sdk.platform.webEngine',{});}"
         "});"
         "function zoomPayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId,zoom:ensureNumber(options.zoom,'zoom')};}"
         "function layerPayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId,layer:ensureNumber(options.layer,'layer')};}"
@@ -3803,6 +3810,20 @@ int native_sdk_appkit_reveal_path(native_sdk_appkit_host_t *host, const char *pa
     NSURL *fileURL = [NSURL fileURLWithPath:pathString];
     if (!fileURL) return 0;
     [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ fileURL ]];
+    return 1;
+}
+
+/* The loaded libcef's own versions (cef_version_info), not the headers'
+ * this host was compiled against. The host loads libcef before it can be
+ * created, so the library is there whenever the runtime asks. */
+int native_sdk_appkit_web_engine_version(native_sdk_appkit_host_t *host, char *buffer, size_t buffer_len, size_t *out_len) {
+    (void)host;
+    if (!buffer || !out_len) return 0;
+    *out_len = 0;
+    if (!g_cef_library_loaded) return 1;
+    const int chrome[4] = { cef_version_info(4), cef_version_info(5), cef_version_info(6), cef_version_info(7) };
+    const int cef[3] = { cef_version_info(0), cef_version_info(1), cef_version_info(2) };
+    *out_len = native_sdk_format_chromium_version(chrome, cef, buffer, buffer_len);
     return 1;
 }
 

@@ -418,6 +418,8 @@ pub const SystemServiceBinding = struct {
     /// answers both requests `unsupported`.
     open_path_fn: ?*const fn (context: *anyopaque, path: []const u8, app: ?[]const u8) anyerror!void = null,
     default_app_fn: ?*const fn (context: *anyopaque, scheme: []const u8, buffer: []u8) anyerror![]const u8 = null,
+    /// `native-sdk.platform.webEngine`; null answers it `unsupported`.
+    web_engine_fn: ?*const fn (context: *anyopaque, buffer: []u8) anyerror!platform.WebEngineInfo = null,
     format_local_time_fn: *const fn (context: *anyopaque, timestamp_ms: i64, style: platform.LocalTimeStyle, buffer: []u8) anyerror![]const u8,
     execute_capability_fn: ?*const fn (context: *anyopaque, name: []const u8, payload: []const u8, output: []u8) anyerror![]const u8 = null,
     /// Start a capability that finishes later (a native dialog) and return
@@ -9915,6 +9917,7 @@ pub fn Effects(comptime Msg: type) type {
                 std.mem.eql(u8, name, "native-sdk.time.formatLocal") or
                 std.mem.eql(u8, name, "native-sdk.os.openPath") or
                 std.mem.eql(u8, name, "native-sdk.os.defaultApp") or
+                std.mem.eql(u8, name, "native-sdk.platform.webEngine") or
                 keyboard_input.isRequestName(name) or
                 std.mem.startsWith(u8, name, update_engine.request_prefix);
         }
@@ -10111,7 +10114,8 @@ pub fn Effects(comptime Msg: type) type {
             }
             if (std.mem.eql(u8, name, "native-sdk.time.formatLocal") or
                 std.mem.eql(u8, name, "native-sdk.os.openPath") or
-                std.mem.eql(u8, name, "native-sdk.os.defaultApp"))
+                std.mem.eql(u8, name, "native-sdk.os.defaultApp") or
+                std.mem.eql(u8, name, "native-sdk.platform.webEngine"))
             {
                 self.performBoundSystemRequest(name, key, payload);
                 return;
@@ -10501,6 +10505,26 @@ pub fn Effects(comptime Msg: type) type {
                     return;
                 };
                 self.feedHostResult(key, true, id) catch {};
+                return;
+            }
+
+            if (std.mem.eql(u8, name, "native-sdk.platform.webEngine")) {
+                // The answer is `<engine>` or `<engine> <version>`: an
+                // engine name never holds a space, so the first space
+                // splits them.
+                if (payload.len != 0) return self.feedInvalidNativeRequest(key);
+                const engine_fn = binding.web_engine_fn orelse return self.feedUnsupportedNativeRequest(key);
+                var version_buffer: [platform.max_web_engine_version_bytes]u8 = undefined;
+                const info = engine_fn(binding.context, &version_buffer) catch |err| {
+                    self.feedHostResult(key, false, systemServiceErrorName(err)) catch {};
+                    return;
+                };
+                var answer: [32 + platform.max_web_engine_version_bytes]u8 = undefined;
+                const text = if (info.version.len == 0)
+                    @tagName(info.name)
+                else
+                    std.fmt.bufPrint(&answer, "{s} {s}", .{ @tagName(info.name), info.version }) catch return self.feedInvalidNativeRequest(key);
+                self.feedHostResult(key, true, text) catch {};
                 return;
             }
 

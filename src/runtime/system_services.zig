@@ -86,6 +86,33 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
             return id;
         }
 
+        /// The engine behind this app's WebViews and its version, written
+        /// into `buffer` (`platform.max_web_engine_version_bytes` is
+        /// enough). A build without the web layer answers `.none` without
+        /// asking the host, so a canvas app never touches an engine.
+        /// Reading it never starts the engine; see
+        /// `PlatformServices.web_engine_info_fn` for each host's format.
+        /// Errors: `error.UnsupportedService` on a host that cannot tell.
+        pub fn webEngine(self: *Runtime, buffer: []u8) anyerror!platform.WebEngineInfo {
+            if (!self.options.web_layer) return .{};
+            const info = try self.options.platform.services.webEngineInfo(buffer);
+            if (info.name == .none) return .{};
+            return info;
+        }
+
+        /// `{"engine":"webview2","version":"143.0.3650.80"}` for the bridge.
+        pub fn webEngineJson(self: *Runtime, output: []u8) ![]const u8 {
+            var version_buffer: [platform.max_web_engine_version_bytes]u8 = undefined;
+            const info = try self.webEngine(&version_buffer);
+            var writer = std.Io.Writer.fixed(output);
+            try writer.writeAll("{\"engine\":");
+            try json.writeString(&writer, @tagName(info.name));
+            try writer.writeAll(",\"version\":");
+            try json.writeString(&writer, info.version);
+            try writer.writeByte('}');
+            return writer.buffered();
+        }
+
         pub fn addRecentDocument(self: *Runtime, path: []const u8) anyerror!void {
             try admission.recent(self.system_admission_policy, path);
             try self.options.platform.services.addRecentDocument(path);

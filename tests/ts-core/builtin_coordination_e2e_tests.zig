@@ -60,6 +60,7 @@ const commands = [_][]const u8{
     "native-sdk.updates.notes",
     "native-sdk.updates.restart",
     "native-sdk.updates.channel",
+    "native-sdk.platform.webEngine",
     "native-sdk.updates.unknown",
     "custom",
     "native-sdk.view.",
@@ -300,6 +301,7 @@ test "compiled builtin coordination preserves successful window view and webview
     const cases = [_]Case{
         .{ .family = .command, .command = "native-sdk.command.list" },
         .{ .family = .platform, .command = "native-sdk.platform.supports", .payload = "{\"feature\":\"native_views\"}" },
+        .{ .family = .platform, .command = "native-sdk.platform.webEngine" },
         .{ .family = .window, .command = "native-sdk.window.create", .payload = "{\"label\":\"palette\",\"title\":\"Palette\",\"width\":320,\"height\":240}" },
         .{ .family = .window, .command = "native-sdk.window.focus", .payload = "{\"label\":\"palette\"}" },
         .{ .family = .window, .command = "native-sdk.window.maximize", .payload = "{\"label\":\"palette\"}" },

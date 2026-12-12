@@ -48,10 +48,17 @@ Native controls can also bind a `command` when created with `runtime.createView(
       <td><code>window</code></td>
       <td>Return whether the current platform and web engine support a feature</td>
     </tr>
+    <tr>
+      <td><code>native-sdk.platform.webEngine</code></td>
+      <td><code>window</code></td>
+      <td>Return the engine the app's WebViews run on and its version, as an object with <code>engine</code> and <code>version</code></td>
+    </tr>
   </tbody>
 </table>
 
 Use `window.zero.platform.supports(...)` when `js_window_api` is enabled. It accepts a `PlatformFeature` name, such as `gpu_surfaces` or `audio_playback`, or a selector object with `feature` or `name`. JavaScript aliases include `gpuSurfaces` and `audioPlayback`. See [Platform Support](/docs/platform-support) for the capability matrix. Use an explicit `builtin_bridge` policy for per-command origin lists.
+
+`window.zero.platform.webEngine()` takes no arguments and resolves to an object such as `{ engine: "webview2", version: "143.0.3650.80" }`. `engine` is `webview2`, `wkwebview`, `webkitgtk` or `chromium`. [Web Engines](/docs/web-engines#engine-version) lists each engine's version format and when the value is read. The command is gated like the rest of the platform family, so only origins the app allows can read the exact version.
 
 ## Window commands
 
@@ -402,6 +409,7 @@ const app_permissions = [_][]const u8{
         .{ .name = "native-sdk.command.invoke", .permissions = .{ "command" }, .origins = .{ "zero://app" } },
         .{ .name = "native-sdk.command.list", .permissions = .{ "command" }, .origins = .{ "zero://app" } },
         .{ .name = "native-sdk.platform.supports", .permissions = .{ "window" }, .origins = .{ "zero://app" } },
+        .{ .name = "native-sdk.platform.webEngine", .permissions = .{ "window" }, .origins = .{ "zero://app" } },
         .{ .name = "native-sdk.window.create", .permissions = .{ "window" }, .origins = .{ "zero://app" } },
         .{ .name = "native-sdk.view.create", .permissions = .{ "view" }, .origins = .{ "zero://app" } },
         .{ .name = "native-sdk.view.list", .permissions = .{ "view" }, .origins = .{ "zero://app" } },
@@ -485,6 +493,7 @@ await window.zero.commands.invoke("app.save");
 const commands = await window.zero.commands.list();
 
 const hasNativeViews = await window.zero.platform.supports("native_views");
+const { engine, version } = await window.zero.platform.webEngine();
 
 const files = await window.zero.invoke("native-sdk.dialog.openFile", {
   title: "Select a file",

@@ -123,6 +123,9 @@ jobs:
       # other schemes open when external_links names them, for page
       # navigations and window.open alike, plus the shared rule matrix.
       - run: zig build test-macos-webview-external-links
+      # The engine version formats both macOS hosts share, WebKit's version
+      # as the AppKit host reports it, and window.zero.platform.webEngine.
+      - run: zig build test-macos-webview-engine-version
       - run: zig build test-external-url-policy
       - run: zig build test-macos-open-path
       - name: Hand off a second launch to its owning core
@@ -237,6 +240,10 @@ jobs:
       # the app's launch path. Stand-in scripts replace bwrap and pkexec.
       - name: Test the WebView sandbox check
         run: zig build test-linux-webview-sandbox
+      # The WebKitGTK version the GTK host reports: the running library's
+      # major.minor.micro, and nothing in a build without the web layer.
+      - name: Test the WebView engine version
+        run: zig build test-linux-webview-engine-version
       - run: zig build test-webview-system-link -Dplatform=linux
       # Declare-to-use, proven on real Linux executables WITH the
       # WebKitGTK dev package installed — the seam, not the environment:
@@ -294,6 +301,11 @@ jobs:
       # external_links names them, for page navigations and window.open
       # alike; then the shared rule matrix on this compiler.
       - run: zig build test-windows-webview-external-links
+      # The WebView2 version in the same host: before any WebView, what a
+      # new environment would load (WEBVIEW2_BROWSER_EXECUTABLE_FOLDER
+      # included, no browser process started); after, the running
+      # environment's BrowserVersionString.
+      - run: zig build test-windows-webview-engine-version
       - run: zig build test-external-url-policy
       # Session end against the same host, sent from a second process:
       # logoff and Restart Manager reach a tray-hidden window, run the

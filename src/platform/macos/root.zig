@@ -313,6 +313,7 @@ extern fn native_sdk_appkit_open_external_url(host: *AppKitHost, url: [*]const u
 extern fn native_sdk_appkit_reveal_path(host: *AppKitHost, path: [*]const u8, path_len: usize) c_int;
 extern fn native_sdk_appkit_open_path(host: *AppKitHost, path: [*]const u8, path_len: usize, app: ?[*]const u8, app_len: usize) c_int;
 extern fn native_sdk_appkit_default_app(host: *AppKitHost, scheme: [*]const u8, scheme_len: usize, buffer: [*]u8, buffer_len: usize, out_len: *usize) c_int;
+extern fn native_sdk_appkit_web_engine_version(host: *AppKitHost, buffer: [*]u8, buffer_len: usize, out_len: *usize) c_int;
 extern fn native_sdk_appkit_add_recent_document(host: *AppKitHost, path: [*]const u8, path_len: usize) c_int;
 extern fn native_sdk_appkit_clear_recent_documents(host: *AppKitHost) c_int;
 extern fn native_sdk_appkit_set_credential(host: *AppKitHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, secret: [*]const u8, secret_len: usize) c_int;
@@ -901,6 +902,7 @@ pub const MacPlatform = struct {
                 .reveal_path_fn = revealPath,
                 .open_path_fn = openPath,
                 .default_app_fn = defaultApp,
+                .web_engine_info_fn = webEngineInfo,
                 .send_key_chord_fn = keyboard_input.sendKeyChord,
                 .keyboard_input_access_fn = keyboard_input.access,
                 .add_recent_document_fn = addRecentDocument,
@@ -2634,6 +2636,15 @@ fn defaultApp(context: ?*anyopaque, scheme: []const u8, buffer: []u8) anyerror![
         -2 => error.DefaultAppFailed,
         else => error.UnsupportedService,
     };
+}
+
+/// WKWebView's WebKit version, or Chromium's and CEF's under the CEF
+/// host; see `web_engine_version.h`.
+fn webEngineInfo(context: ?*anyopaque, buffer: []u8) anyerror!platform_mod.WebEngineInfo {
+    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    var len: usize = 0;
+    if (native_sdk_appkit_web_engine_version(self.host, buffer.ptr, buffer.len, &len) != 1 or len > buffer.len) return error.UnsupportedService;
+    return .{ .name = if (self.web_engine == .chromium) .chromium else .wkwebview, .version = buffer[0..len] };
 }
 
 fn addRecentDocument(context: ?*anyopaque, path: []const u8) anyerror!void {

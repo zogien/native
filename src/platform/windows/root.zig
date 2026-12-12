@@ -227,6 +227,7 @@ extern fn native_sdk_windows_open_external_url(host: *WindowsHost, url: [*]const
 extern fn native_sdk_windows_reveal_path(host: *WindowsHost, path: [*]const u8, path_len: usize) c_int;
 extern fn native_sdk_windows_open_path(host: *WindowsHost, path: [*]const u8, path_len: usize, app: ?[*]const u8, app_len: usize) c_int;
 extern fn native_sdk_windows_default_app(host: *WindowsHost, scheme: [*]const u8, scheme_len: usize, buffer: [*]u8, buffer_len: usize, out_len: *usize) c_int;
+extern fn native_sdk_windows_web_engine_version(host: *WindowsHost, buffer: [*]u8, buffer_len: usize, out_len: *usize) c_int;
 extern fn native_sdk_windows_show_open_dialog(host: *WindowsHost, opts: *const WindowsOpenDialogOpts, buffer: [*]u8, buffer_len: usize) WindowsOpenDialogResult;
 extern fn native_sdk_windows_show_save_dialog(host: *WindowsHost, opts: *const WindowsSaveDialogOpts, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_windows_show_message_dialog(host: *WindowsHost, opts: *const WindowsMessageDialogOpts) c_int;
@@ -557,6 +558,7 @@ pub const WindowsPlatform = struct {
                 .reveal_path_fn = revealPath,
                 .open_path_fn = openPath,
                 .default_app_fn = defaultApp,
+                .web_engine_info_fn = webEngineInfo,
                 .send_key_chord_fn = keyboard_input.sendKeyChord,
                 .keyboard_input_access_fn = keyboard_input.access,
                 .add_recent_document_fn = addRecentDocument,
@@ -1998,6 +2000,15 @@ fn defaultApp(context: ?*anyopaque, scheme: []const u8, buffer: []u8) anyerror![
         -2 => error.DefaultAppFailed,
         else => error.UnsupportedService,
     };
+}
+
+/// WebView2's runtime version, which the host reads without starting
+/// the engine (see `native_sdk_windows_web_engine_version`).
+fn webEngineInfo(context: ?*anyopaque, buffer: []u8) anyerror!platform_mod.WebEngineInfo {
+    const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
+    var len: usize = 0;
+    if (native_sdk_windows_web_engine_version(self.host, buffer.ptr, buffer.len, &len) != 1 or len > buffer.len) return error.UnsupportedService;
+    return .{ .name = .webview2, .version = buffer[0..len] };
 }
 
 fn addRecentDocument(context: ?*anyopaque, path: []const u8) anyerror!void {

@@ -89,6 +89,7 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
             const plan = builtin_coordination.route(self.builtin_coordination_policy.?, .platform, request.command);
             const result = switch (plan.verb()) {
                 .platform_supports => SystemServiceMethods.supportsFeatureFromJson(self, request.payload, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
+                .platform_webEngine => SystemServiceMethods.webEngineJson(self, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
                 else => return bridge.writeErrorResponse(response_buffer, request.id, .unknown_command, plan.unknownMessage()),
             };
             return bridge.writeSuccessResponse(response_buffer, request.id, result);
@@ -320,6 +321,8 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
             if (self.builtin_coordination_policy != null) return Self.dispatchCompiledPlatformBridgeCommand(self, request, result_buffer, response_buffer);
             const result = if (std.mem.eql(u8, request.command, "native-sdk.platform.supports"))
                 SystemServiceMethods.supportsFeatureFromJson(self, request.payload, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
+            else if (std.mem.eql(u8, request.command, "native-sdk.platform.webEngine"))
+                SystemServiceMethods.webEngineJson(self, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
             else
                 return bridge.writeErrorResponse(response_buffer, request.id, .unknown_command, "Unknown platform command");
             return bridge.writeSuccessResponse(response_buffer, request.id, result);

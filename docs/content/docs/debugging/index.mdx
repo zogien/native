@@ -69,6 +69,8 @@ The runtime emits structured trace records. Control verbosity with `TraceMode`:
   </tbody>
 </table>
 
+The `events` mode also keeps the `webview.engine` record that an app with a web layer writes once at startup. It names the WebView engine and its version (see [Engine Version](/docs/web-engines#engine-version)), so a user's log shows what their WebViews ran on.
+
 Enable at build time with `-Dtrace=true`, or parse from a string:
 
 ```zig

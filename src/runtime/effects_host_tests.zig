@@ -73,6 +73,7 @@ const HostMsg = union(enum) {
     reveal_path,
     open_path,
     default_app,
+    web_engine,
     send_chord,
     keyboard_access,
     replace,
@@ -164,6 +165,12 @@ fn hostUpdate(model: *HostModel, msg: HostMsg, fx: *HostEffects) void {
         .default_app => fx.hostRequest(.{
             .key = ask_key,
             .name = "native-sdk.os.defaultApp",
+            .payload = test_payload,
+            .on_result = HostEffects.hostMsg(.host_result),
+        }),
+        .web_engine => fx.hostRequest(.{
+            .key = ask_key,
+            .name = "native-sdk.platform.webEngine",
             .payload = test_payload,
             .on_result = HostEffects.hostMsg(.host_result),
         }),
@@ -490,6 +497,44 @@ test "defaultApp requests answer the platform's app id for a scheme" {
 
     h.harness.runtime.options.platform.services.default_app_fn = null;
     try requestThroughUpdate(&h, .default_app, "https");
+    try std.testing.expectEqualStrings("unsupported", h.app_state.model.bytesPrefix());
+}
+
+test "webEngine requests answer the engine name and version" {
+    var h = try Harness.create();
+    defer h.destroy();
+
+    // The null platform has no engine.
+    try requestThroughUpdate(&h, .web_engine, "");
+    try std.testing.expectEqual(@as(u32, 1), h.app_state.model.ok_count);
+    try std.testing.expectEqualStrings("none", h.app_state.model.bytesPrefix());
+
+    h.harness.null_platform.web_engine_info = .{ .name = .webview2, .version = "143.0.3650.80" };
+    try requestThroughUpdate(&h, .web_engine, "");
+    try std.testing.expectEqual(@as(u32, 2), h.app_state.model.ok_count);
+    try std.testing.expectEqualStrings("webview2 143.0.3650.80", h.app_state.model.bytesPrefix());
+
+    // A host that cannot tell the version still names the engine.
+    h.harness.null_platform.web_engine_info = .{ .name = .chromium };
+    try requestThroughUpdate(&h, .web_engine, "");
+    try std.testing.expectEqualStrings("chromium", h.app_state.model.bytesPrefix());
+
+    try requestThroughUpdate(&h, .web_engine, "x");
+    try std.testing.expectEqual(@as(u32, 1), h.app_state.model.err_count);
+    try std.testing.expectEqualStrings("invalid_request", h.app_state.model.bytesPrefix());
+
+    // A build without the web layer answers none and never asks the host.
+    h.harness.null_platform.web_engine_info = .{ .name = .webview2, .version = "143.0.3650.80" };
+    const queries = h.harness.null_platform.web_engine_query_count;
+    h.harness.runtime.options.web_layer = false;
+    try requestThroughUpdate(&h, .web_engine, "");
+    try std.testing.expectEqualStrings("none", h.app_state.model.bytesPrefix());
+    try std.testing.expectEqual(queries, h.harness.null_platform.web_engine_query_count);
+    h.harness.runtime.options.web_layer = true;
+
+    h.harness.runtime.options.platform.services.web_engine_info_fn = null;
+    try requestThroughUpdate(&h, .web_engine, "");
+    try std.testing.expectEqual(@as(u32, 2), h.app_state.model.err_count);
     try std.testing.expectEqualStrings("unsupported", h.app_state.model.bytesPrefix());
 }
 

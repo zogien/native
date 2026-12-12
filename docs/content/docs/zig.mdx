@@ -20,6 +20,7 @@ In a classic `sdk.App`, the system WebView owns the HTML and Zig owns the deskto
     <tr><td>File drops and application activation</td><td>Subscribe on the page to host events such as <code>drop:files</code> and <code>app:activate</code>.</td></tr>
     <tr><td>Second launches</td><td>Effects channel source <code>native-sdk.app.launches</code>, with optional confirmation via the <code>native-sdk.app.launchReply</code> request.</td></tr>
     <tr><td>Application updates</td><td>Effects requests under <code>native-sdk.updates.&#42;</code> and the <code>native-sdk.updates</code> status channel source.</td></tr>
+    <tr><td>WebView engine and version</td><td><code>runtime.webEngine(buffer)</code>, or the built-in <code>native-sdk.platform.webEngine</code> command from the page. See <a href="/docs/web-engines#engine-version">Engine Version</a>.</td></tr>
     <tr><td>Launch at login</td><td>Effects requests <code>native-sdk.launch-at-login.status</code> (empty payload) and <code>native-sdk.launch-at-login.set</code> (one byte, 1 to enable or 0 to disable). Forward the returned status or error to the page.</td></tr>
   </tbody>
 </table>
