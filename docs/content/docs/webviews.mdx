@@ -207,6 +207,13 @@ before it had a destination (the save dialog was cancelled, or `downloads` is
 its window cancels its downloads, open save dialogs included. On Windows, a
 download whose WebView2 browser process exits reports `failed`.
 
+macOS has one gap. If the WebView or its window closes after the user answers
+the save dialog but before the host has taken that answer (one turn of the main
+queue), the download is cancelled with no event at all. It had not reported
+`started`, so the app never had its id. Windows and Linux report `cancelled` for
+a close at that point. When the app quits, Windows and Linux report nothing more
+for downloads still open, and neither does macOS for one in that turn.
+
 ```js
 window.zero.on("download", ({ view, id, state, url, path }) => {
   if (state === "completed") showToast(`Saved to ${path}`);

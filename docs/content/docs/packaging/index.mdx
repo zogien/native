@@ -377,6 +377,8 @@ An app that embeds web content ships as an AppImage like any other: the Linux We
 
 WebKitGTK runs web content in a bubblewrap sandbox, and an app cannot turn it off. Ubuntu 23.10 and later restrict unprivileged user namespaces with AppArmor. On Ubuntu 24.04 nothing exempts bubblewrap, so the sandbox can start only when an AppArmor profile lets the app create user namespaces. Ubuntu ships such profiles only for apps installed at fixed paths, such as Epiphany and Google Chrome. Ubuntu 25.04 and later exempt bubblewrap itself.
 
+Whether a launch is blocked depends on what starts the app. Ubuntu 24.04's profile for Files (Nautilus) grants user namespaces, and an app opened from Files runs under it as `nautilus (unconfined)`, so its sandbox starts. Starting the app from a terminal, the app grid or the Dock gets no such profile and is blocked. To reproduce the problem, start the app from a terminal; opening it from Files hides it.
+
 Before creating a WebView, the Linux host runs bubblewrap to check that the sandbox can start. Once a check passes, it is not repeated. When it fails, the app keeps running but creates no WebView:
 
 - A window's main WebView reports `"launch_failed"` (see [Engine process exits](/docs/webviews#engine-process-exits)). Its load is kept: a reload checks again and loads it if the sandbox can start by then, for example after an administrator lifts the restriction.
