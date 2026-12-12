@@ -2057,6 +2057,15 @@ pub fn addAppArtifacts(b: *std.Build, dep: *std.Build.Dependency, app_options: A
         if (target.result.abi == .msvc) exe.entry = .{ .symbol_name = "mainCRTStartup" };
     }
     linkPlatform(b, dep, target, app_mod, exe, selected_platform, web_engine, web_layer, cef_dir, cef_auto_install);
+    if (target.result.os.tag == .windows) {
+        const manifest_dir = std.fs.path.dirname(appManifestPath(b, app_options.app_root, manifest_name)) orelse ".";
+        addWindowsResources(b, dep.builder, exe, .{
+            .icon = windowsIconSource(b, dep.builder, manifest_dir, app_config.icons),
+            .exe_name = app_options.name,
+            .product_name = app_config.display_name,
+            .version = app_config.version,
+        });
+    }
     const install = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&install.step);
 
@@ -2409,6 +2418,68 @@ fn markupDataObject(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
 fn addMacosInfoPlist(b: *std.Build, app_mod: *std.Build.Module, target: std.Build.ResolvedTarget, config: AppManifestBuildConfig) void {
     if (target.result.os.tag != .macos) return;
     config.privacy.embed(b, app_mod, config.dock_visible);
+}
+
+/// What addWindowsResources compiles into a Windows executable.
+pub const WindowsResourceOptions = struct {
+    /// A prebuilt .ico, or a square PNG/SVG the SDK's app-icon pipeline
+    /// renders into one (the same pipeline as `native package`).
+    icon: std.Build.LazyPath,
+    /// The executable's file name without `.exe`.
+    exe_name: []const u8,
+    /// FileDescription and ProductName: the name Task Manager and the
+    /// file's properties show for the app.
+    product_name: []const u8,
+    version: []const u8,
+};
+
+/// The app icon and version information compiled into a Windows
+/// executable (src/tooling/windows_resources.zig). Explorer, the taskbar,
+/// file properties and Task Manager read them from the .exe, and the
+/// Windows host gives windows and the tray the embedded icon when the
+/// app's icon_path cannot be loaded. `sdk` is the SDK's own builder
+/// (`dep.builder` in an app build). The build.zig `native init --frontend`
+/// writes carries a copy of this function. An icon that cannot be used
+/// (not square, an unsupported SVG, a broken .ico) warns and embeds the
+/// SDK's default icon, so a dev build keeps running; `native package`
+/// and `native validate` reject it.
+pub fn addWindowsResources(b: *std.Build, sdk: *std.Build, exe: *std.Build.Step.Compile, options: WindowsResourceOptions) void {
+    // A host tool, Debug: it compiles in seconds and renders the icon
+    // sizes in well under a second; the run is cached on its inputs.
+    const host = b.graph.host;
+    const geometry_mod = b.createModule(.{ .root_source_file = sdk.path("src/primitives/geometry/root.zig"), .target = host, .optimize = .Debug });
+    const app_icon_mod = b.createModule(.{ .root_source_file = sdk.path("src/primitives/canvas/app_icon.zig"), .target = host, .optimize = .Debug });
+    app_icon_mod.addImport("geometry", geometry_mod);
+    const tool_mod = b.createModule(.{ .root_source_file = sdk.path("src/tooling/windows_resources.zig"), .target = host, .optimize = .Debug });
+    tool_mod.addImport("app_icon", app_icon_mod);
+    const tool = b.addExecutable(.{ .name = "native-sdk-windows-resources", .root_module = tool_mod });
+    const run = b.addRunArtifact(tool);
+    const out = run.addOutputDirectoryArg("windows-resources");
+    run.addFileArg(options.icon);
+    run.addFileArg(sdk.path("assets/icon.ico"));
+    run.addArgs(&.{ options.exe_name, options.product_name, options.version });
+    exe.root_module.addWin32ResourceFile(.{ .file = out.path(b, "app.rc") });
+}
+
+/// The icon a Windows exe embeds: the manifest's first .ico (a prebuilt
+/// container wins untouched, as `native package` treats it), else its
+/// first PNG/SVG source, else the SDK's default icon, the fallback macOS
+/// packaging uses too. An entry whose file is missing is skipped.
+fn windowsIconSource(b: *std.Build, sdk: *std.Build, manifest_dir: []const u8, icons: []const []const u8) std.Build.LazyPath {
+    const preference = [_][]const []const u8{ &.{".ico"}, &.{ ".png", ".svg" } };
+    for (preference) |extensions| {
+        for (icons) |icon| {
+            if (std.fs.path.isAbsolute(icon)) continue;
+            const matches = for (extensions) |extension| {
+                if (icon.len >= extension.len and std.ascii.eqlIgnoreCase(icon[icon.len - extension.len ..], extension)) break true;
+            } else false;
+            if (!matches) continue;
+            const path = appPath(b, manifest_dir, icon);
+            b.build_root.handle.access(b.graph.io, path, .{}) catch continue;
+            return b.path(path);
+        }
+    }
+    return sdk.path("assets/icon.ico");
 }
 
 fn nativeSdkTarget(b: *std.Build, settings: macos_version.Settings, chromium: bool) std.Build.ResolvedTarget {
@@ -3120,6 +3191,12 @@ const AppManifestBuildConfig = struct {
     /// when app.zon declares no web use. `web_engine = "system"` alone is
     /// NOT web intent — it is the default in many canvas manifests.
     web_declaration: ?web_layer_contract.Declaration = null,
+    /// What a Windows exe carries in its version information and icon
+    /// (see addWindowsResources): the display name, the version, and the
+    /// manifest's icon list, relative to the manifest's directory.
+    display_name: []const u8 = "This app",
+    version: []const u8 = "0.0.0",
+    icons: []const []const u8 = &.{},
 };
 
 const ServicePackageConfig = struct {
@@ -3135,6 +3212,8 @@ const ServicePackageConfig = struct {
 const InferenceManifest = struct {
     name: []const u8 = "This app",
     display_name: ?[]const u8 = null,
+    version: []const u8 = "0.0.0",
+    icons: []const []const u8 = &.{},
     webview: struct {
         permissions: struct {
             camera: []const u8 = "ask",
@@ -3239,6 +3318,9 @@ fn appManifestBuildConfig(b: *std.Build, app_root: []const u8, manifest_name: []
         .updates_enabled = raw.updates != null,
         .sqlite_capability = hasManifestCapability(raw.capabilities, "store") or hasManifestCapability(raw.capabilities, "sqlite"),
         .web_declaration = web_layer_contract.manifestDeclaration(raw),
+        .display_name = raw.display_name orelse raw.name,
+        .version = raw.version,
+        .icons = raw.icons,
     };
 }
 

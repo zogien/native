@@ -24,6 +24,7 @@ pub const update = @import("update.zig");
 pub const zip_writer = @import("zip_writer.zig");
 pub const windows_installer = @import("windows_installer.zig");
 pub const windows_signing = @import("windows_signing.zig");
+pub const windows_resources = @import("windows_resources.zig");
 pub const linux_appimage = @import("linux_appimage.zig");
 
 test {

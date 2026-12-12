@@ -198,7 +198,7 @@ On macOS each external executable must contain every architecture reported by `l
 
 ## App icons
 
-Drop one square image in your project — `assets/icon.png` (1:1, ideally 1024x1024) or `assets/icon.svg` — list it in `icons`, and packaging generates what each platform needs: a complete `.icns` for macOS (with the platform's rounded-rectangle icon shape and margins applied automatically, so full-bleed artwork looks native in the Dock), a multi-size `.ico` for Windows, and hicolor PNG size sets for Linux, plus asset-catalog and launcher-mipmap images for the mobile host skeletons. Artwork that already has transparent corners is treated as pre-shaped and ships unmasked. For art-directed control, a prebuilt `.icns` (macOS) or `.ico` (Windows) in `icons` always wins untouched. The SDK generates these artifacts with its built-in rasterizer and encoders. `native validate` checks the source up front (square, decodable, large enough) with the same messages packaging prints.
+Drop one square image in your project — `assets/icon.png` (1:1, ideally 1024x1024) or `assets/icon.svg` — list it in `icons`, and packaging generates what each platform needs: a complete `.icns` for macOS (with the platform's rounded-rectangle icon shape and margins applied automatically, so full-bleed artwork looks native in the Dock), a multi-size `.ico` for Windows (also embedded in the executable, see [The executable's icon and version information](#the-executables-icon-and-version-information)), and hicolor PNG size sets for Linux, plus asset-catalog and launcher-mipmap images for the mobile host skeletons. Artwork that already has transparent corners is treated as pre-shaped and ships unmasked. For art-directed control, a prebuilt `.icns` (macOS) or `.ico` (Windows) in `icons` always wins untouched. The SDK generates these artifacts with its built-in rasterizer and encoders. `native validate` checks the source up front (square, decodable, large enough) with the same messages packaging prints.
 
 ### Layered icons on macOS
 
@@ -376,6 +376,15 @@ native package --target windows --manifest app.json --binary zig-out/bin/MyApp.e
 ```
 
 The packager copies the binary and assets into a distributable directory structure and writes a multi-size `app-icon.ico` generated from your icon source (or copies a prebuilt `.ico` from `.icons` untouched). When file associations or URL schemes are configured, the artifact also includes `install/register-file-types.ps1`, which registers the package-local executable under the current user's `HKCU\Software\Classes` registry keys.
+
+### The executable's icon and version information
+
+Every Windows build of the app executable embeds the app icon and version information: `native dev` and `native build`, and the `build.zig` that `native init` writes for zig-core and frontend apps. Explorer, the taskbar, the file's properties and Task Manager read them from the `.exe` itself, so a ZIP of the package or a copied executable shows the app's icon and name too.
+
+- **Icon.** The first `.ico` in `icons`, else the first PNG or SVG source rendered into a multi-size icon, else the SDK's default icon. An entry whose file does not exist is skipped. An icon the build cannot use (a PNG or SVG source that is not square or cannot be decoded, or a prebuilt `.ico` that is not a valid icon file) prints a warning, and the build embeds the SDK's default icon. `native validate` and `native package` reject an unusable PNG or SVG source. App windows and the tray icon use the runtime icon path (`assets/icon.png` by default) when it loads, and fall back to the embedded icon when it does not, such as in a frontend app whose package carries only its frontend build under `resources\`.
+- **Version information.** The display name (`display_name`, else `name`) as `FileDescription` and `ProductName`, the name Task Manager lists; `version` as `FileVersion` and `ProductVersion`, whose numeric fields take its leading major.minor.patch (`1.4.0-beta.2` becomes 1.4.0.0); and the executable's file name as `OriginalFilename`.
+
+The executable's embedded application manifest also declares per-monitor DPI awareness, so the window and its WebView render at the display's scale instead of being stretched, and binds the common-controls v6 library.
 
 The artifact keeps the executable in `bin\` and mirrors the asset tree at its app-relative path under `resources\` (`resources\assets\`, or `resources\dist\` for frontend assets). When the executable runs from `bin\`, the packaged app reads relative asset paths such as `assets/fonts/mono.ttf`, and serves a relative WebView asset root, from that `resources\` directory, whatever the working directory of the launch. A development binary outside `bin\`, or an asset missing from the package, keeps resolving against the working directory. Linux artifacts and AppImages use the same layout, for startup asset reads and the WebView asset root alike.
 
