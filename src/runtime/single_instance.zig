@@ -337,6 +337,9 @@ pub fn launchReply(token: []const u8, accepted: bool, reason: []const u8) ?[]con
 
 pub const LauncherInfo = struct {
     version: []const u8,
+    /// The later process's absolute executable path. A Linux launch from
+    /// an AppImage reports the AppImage file instead: the executable it
+    /// ran lives in a mount that disappears once that process exits.
     executable_path: []const u8,
 };
 
@@ -1042,7 +1045,27 @@ fn executablePath(io: std.Io, out: []u8) ?[]const u8 {
     // Zig resolves _NSGetExecutablePath on macOS and reads /proc/self/exe
     // on Linux. A full readlink buffer may hold a truncated path.
     const n = std.process.executablePath(io, out) catch return null;
-    return if (n > 0 and n < out.len) out[0..n] else null;
+    if (n == 0 or n >= out.len) return null;
+    if (comptime builtin.os.tag == .linux) return launcherPath(out[0..n], Posix.env("APPIMAGE"), Posix.env("APPDIR"));
+    return out[0..n];
+}
+
+/// The path that names a launch on Linux. The AppImage runtime mounts the
+/// image, sets `APPDIR` to the mount and `APPIMAGE` to the file the user
+/// started, and runs the app from inside the mount, which goes away when
+/// the launcher exits. A launcher inside `APPDIR` therefore reports the
+/// AppImage file; anything else, including a process that only inherited
+/// the variables from an AppImage that started it, reports `executable`.
+/// The GTK host's `native_sdk_launch_path` applies the same rule.
+fn launcherPath(executable: []const u8, appimage: ?[]const u8, appdir: ?[]const u8) []const u8 {
+    const image = appimage orelse return executable;
+    var mount = appdir orelse return executable;
+    if (!std.fs.path.isAbsolutePosix(image) or !std.fs.path.isAbsolutePosix(mount)) return executable;
+    while (mount.len > 1 and mount[mount.len - 1] == '/') mount = mount[0 .. mount.len - 1];
+    // "/" is no AppImage mount: every path would lie under it.
+    if (mount.len == 1) return executable;
+    if (!std.mem.startsWith(u8, executable, mount) or executable.len <= mount.len or executable[mount.len] != '/') return executable;
+    return image;
 }
 
 fn listenerMain(pipe: win.HANDLE) void {
@@ -1559,6 +1582,35 @@ test "a launch that does not fit encodes to nothing" {
     try testing.expect(writer.bytes() == null);
     writer.addArgument("");
     try testing.expect(writer.bytes() == null);
+}
+
+test "a launcher inside its AppImage mount reports the AppImage file" {
+    const image = "/home/u/Apps/Demo.AppImage";
+    const inside = "/tmp/.mount_abc/usr/bin/demo";
+    try testing.expectEqualStrings(image, launcherPath(inside, image, "/tmp/.mount_abc"));
+    try testing.expectEqualStrings(image, launcherPath(inside, image, "/tmp/.mount_abc/"));
+    try testing.expectEqualStrings(image, launcherPath(inside, image, "/tmp/.mount_abc//"));
+}
+
+test "a launcher outside APPDIR, or without a complete AppImage environment, reports itself" {
+    const image = "/home/u/Apps/Demo.AppImage";
+    const inside = "/tmp/.mount_abc/usr/bin/demo";
+    // Inherited from an AppImage that started this process.
+    try testing.expectEqualStrings("/usr/bin/demo", launcherPath("/usr/bin/demo", image, "/tmp/.mount_abc"));
+    // A lookalike mount name is not a directory boundary.
+    try testing.expectEqualStrings(inside, launcherPath(inside, image, "/tmp/.mount_ab"));
+    try testing.expectEqualStrings(inside, launcherPath(inside, image, "/tmp/.mount_abc/usr/bin/demo"));
+    // Missing, empty or relative variables.
+    try testing.expectEqualStrings(inside, launcherPath(inside, null, "/tmp/.mount_abc"));
+    try testing.expectEqualStrings(inside, launcherPath(inside, image, null));
+    try testing.expectEqualStrings(inside, launcherPath(inside, null, null));
+    try testing.expectEqualStrings(inside, launcherPath(inside, "", "/tmp/.mount_abc"));
+    try testing.expectEqualStrings(inside, launcherPath(inside, "Demo.AppImage", "/tmp/.mount_abc"));
+    try testing.expectEqualStrings(inside, launcherPath(inside, image, "tmp/.mount_abc"));
+    try testing.expectEqualStrings(inside, launcherPath(inside, image, ""));
+    // The root holds every path, so it names no mount.
+    try testing.expectEqualStrings(inside, launcherPath(inside, image, "/"));
+    try testing.expectEqualStrings(inside, launcherPath(inside, image, "//"));
 }
 
 test "every notification result has its own exit code and only delivery exits zero" {

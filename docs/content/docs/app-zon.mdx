@@ -330,7 +330,7 @@ A launch is at most 4096 bytes. The runtime waits about 5 seconds (polled every 
 
 ### Launcher information
 
-Open the source with `utf8Bytes("info")` to receive the later process's manifest version and absolute executable path. Use `utf8Bytes("confirm,info")` to request both launcher information and application confirmation. Empty and `confirm` source payloads keep their existing byte layouts.
+Open the source with `utf8Bytes("info")` to receive the later process's manifest version and absolute executable path. On Linux, a launch from an AppImage reports the AppImage file: the executable it ran sits in the image's mount, which disappears once that process exits. Use `utf8Bytes("confirm,info")` to request both launcher information and application confirmation. Empty and `confirm` source payloads keep their existing byte layouts.
 
 ```ts
 import { parseLaunch } from "@native-sdk/core/events";
