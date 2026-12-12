@@ -1,6 +1,7 @@
 #include "gtk_host.h"
 #include "alert_text.h"
 #include "../dialog_buttons.h"
+#include "../external_url_policy.h"
 #include "gtk_pixels.h"
 
 #include <gtk/gtk.h>
@@ -2076,7 +2077,20 @@ static void native_sdk_clear_window(native_sdk_gtk_window_t *win) {
 static char *native_sdk_origin_for_uri(const char *uri) {
     if (!uri || !uri[0]) return g_strdup("zero://inline");
     const char *scheme_end = strstr(uri, "://");
-    if (!scheme_end) return g_strdup("zero://inline");
+    if (!scheme_end) {
+        /* No authority. about:, data: and blob: are inline content; any
+         * other scheme (mailto:, tel:) names another app, so it is
+         * "<scheme>://local" as the macOS host names it, and the app's own
+         * zero://inline never covers it: external_links decides. */
+        const size_t uri_len = strlen(uri);
+        const size_t scheme_len = native_sdk_url_scheme_length(uri, uri_len);
+        if (scheme_len == 0 || native_sdk_url_scheme_is(uri, scheme_len, "about") || native_sdk_url_scheme_is(uri, scheme_len, "data") || native_sdk_url_scheme_is(uri, scheme_len, "blob"))
+            return g_strdup("zero://inline");
+        char *scheme = g_ascii_strdown(uri, (gssize)scheme_len);
+        char *origin = g_strdup_printf("%s://local", scheme);
+        g_free(scheme);
+        return origin;
+    }
     size_t scheme_len = (size_t)(scheme_end - uri);
     if (scheme_len == 5 && strncmp(uri, "about", 5) == 0) {
         return g_strdup("zero://inline");
@@ -2116,6 +2130,26 @@ static int native_sdk_policy_list_matches(char **values, int count, const char *
             size_t prefix_len = len - 1;
             matched = uri && native_sdk_policy_wildcard_prefix_has_path(value, prefix_len) && strncmp(uri, value, prefix_len) == 0;
         }
+    }
+    g_free(origin);
+    return matched;
+}
+
+/* security.navigation.external_links.allowed_urls against a URL a page
+ * navigates to or asks a new window for, by the rules in
+ * ../external_url_policy.h: "*" is every http(s) URL, other schemes only
+ * when an entry names them. An entry that is exactly an http(s) URL's
+ * origin, such as https://example.com, also allows the URL, as it always
+ * has for page links (app code's openExternalUrl matches it exactly). */
+static int native_sdk_external_list_matches(char **values, int count, const char *uri) {
+    if (!uri) return 0;
+    const size_t uri_len = strlen(uri);
+    const int web = native_sdk_url_is_web(uri, uri_len);
+    char *origin = web ? native_sdk_origin_for_uri(uri) : NULL;
+    int matched = 0;
+    for (int i = 0; i < count && !matched; i++) {
+        const char *value = values[i];
+        matched = native_sdk_external_url_entry_matches(value, strlen(value), uri, uri_len) || (origin && strcmp(value, origin) == 0);
     }
     g_free(origin);
     return matched;
@@ -3239,7 +3273,7 @@ static void native_sdk_refuse_new_window(native_sdk_gtk_window_t *win, const cha
     char *origin = blank ? NULL : native_sdk_origin_for_uri(policy_uri);
     const int own = blank || (origin && native_sdk_window_allows_asset_origin(win, origin)) ||
         native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, policy_uri);
-    if (!own && host->external_link_action == 1 && native_sdk_policy_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
+    if (!own && host->external_link_action == 1 && native_sdk_external_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
         native_sdk_open_external_uri(win->gtk_window, uri);
         g_free(origin);
         return;
@@ -3288,7 +3322,7 @@ static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *
         return TRUE;
     }
 
-    if (host->external_link_action == 1 && native_sdk_policy_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
+    if (host->external_link_action == 1 && native_sdk_external_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
         native_sdk_open_external_uri(win->gtk_window, uri);
         webkit_policy_decision_ignore(decision);
         return TRUE;
@@ -3320,7 +3354,7 @@ static gboolean on_webview_decide_policy(WebKitWebView *web_view, WebKitPolicyDe
         webkit_policy_decision_use(decision);
         return TRUE;
     }
-    if (host->external_link_action == 1 && native_sdk_policy_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
+    if (host->external_link_action == 1 && native_sdk_external_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
         native_sdk_open_external_uri(win->gtk_window, uri);
     }
     webkit_policy_decision_ignore(decision);

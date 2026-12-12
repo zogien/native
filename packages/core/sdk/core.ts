@@ -91,8 +91,10 @@ import { type ImageIdentity } from "./internal/image_identity.ts";
 //   Cmd.showNotification({ id?, title, subtitle?, body?, actionLabel?, actionCommand?, activationCommand? })
 //                                fire-and-forget desktop notification; the OS
 //                                remains authoritative over final delivery
-//   Cmd.openExternalUrl(url)      open an allowed HTTP(S) URL in the system
-//                                browser; denied/invalid URLs fail closed
+//   Cmd.openExternalUrl(url)      open an allowed URL with the system (HTTP(S)
+//                                in the browser, a named scheme such as
+//                                mailto: in its app); denied/invalid URLs
+//                                fail closed
 //   Cmd.revealPath(path)          reveal a path in the system file manager;
 //                                invalid/unavailable requests fail closed
 //   Cmd.openPath(path, { app? }, { key?, ok, err })
@@ -2009,9 +2011,11 @@ export const Cmd = {
     };
   },
 
-  /// Open an HTTP(S) URL in the user's system browser. Fire-and-forget: the
-  /// runtime validates the URL and enforces `external_links`; invalid,
-  /// denied, or unavailable requests fail closed.
+  /// Open a URL with the system: HTTP(S) in the user's browser, another
+  /// scheme (such as `mailto:`) in the app registered for it. Fire-and-forget:
+  /// the runtime validates the URL and enforces `external_links`, where `*`
+  /// covers HTTP(S) only and other schemes must be named (`mailto:*`);
+  /// invalid, denied, or unavailable requests fail closed.
   openExternalUrl(url: Uint8Array): Cmd<never> {
     return { op: "host_bytes", name: "native-sdk.os.openUrl", payload: url };
   },

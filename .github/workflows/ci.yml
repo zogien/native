@@ -119,6 +119,11 @@ jobs:
       - run: zig build test-macos-webview-page-ui
       - run: zig build test-macos-webview-downloads
       - run: zig build test-macos-webview-new-windows
+      # External links in system WebViews: "*" opens http(s) URLs only,
+      # other schemes open when external_links names them, for page
+      # navigations and window.open alike, plus the shared rule matrix.
+      - run: zig build test-macos-webview-external-links
+      - run: zig build test-external-url-policy
       - run: zig build test-macos-open-path
       - name: Hand off a second launch to its owning core
         run: python3 tests/single-instance/probe.py
@@ -222,6 +227,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
       - name: Test message dialog button roles and GTK text layout
         run: zig build test-message-dialog-layout
+      - name: Test which URLs the GTK host hands to the system as external links
+        run: zig build test-linux-external-links
       - run: zig build test-webview-system-link -Dplatform=linux
       # Declare-to-use, proven on real Linux executables WITH the
       # WebKitGTK dev package installed — the seam, not the environment:
@@ -274,6 +281,12 @@ jobs:
       # and middle clicks open no WebView2 popup; an allowed external URL goes
       # to the (replaced) system browser once, everything else nowhere.
       - run: zig build test-windows-webview-new-windows
+      # External links in the same host, clicked through DevTools Protocol
+      # input: "*" opens http(s) URLs only, other schemes open when
+      # external_links names them, for page navigations and window.open
+      # alike; then the shared rule matrix on this compiler.
+      - run: zig build test-windows-webview-external-links
+      - run: zig build test-external-url-policy
       # Session end against the same host, sent from a second process:
       # logoff and Restart Manager reach a tray-hidden window, run the
       # stop hook once, and unwind a dialog the app has open first.

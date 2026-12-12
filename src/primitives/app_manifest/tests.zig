@@ -812,10 +812,61 @@ test "security validation catches invalid navigation and external policies" {
     } });
 
     try std.testing.expectError(error.InvalidUrl, validateSecurity(.{ .navigation = .{ .allowed_origins = &.{"bad origin"} } }));
-    try std.testing.expectError(error.InvalidUrl, validateSecurity(.{ .navigation = .{ .external_links = .{ .allowed_urls = &.{"ssh://example.com"} } } }));
     try std.testing.expectError(error.InvalidUrl, validateSecurity(.{ .navigation = .{ .external_links = .{ .allowed_urls = &.{"https://example.com*"} } } }));
     for ([_][]const u8{ "https://*.example.com/*", "https://*/*", "https://*/", "https://example.com/*/docs" }) |pattern| {
         try std.testing.expectError(error.InvalidUrl, validateSecurity(.{ .navigation = .{ .external_links = .{ .allowed_urls = &.{pattern} } } }));
+    }
+}
+
+test "security validation accepts other schemes only when an entry names them" {
+    try validateSecurity(.{ .navigation = .{ .external_links = .{
+        .action = .open_system_browser,
+        .allowed_urls = &.{ "*", "mailto:*", "tel:*", "zoommtg:*", "ms-settings:*", "x-app.v2+beta:*", "https:*", "mailto:support@example.com", "zoommtg://zoom.us/join?confno=1", "ssh://example.com" },
+    } } });
+    for ([_][]const u8{
+        // Never external, in any form.
+        "javascript:*",
+        "data:*",
+        "blob:*",
+        "file:*",
+        "about:*",
+        "zero:*",
+        "javascript:alert(1)",
+        "data:text/html,x",
+        "blob:https://a/x",
+        "file:///etc/passwd",
+        "about:blank",
+        "zero://app/index.html",
+        // One-letter schemes are Windows drive letters.
+        "c:*",
+        "c:/Windows/notepad.exe",
+        // Lowercase scheme names only, as WebViews report them.
+        "MAILTO:*",
+        "Mailto:support@example.com",
+        "HTTP://example.com",
+        // Prefixes stay http(s); a scheme wildcard covers the whole scheme.
+        "zoommtg://*",
+        "zoommtg://zoom.us/*",
+        "mailto:support@*",
+        "https://*",
+        // Not a scheme, or nothing after it.
+        ":*",
+        "1mailto:*",
+        "mail to:*",
+        "mailto:",
+        "mailto",
+        "http:example.com",
+        // Bytes no URL carries.
+        "mailto:a b@example.com",
+        "tel:\x00",
+        "mailto:*x",
+    }) |pattern| {
+        validateSecurity(.{ .navigation = .{ .external_links = .{ .allowed_urls = &.{pattern} } } }) catch |err| {
+            try std.testing.expectEqual(error.InvalidUrl, err);
+            continue;
+        };
+        std.debug.print("accepted external_links entry: {s}\n", .{pattern});
+        return error.TestUnexpectedResult;
     }
 }
 

@@ -15,7 +15,7 @@ fn result(a: anytype, b: anytype) !void {
     };
     try exact(left, try b);
 }
-const corpus = [_][]const u8{ "", "window", "Window", "window\x00", "clipboard", "*", "**", "zero://inline", "zero://app", "https://a", "https://a/", "https://a/*", "https://a*", "https://a.evil/x", "https://a/x", "http://a/one*", "http://a/one/two", "http://a/*/two*", "HTTPS://a/*", "https:///*", "https:///x", "odd://a/*", "\xff\x00\xfe" };
+const corpus = [_][]const u8{ "", "window", "Window", "window\x00", "clipboard", "*", "**", "zero://inline", "zero://app", "https://a", "https://a/", "https://a/*", "https://a*", "https://a.evil/x", "https://a/x", "http://a/one*", "http://a/one/two", "http://a/*/two*", "HTTPS://a/*", "https:///*", "https:///x", "odd://a/*", "\xff\x00\xfe", "mailto:*", "MAILTO:a", "mailto:a", "zoommtg:*", "zoommtg://z/j", "https:*", "file:*", "file:///a", "javascript:*", "javascript:x", "data:x", "blob:*", "blob:https://a/x", "about:blank", "zero:*", "c:*", "c:/x", "1a:*", ":*" };
 test "compiled authorization preserves complete exact grants and origin wildcard scopes" {
     for (corpus) |a| for (corpus) |b| {
         try exact(sdk.security.hasPermission(&.{ a, a }, b), policy.hasPermission(compiled, &.{ a, a }, b));
@@ -78,6 +78,8 @@ test "compiled authorization preserves builtin policy precedence and compatibili
 test "compiled authorization preserves external admission precedence and exact field boundaries" {
     const value = sdk.security.ExternalLinkPolicy{ .action = .open_system_browser, .allowed_urls = &.{"*"} };
     for (corpus) |url| try result(policy.validateExternalUrl(null, value, url), policy.validateExternalUrl(compiled, value, url));
+    const named = sdk.security.ExternalLinkPolicy{ .action = .open_system_browser, .allowed_urls = &.{ "*", "mailto:*", "javascript:*", "file:*", "c:*" } };
+    for (corpus) |url| try result(policy.validateExternalUrl(null, named, url), policy.validateExternalUrl(compiled, named, url));
     for ([_][]const u8{ "http://", "http://a/\x00", "http://a/\x7f", "http://a/\xff", "https://a/ x" }) |url| for ([_]sdk.security.ExternalLinkAction{ .deny, .open_system_browser }) |action| try result(policy.validateExternalUrl(null, .{ .action = action, .allowed_urls = &.{"*"} }, url), policy.validateExternalUrl(compiled, .{ .action = action, .allowed_urls = &.{"*"} }, url));
     const bytes = try std.testing.allocator.alloc(u8, sdk.platform.max_external_url_bytes + 1);
     defer std.testing.allocator.free(bytes);

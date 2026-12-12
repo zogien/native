@@ -36,6 +36,7 @@
 #include "gpu_surface_renderer.h"
 #include "../webview_window_drag.h"
 #include "../dialog_buttons.h"
+#include "../external_url_policy.h"
 
 /* NATIVE_SDK_ALLOW_WEBVIEW2_STUB is the build graph's declaration that
  * this app uses no web layer, and it wins over header visibility: on a
@@ -1500,7 +1501,17 @@ static std::vector<std::string> parseNewlineList(const char *bytes, size_t len) 
 static std::string originForUrl(const std::string &url) {
     if (url.empty() || url.rfind("about:", 0) == 0) return "zero://inline";
     size_t scheme_end = url.find("://");
-    if (scheme_end == std::string::npos) return "zero://inline";
+    if (scheme_end == std::string::npos) {
+        /* No authority. about:, data: and blob: are inline content; any
+         * other scheme (mailto:, tel:, ms-settings:) names another app, so
+         * it is "<scheme>://local" as the macOS host names it, and the
+         * app's own zero://inline never covers it: external_links decides. */
+        const size_t scheme_len = native_sdk_url_scheme_length(url.data(), url.size());
+        if (scheme_len == 0 || native_sdk_url_scheme_is(url.data(), scheme_len, "about") || native_sdk_url_scheme_is(url.data(), scheme_len, "data") || native_sdk_url_scheme_is(url.data(), scheme_len, "blob")) return "zero://inline";
+        std::string origin = url.substr(0, scheme_len);
+        for (char &ch : origin) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return origin + "://local";
+    }
     if (url.compare(0, scheme_end, "file") == 0) return "file://local";
     size_t host_start = scheme_end + 3;
     size_t host_end = host_start;
@@ -1774,6 +1785,22 @@ static bool policyListMatches(const std::vector<std::string> &values, const std:
             const std::string prefix = value.substr(0, value.size() - 1);
             if (policyWildcardPrefixHasPath(prefix) && url.rfind(prefix, 0) == 0) return true;
         }
+    }
+    return false;
+}
+
+/* security.navigation.external_links.allowed_urls against a URL a page
+ * navigates to or asks a new window for, by the rules in
+ * ../external_url_policy.h: "*" is every http(s) URL, other schemes only
+ * when an entry names them. An entry that is exactly an http(s) URL's
+ * origin, such as https://example.com, also allows the URL, as it always
+ * has for page links (app code's openExternalUrl matches it exactly). */
+static bool externalListMatches(const std::vector<std::string> &values, const std::string &url) {
+    const bool web = native_sdk_url_is_web(url.data(), url.size()) != 0;
+    const std::string origin = web ? originForUrl(url) : std::string();
+    for (const std::string &value : values) {
+        if (native_sdk_external_url_entry_matches(value.data(), value.size(), url.data(), url.size())) return true;
+        if (web && value == origin) return true;
     }
     return false;
 }
@@ -7242,7 +7269,7 @@ static void refuseNewWindow(Host *host, const ChildWebView *webview, const std::
     const std::string policy_uri = uri.rfind("blob:", 0) == 0 ? uri.substr(5) : uri;
     const bool blank = policy_uri.empty() || policy_uri.rfind("about:", 0) == 0;
     const bool own = blank || (webview && isInternalAssetUrl(*webview, policy_uri)) || policyListMatches(host->allowed_origins, policy_uri);
-    if (!own && host->external_link_action == 1 && policyListMatches(host->allowed_external_urls, uri)) {
+    if (!own && host->external_link_action == 1 && externalListMatches(host->allowed_external_urls, uri)) {
         DeferredWebViewEvent event;
         event.kind = DeferredWebViewEvent::Kind::OpenExternal;
         event.url = uri_wide;
@@ -7592,7 +7619,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 auto found = host->webviews.find(key);
                                 if (found != host->webviews.end() && isInternalAssetUrl(found->second, uri)) return S_OK;
                                 if (uri.empty() || uri.rfind("about:", 0) == 0 || policyListMatches(host->allowed_origins, uri)) return S_OK;
-                                if (host->external_link_action == 1 && policyListMatches(host->allowed_external_urls, uri)) {
+                                if (host->external_link_action == 1 && externalListMatches(host->allowed_external_urls, uri)) {
                                     DeferredWebViewEvent event;
                                     event.kind = DeferredWebViewEvent::Kind::OpenExternal;
                                     event.url = uri_wide;

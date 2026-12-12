@@ -324,14 +324,14 @@ Unknown main-frame navigations are blocked unless the external-link policy expli
 
 ## External links
 
-External links are denied by default. To open links in the system browser, opt in and list allowed URLs:
+External links are denied by default. To hand links to the system (web URLs to the default browser, other schemes to the app registered for them), opt in and list the allowed URLs:
 
 ```zig
 .security = .{
     .navigation = .{
         .external_links = .{
             .action = "open_system_browser",
-            .allowed_urls = .{ "https://example.com/docs/*" },
+            .allowed_urls = .{ "https://example.com/docs/*", "mailto:*" },
         },
     },
 },
@@ -341,9 +341,49 @@ Do not allow broad external patterns for pages that can be influenced by remote 
 
 The same rule answers a page that asks for a new window with a `target="_blank"` link or `window.open`: an allowed external URL opens in the system browser, and nothing else opens. See [Links that open a new window](/docs/webviews#links-that-open-a-new-window).
 
-Each entry is an exact HTTP(S) URL, `*` to allow every HTTP(S) URL, or an HTTP(S) prefix ending in a single `*` after the host and a `/`. A `*` in the hostname or anywhere before the final character is invalid; `native check` rejects it. For example, `https://example.com/docs/*` allows paths under `/docs/`, but not `https://example.com/docs` or the bare origin. List those URLs separately if needed.
+Each entry takes one of these forms:
 
-The same policy gates `Cmd.openExternalUrl(...)`, `runtime.openExternalUrl(...)`, and `window.zero.os.openUrl(...)`. A bridge grant for `native-sdk.os.openUrl` is not enough by itself; the URL must also match `external_links.allowed_urls`. A denied `Cmd.openExternalUrl(...)` emits a warning in the app's stderr output; `window.zero.os.openUrl(...)` returns an error to the caller.
+<table>
+  <thead>
+    <tr>
+      <th>Entry</th>
+      <th>Allows</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>&#42;</code></td>
+      <td>Every <code>http:</code> and <code>https:</code> URL, and no other scheme</td>
+    </tr>
+    <tr>
+      <td><code>scheme:&#42;</code>, such as <code>mailto:&#42;</code>, <code>tel:&#42;</code> or <code>zoommtg:&#42;</code></td>
+      <td>Every URL of that scheme</td>
+    </tr>
+    <tr>
+      <td>An HTTP(S) prefix ending in a single <code>&#42;</code> after the host and a <code>/</code>, such as <code>https://example.com/docs/&#42;</code></td>
+      <td>The URLs that start with everything before the <code>&#42;</code>: paths under <code>/docs/</code>, but not <code>https://example.com/docs</code> or the bare origin. List those separately if needed.</td>
+    </tr>
+    <tr>
+      <td>Any other URL, such as <code>https://example.com/pricing</code> or <code>mailto:support@example.com</code></td>
+      <td>That URL</td>
+    </tr>
+  </tbody>
+</table>
+
+A URL of any other scheme opens only when an entry names that scheme: `*` does not cover `mailto:`, `tel:` or an app's custom scheme. Write scheme names in lowercase. `*` and `scheme:*` entries match a URL's scheme without regard to case; other entries compare the URL as written. `native check` rejects the entries that would mean nothing:
+
+- a `*` in the hostname or anywhere before the final character;
+- a prefix wildcard for another scheme, such as `zoommtg://zoom.us/*` (use `zoommtg:*`);
+- an uppercase scheme name;
+- `javascript:`, `data:`, `blob:`, `file:`, `about:` and `zero:` entries, and one-letter schemes, which are Windows drive letters such as `C:`.
+
+URLs of those schemes never open as external links, whatever the list says. To open a local file, use `openPath` (see [Capabilities](/docs/capabilities)), which requires the `filesystem` permission.
+
+Earlier releases matched `*` against every scheme for page links, so a page could open `mailto:` links, or any URL a system app registered, through it. On Windows and Linux, a link with no `//` after its scheme, such as `mailto:` or `tel:`, also counted as the app's own inline content and was left to the WebView engine. Such links now follow `external_links` on every platform, unless `allowed_origins` contains `*`, which leaves every URL to the WebView. An app that relies on them opening lists their schemes, for example `"allowed_urls": ["*", "mailto:*", "tel:*"]`.
+
+For links on a page, an entry that is exactly an HTTP(S) origin, such as `https://example.com`, also allows that origin's other pages.
+
+The same policy gates `Cmd.openExternalUrl(...)`, `runtime.openExternalUrl(...)`, and `window.zero.os.openUrl(...)`, with the same entries: a `mailto:` URL opens when an entry names `mailto:`. These match an origin-only entry exactly, so list the URLs app code opens, or a prefix such as `https://example.com/*`. A bridge grant for `native-sdk.os.openUrl` is not enough by itself; the URL must also match `external_links.allowed_urls`. A URL with no scheme, one of the schemes above that never opens, or spaces or control characters is invalid. A denied or invalid `Cmd.openExternalUrl(...)` emits a warning in the app's stderr output; `window.zero.os.openUrl(...)` returns an error to the caller.
 
 ## CSP guidance
 
@@ -397,7 +437,7 @@ For dev servers, extend `connect-src` only to the local dev origin and WebSocket
     <tr>
       <td>External links</td>
       <td>Denied</td>
-      <td>Explicit action + URL prefix list</td>
+      <td>Explicit action + URL list; <code>&#42;</code> covers HTTP(S) only, other schemes are named</td>
     </tr>
     <tr>
       <td>Permissions</td>

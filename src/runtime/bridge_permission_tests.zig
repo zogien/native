@@ -273,7 +273,8 @@ test "runtime validates native OS actions before platform dispatch" {
     try std.testing.expectEqualStrings("All checks passed.", harness.null_platform.lastNotificationBody());
 
     try std.testing.expectError(error.NavigationDenied, harness.runtime.openExternalUrl("https://example.com/docs"));
-    try std.testing.expectError(error.InvalidExternalUrl, harness.runtime.openExternalUrl("mailto:hello@example.com"));
+    try std.testing.expectError(error.NavigationDenied, harness.runtime.openExternalUrl("mailto:hello@example.com"));
+    try std.testing.expectError(error.InvalidExternalUrl, harness.runtime.openExternalUrl("hello@example.com"));
 
     const allowed_urls = [_][]const u8{"https://example.com/*"};
     harness.runtime.options.security.navigation.external_links = .{
@@ -282,6 +283,24 @@ test "runtime validates native OS actions before platform dispatch" {
     };
     try harness.runtime.openExternalUrl("https://example.com/docs");
     try std.testing.expectEqualStrings("https://example.com/docs", harness.null_platform.lastExternalUrl());
+
+    // "*" is every http(s) URL; another scheme opens only when an entry
+    // names it, and script, data, local and app URLs never open.
+    const wildcard_urls = [_][]const u8{ "*", "mailto:*", "javascript:*", "file:*" };
+    harness.runtime.options.security.navigation.external_links = .{
+        .action = .open_system_browser,
+        .allowed_urls = &wildcard_urls,
+    };
+    try harness.runtime.openExternalUrl("https://other.example/page");
+    try std.testing.expectEqualStrings("https://other.example/page", harness.null_platform.lastExternalUrl());
+    try harness.runtime.openExternalUrl("mailto:hello@example.com");
+    try std.testing.expectEqualStrings("mailto:hello@example.com", harness.null_platform.lastExternalUrl());
+    try std.testing.expectError(error.NavigationDenied, harness.runtime.openExternalUrl("zoommtg://zoom.us/join?confno=1"));
+    try std.testing.expectError(error.NavigationDenied, harness.runtime.openExternalUrl("smb://server/share"));
+    for ([_][]const u8{ "javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "blob:https://a/x", "about:blank", "zero://app/index.html", "C:/Windows/notepad.exe" }) |url| {
+        try std.testing.expectError(error.InvalidExternalUrl, harness.runtime.openExternalUrl(url));
+    }
+    try std.testing.expectEqualStrings("mailto:hello@example.com", harness.null_platform.lastExternalUrl());
 
     try std.testing.expectError(error.InvalidRevealPath, harness.runtime.revealPath(""));
     try harness.runtime.revealPath("/tmp/native-sdk-example.txt");
