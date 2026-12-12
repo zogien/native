@@ -362,7 +362,7 @@ The event identifies the view by `windowId` and `label`. `process` is `"content"
 | WKWebView | `"unknown"` | `null` |
 | Chromium (CEF) | Termination status | CEF's error code |
 | WebView2 | Failure reason | Process exit code; the HRESULT for `"launch_failed"` |
-| WebKitGTK | `"crashed"`, `"out_of_memory"` or `"killed"` | `null` |
+| WebKitGTK | `"crashed"`, `"out_of_memory"` or `"killed"`; `"launch_failed"` when the sandbox cannot start ([WebViews on Ubuntu 24.04](/docs/packaging#webviews-on-ubuntu-2404)) | `null` |
 
 On Windows, every WebView in an app shares one WebView2 browser process. When it exits, each view reports its own event. A browser process that shuts down without failing, as WebView2's does once every view's engine is closed, reports `"exited"` with no `platformCode`. Recovering a view starts a new browser process once the old one has released the profile folder. A WebView whose engine fails to start reports `"launch_failed"` and stays in place, so a reload can try again. If WebView2 closes one view's engine while other views keep the browser process running, nothing is reported; reloading or navigating that view starts a new engine.
 

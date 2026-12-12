@@ -369,6 +369,35 @@ To build without a download, pass the runtime file with `--appimage-runtime <pat
 
 An app that embeds web content ships as an AppImage like any other: the Linux WebView host serves a relative asset root from the image's `resources/` directory, whatever directory the user starts it from (see [Windows](#windows) for the layout).
 
+### WebViews on Ubuntu 24.04
+
+WebKitGTK runs web content in a bubblewrap sandbox, and an app cannot turn it off. Ubuntu 23.10 and later restrict unprivileged user namespaces with AppArmor. On Ubuntu 24.04 nothing exempts bubblewrap, so the sandbox can start only when an AppArmor profile lets the app create user namespaces. Ubuntu ships such profiles only for apps installed at fixed paths, such as Epiphany and Google Chrome. Ubuntu 25.04 and later exempt bubblewrap itself.
+
+Before creating a WebView, the Linux host runs bubblewrap to check that the sandbox can start. Once a check passes, it is not repeated. When it fails, the app keeps running but creates no WebView:
+
+- A window's main WebView reports `"launch_failed"` (see [Engine process exits](/docs/webviews#engine-process-exits)). Its load is kept: a reload checks again and loads it if the sandbox can start by then, for example after an administrator lifts the restriction.
+- Creating a child WebView fails.
+- The user sees an explanation once, and the app writes the cause and the profile to install to standard error.
+
+When AppArmor is the cause, the explanation offers **Allow** if the app's launch path exists and fits in a profile, and pkexec and apparmor_parser are installed in the system's own locations. The launch path is the AppImage file the user runs, or the executable outside an AppImage. Allow asks for an administrator's password through pkexec. A fixed script then runs as root. It checks the app's name and launch path again and writes the profile itself. It also checks that the profile parses, then installs it as `/etc/apparmor.d/native-sdk.<bundle-id>`, with characters other than letters, digits, `.`, `-` and `_` replaced by `_`, and loads it. Finally the app restarts. This is the profile shape Ubuntu uses for apps that need user namespaces:
+
+```text
+abi <abi/4.0>,
+include <tunables/global>
+
+profile native-sdk.com.example.notes "/home/me/Applications/Notes.AppImage" flags=(unconfined) {
+  userns,
+
+  include if exists <local/native-sdk.com.example.notes>
+}
+```
+
+The profile lets that file, and every process it starts, create user namespaces. An installed profile takes effect for the next launch, which is why the app restarts. An update in place keeps the path, so the profile keeps working. If the user moves or renames the AppImage, including a new version downloaded under a new file name, the app asks again.
+
+The profiles Ubuntu ships attach to files only root can change. An AppImage in the user's home folder is not: any program running as that user can replace the file and gain the same permission. For an app installed system-wide, prefer a package that installs it under a root-owned path, such as `/opt`, together with its profile. To install a profile by hand, save it under `/etc/apparmor.d/` and load it with `sudo apparmor_parser -r /etc/apparmor.d/<file>`. To remove one, run `sudo apparmor_parser -R` on the file, then delete it.
+
+The check is skipped where WebKit starts no bubblewrap of its own: inside Flatpak, a Snap, or a Podman or Toolbx container, and when `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS` is set to anything other than `0`. The SDK never sets that variable.
+
 ## Windows
 
 ```bash

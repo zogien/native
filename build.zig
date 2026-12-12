@@ -340,6 +340,23 @@ pub fn build(b: *std.Build) void {
         // The outcome depends on the display, which is no cache input.
         clipboard_run.has_side_effects = true;
         b.step("test-linux-clipboard", "Verify the GTK host's clipboard reads tell empty from failed (needs a display)").dependOn(&clipboard_run.step);
+
+        // The WebView sandbox check against the same production host (see
+        // src/platform/linux/webview_sandbox_test.c): bwrap decides
+        // readiness, a blocked sandbox creates no WebView and reports
+        // launch_failed, the explanation and the AppArmor profile install.
+        // Stand-in bwrap, sysctl, apparmor_parser and pkexec scripts take
+        // the system's place, so it needs WebKitGTK but no display, no
+        // AppArmor setting and no administrator.
+        const sandbox_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+        sandbox_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/webview_sandbox_test.c") });
+        sandbox_mod.linkSystemLibrary("gtk4", .{});
+        sandbox_mod.linkSystemLibrary("webkitgtk-6.0", .{});
+        sandbox_mod.linkSystemLibrary("dl", .{});
+        const sandbox_test = b.addExecutable(.{ .name = "linux-webview-sandbox-test", .root_module = sandbox_mod });
+        const sandbox_run = b.addRunArtifact(sandbox_test);
+        sandbox_run.expectExitCode(0);
+        b.step("test-linux-webview-sandbox", "Verify the GTK host's WebView sandbox check: no WebView without a sandbox, launch_failed, the AppArmor explanation and install (needs WebKitGTK)").dependOn(&sandbox_run.step);
     }
     const spectrum_bins_test_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc", "-cflags", "-std=c11", "-Wall", "-Wextra", "-Werror", "--" });
     spectrum_bins_test_run.addFileArg(b.path("src/platform/macos/spectrum_bins_test.c"));
