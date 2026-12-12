@@ -8,3 +8,12 @@ test "concurrent image decode matches the calling thread" {
         else => unreachable,
     }
 }
+
+test "image decode turns EXIF orientations upright" {
+    switch (@import("builtin").os.tag) {
+        .macos => try platform.macos.testImageExifOrientation(),
+        .linux => try platform.linux.testImageExifOrientation(),
+        .windows => try platform.windows.testImageExifOrientation(),
+        else => unreachable,
+    }
+}

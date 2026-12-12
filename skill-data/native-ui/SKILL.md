@@ -1046,7 +1046,7 @@ ui.image(.{
 
 ### Zig cores and extensions: direct registration
 
-Image pixels are runtime-registered resources keyed by a caller-chosen `ImageId` (`u64` in the model, effect-key style; 0 = no image). The framework bundles NO codecs — encoded bytes decode through the platform (CGImageSource / gdk-pixbuf / WIC) via `PlatformServices.decode_image_fn`. Registration lives on the effects channel (synchronous calls, not effects — no Msg follows):
+Image pixels are runtime-registered resources keyed by a caller-chosen `ImageId` (`u64` in the model, effect-key style; 0 = no image). The framework bundles NO codecs — encoded bytes decode through the platform (CGImageSource / gdk-pixbuf / WIC) via `PlatformServices.decode_image_fn`, which on macOS, iOS, Windows and Linux turns a JPEG upright by its EXIF orientation (registered width/height are the upright ones; don't rotate again). Android's BitmapFactory decoder does not apply the orientation yet. Registration lives on the effects channel (synchronous calls, not effects — no Msg follows):
 
 ```zig
 // The fetch-avatar path, one update arm; id reaches the model ONLY on success,

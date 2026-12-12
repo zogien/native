@@ -9972,6 +9972,44 @@ static const GUID kNativeSdkIID_IWICImagingFactory = {0xec5ec8a9, 0xc395, 0x4314
 static const GUID kNativeSdkGUID_WICPixelFormat32bppRGBA = {0xf5c7ad2d, 0x6a8d, 0x43dd, {0xa7, 0xa8, 0xa2, 0x99, 0x35, 0x26, 0x1a, 0xe9}};
 static constexpr size_t kNativeSdkMaxDecodedImageDimension = 8192;
 
+/* The frame's EXIF orientation (tag 274: 1 = upright, 2-8 the mirrored
+ * and quarter-turn layouts), or 1 when it carries none. WIC decoders hand
+ * out the stored pixels and never apply it themselves. The query uses the
+ * System.Photo.Orientation policy name rather than a container path such
+ * as JPEG's /app1/ifd/{ushort=274}, so WIC looks the tag up wherever the
+ * frame's container keeps it instead of in JPEG files only. */
+static UINT nativeSdkWicImageOrientation(IWICBitmapFrameDecode *frame) {
+    IWICMetadataQueryReader *reader = nullptr;
+    if (FAILED(frame->GetMetadataQueryReader(&reader)) || !reader) return 1;
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    UINT orientation = 1;
+    if (SUCCEEDED(reader->GetMetadataByName(L"System.Photo.Orientation", &value)) && value.vt == VT_UI2 && value.uiVal >= 1 && value.uiVal <= 8) {
+        orientation = value.uiVal;
+    }
+    PropVariantClear(&value);
+    reader->Release();
+    return orientation;
+}
+
+/* The IWICBitmapFlipRotator options that turn an EXIF-oriented frame
+ * upright (rotations are clockwise). The flip-rotator flips before it
+ * rotates, so the two diagonal mirrors are a horizontal mirror followed
+ * by a quarter turn: 5 (transpose) mirrors then turns 270 degrees, 7
+ * (transverse) mirrors then turns 90 degrees. */
+static WICBitmapTransformOptions nativeSdkWicOrientationTransform(UINT orientation) {
+    switch (orientation) {
+    case 2: return WICBitmapTransformFlipHorizontal;
+    case 3: return WICBitmapTransformRotate180;
+    case 4: return WICBitmapTransformFlipVertical;
+    case 5: return static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
+    case 6: return WICBitmapTransformRotate90;
+    case 7: return static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
+    case 8: return WICBitmapTransformRotate270;
+    default: return WICBitmapTransformRotate0;
+    }
+}
+
 int native_sdk_windows_decode_image(const uint8_t *bytes, size_t bytes_len, uint8_t *pixels, size_t pixels_len, size_t max_pixels, size_t *out_width, size_t *out_height) {
     if (out_width) *out_width = 0;
     if (out_height) *out_height = 0;
@@ -9986,6 +10024,8 @@ int native_sdk_windows_decode_image(const uint8_t *bytes, size_t bytes_len, uint
     IWICBitmapDecoder *decoder = nullptr;
     IWICBitmapFrameDecode *frame = nullptr;
     IWICBitmapScaler *scaler = nullptr;
+    IWICBitmap *oriented_source = nullptr;
+    IWICBitmapFlipRotator *flip_rotator = nullptr;
     IWICFormatConverter *converter = nullptr;
     do {
         if (FAILED(CoCreateInstance(kNativeSdkCLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, kNativeSdkIID_IWICImagingFactory, reinterpret_cast<void **>(&factory)))) break;
@@ -9998,8 +10038,14 @@ int native_sdk_windows_decode_image(const uint8_t *bytes, size_t bytes_len, uint
         UINT frame_height = 0;
         if (FAILED(frame->GetSize(&frame_width, &frame_height))) break;
         if (frame_width == 0 || frame_height == 0) break;
-        size_t width = frame_width;
-        size_t height = frame_height;
+        /* Everything the caller sees is upright, as ImageIO's transformed
+         * thumbnail is on Apple platforms: the fit and the reported size
+         * use the upright axes, which a quarter-turn orientation (5-8)
+         * swaps relative to the stored frame. */
+        const UINT orientation = nativeSdkWicImageOrientation(frame);
+        const bool transposed = orientation >= 5;
+        size_t width = transposed ? frame_height : frame_width;
+        size_t height = transposed ? frame_width : frame_height;
         double source_pixels = static_cast<double>(width) * static_cast<double>(height);
         if (source_pixels > static_cast<double>(max_pixels) || width > kNativeSdkMaxDecodedImageDimension || height > kNativeSdkMaxDecodedImageDimension) {
             double area_scale = sqrt(static_cast<double>(max_pixels) / source_pixels);
@@ -10007,9 +10053,16 @@ int native_sdk_windows_decode_image(const uint8_t *bytes, size_t bytes_len, uint
             double scale = std::min(1.0, std::min(area_scale, axis_scale));
             width = std::max<size_t>(1, static_cast<size_t>(floor(static_cast<double>(width) * scale)));
             height = std::max<size_t>(1, static_cast<size_t>(floor(static_cast<double>(height) * scale)));
+            /* Shrink the longer side, both on a tie: the fit treats the
+             * two axes alike, so fitting a transposed size transposes the
+             * result (the GTK host relies on it). */
             while (width * height > max_pixels) {
-                if (width > 1 && (height == 1 || width > height)) width -= 1;
-                else height -= 1;
+                if (width > height) width -= 1;
+                else if (height > width) height -= 1;
+                else {
+                    width -= 1;
+                    height -= 1;
+                }
             }
         }
         if (out_width) *out_width = width;
@@ -10022,10 +10075,23 @@ int native_sdk_windows_decode_image(const uint8_t *bytes, size_t bytes_len, uint
 
         if (FAILED(factory->CreateFormatConverter(&converter))) break;
         IWICBitmapSource *source_bitmap = frame;
-        if (width != frame_width || height != frame_height) {
+        /* The scaler runs on the stored frame, before the flip/rotation. */
+        const UINT scaled_width = static_cast<UINT>(transposed ? height : width);
+        const UINT scaled_height = static_cast<UINT>(transposed ? width : height);
+        if (scaled_width != frame_width || scaled_height != frame_height) {
             if (FAILED(factory->CreateBitmapScaler(&scaler))) break;
-            if (FAILED(scaler->Initialize(frame, static_cast<UINT>(width), static_cast<UINT>(height), WICBitmapInterpolationModeFant))) break;
+            if (FAILED(scaler->Initialize(frame, scaled_width, scaled_height, WICBitmapInterpolationModeFant))) break;
             source_bitmap = scaler;
+        }
+        if (orientation != 1) {
+            /* The flip-rotator pulls pixels one at a time while codecs
+             * produce scanlines, so over a decoder it decodes a scanline
+             * per output pixel (n^2). WIC's documented remedy: buffer the
+             * (already fitted) pixels in an IWICBitmap and transform that. */
+            if (FAILED(factory->CreateBitmapFromSource(source_bitmap, WICBitmapCacheOnLoad, &oriented_source))) break;
+            if (FAILED(factory->CreateBitmapFlipRotator(&flip_rotator))) break;
+            if (FAILED(flip_rotator->Initialize(oriented_source, nativeSdkWicOrientationTransform(orientation)))) break;
+            source_bitmap = flip_rotator;
         }
         if (FAILED(converter->Initialize(source_bitmap, kNativeSdkGUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) break;
         if (FAILED(converter->CopyPixels(nullptr, static_cast<UINT>(width * 4), static_cast<UINT>(byte_len), pixels))) break;
@@ -10033,6 +10099,8 @@ int native_sdk_windows_decode_image(const uint8_t *bytes, size_t bytes_len, uint
     } while (false);
 
     if (converter) converter->Release();
+    if (flip_rotator) flip_rotator->Release();
+    if (oriented_source) oriented_source->Release();
     if (scaler) scaler->Release();
     if (frame) frame->Release();
     if (decoder) decoder->Release();

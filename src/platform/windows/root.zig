@@ -1047,6 +1047,11 @@ pub fn testConcurrentImageDecode() !void {
     try @import("../image_decode_test.zig").compareWorkers(decodeImage);
 }
 
+/// Used by the host-linked codec test.
+pub fn testImageExifOrientation() !void {
+    try @import("../image_decode_test.zig").checkExifOrientation(decodeImage);
+}
+
 fn titlebarStyleInt(style: platform_mod.WindowTitlebarStyle) c_int {
     return switch (style) {
         .standard => 0,
