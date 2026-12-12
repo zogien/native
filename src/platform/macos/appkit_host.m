@@ -7,6 +7,7 @@
 #import "user_notifications.h"
 #include "../webview_window_drag.h"
 #include "../external_url_policy.h"
+#include "../asset_range.h"
 
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -26,6 +27,7 @@
 #import <dispatch/dispatch.h>
 #import <Security/Security.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -132,7 +134,6 @@ static BOOL NativeSdkWindowIsZoomed(NSWindow *window) {
 }
 static NSString *NativeSdkAppKitBridgeScript(void);
 static NSString *NativeSdkMenuKeyEquivalent(NSString *key);
-static NSString *NativeSdkMimeTypeForPath(NSString *path);
 static NSString *NativeSdkResolvedAssetRoot(NSString *rootPath);
 static void NativeSdkRegisterBundledFonts(void);
 static NSString *NativeSdkSafeAssetPath(NSURL *url, NSString *entryPath);
@@ -7994,7 +7995,17 @@ static BOOL NativeSdkScrollDriverCanConsumeHorizontally(NativeSdkScrollDriverVie
 
 @end
 
-@implementation NativeSdkAssetSchemeHandler
+/* Bytes per didReceiveData: while a body streams, the file is read this
+ * much at a time off the main thread. */
+static const uint64_t NativeSdkAssetChunkBytes = 256 * 1024;
+
+@implementation NativeSdkAssetSchemeHandler {
+    /* Tasks whose body is still streaming. WebKit raises an exception for
+     * a call on a task it has stopped, so each call happens on the main
+     * thread, where stopURLSchemeTask: runs, and only while the task is in
+     * this table. */
+    NSHashTable<id<WKURLSchemeTask>> *_streaming;
+}
 
 - (instancetype)init {
     self = [super init];
@@ -8002,6 +8013,7 @@ static BOOL NativeSdkScrollDriverCanConsumeHorizontally(NativeSdkScrollDriverVie
     self.rootPath = @"";
     self.entryPath = @"index.html";
     self.spaFallback = YES;
+    _streaming = [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality];
     return self;
 }
 
@@ -8028,25 +8040,85 @@ static BOOL NativeSdkScrollDriverCanConsumeHorizontally(NativeSdkScrollDriverVie
         }
     }
 
-    NSData *data = [NSData dataWithContentsOfFile:filePath];
-    if (!data) {
+    const char *fileSystemPath = filePath.fileSystemRepresentation;
+    const int fd = fileSystemPath ? open(fileSystemPath, O_RDONLY | O_CLOEXEC) : -1;
+    struct stat info;
+    if (fd < 0 || fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+        if (fd >= 0) close(fd);
         NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:nil];
         [urlSchemeTask didFailWithError:error];
         return;
     }
 
-    NSURLResponse *response = [[NSURLResponse alloc] initWithURL:urlSchemeTask.request.URL
-                                                        MIMEType:NativeSdkMimeTypeForPath(filePath)
-                                           expectedContentLength:(NSInteger)data.length
-                                                textEncodingName:nil];
+    /* The whole file, one range of it (206), or 416 for a range past its
+     * end (src/platform/asset_range.h). AVFoundation reads media through
+     * ranges, many of them a few bytes long (an MP4's boxes one by one),
+     * so each answer must cost its range, not the file. */
+    NSURLRequest *request = urlSchemeTask.request;
+    const char *rangeHeader = [request valueForHTTPHeaderField:@"Range"].UTF8String;
+    const BOOL hasIfRange = [request valueForHTTPHeaderField:@"If-Range"] != nil;
+    const BOOL head = [request.HTTPMethod isEqualToString:@"HEAD"];
+    const native_sdk_asset_range_t range = native_sdk_asset_range_resolve(rangeHeader, rangeHeader ? strlen(rangeHeader) : 0, hasIfRange ? 1 : 0, (uint64_t)info.st_size, 0);
+    NSMutableDictionary<NSString *, NSString *> *headers = [NSMutableDictionary dictionary];
+    headers[@"Content-Type"] = range.status == 416 ? @"text/plain" : @(native_sdk_asset_mime_type(fileSystemPath, strlen(fileSystemPath)));
+    headers[@"Accept-Ranges"] = @"bytes";
+    headers[@"Content-Length"] = [NSString stringWithFormat:@"%llu", (unsigned long long)range.length];
+    char contentRange[NATIVE_SDK_ASSET_CONTENT_RANGE_MAX];
+    if (native_sdk_asset_content_range(range, contentRange) > 0) headers[@"Content-Range"] = @(contentRange);
+    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:request.URL statusCode:range.status HTTPVersion:@"HTTP/1.1" headerFields:headers];
     [urlSchemeTask didReceiveResponse:response];
-    [urlSchemeTask didReceiveData:data];
-    [urlSchemeTask didFinish];
+    if (head || range.length == 0) {
+        close(fd);
+        [urlSchemeTask didFinish];
+        return;
+    }
+
+    /* The body is read from the file off the main thread a chunk at a
+     * time, so the host never holds the whole range; each chunk is handed
+     * over on the main thread, where a stopped task gets nothing more.
+     * WebKit takes the chunks as they come and buffers what the page has
+     * not read yet. */
+    [_streaming addObject:urlSchemeTask];
+    NSHashTable<id<WKURLSchemeTask>> *streaming = _streaming;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint64_t offset = range.start;
+        uint64_t left = range.length;
+        while (left > 0) {
+            __block BOOL delivered = NO;
+            ssize_t got = 0;
+            @autoreleasepool {
+                const size_t wanted = (size_t)MIN(left, NativeSdkAssetChunkBytes);
+                NSMutableData *chunk = [NSMutableData dataWithLength:wanted];
+                got = pread(fd, chunk.mutableBytes, wanted, (off_t)offset);
+                /* A file that shrank since it was opened ends early. */
+                if (got <= 0) break;
+                chunk.length = (NSUInteger)got;
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    if (![streaming containsObject:urlSchemeTask]) return;
+                    [urlSchemeTask didReceiveData:chunk];
+                    delivered = YES;
+                });
+            }
+            if (!delivered) break;
+            offset += (uint64_t)got;
+            left -= (uint64_t)got;
+        }
+        close(fd);
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            if (![streaming containsObject:urlSchemeTask]) return;
+            [streaming removeObject:urlSchemeTask];
+            if (left == 0) {
+                [urlSchemeTask didFinish];
+            } else {
+                [urlSchemeTask didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorResourceUnavailable userInfo:nil]];
+            }
+        });
+    });
 }
 
 - (void)webView:(WKWebView *)webView stopURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
     (void)webView;
-    (void)urlSchemeTask;
+    [_streaming removeObject:urlSchemeTask];
 }
 
 @end
@@ -10245,25 +10317,6 @@ static NSString *NativeSdkAppKitBridgeScript(void) {
         "});"
         "Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});"
         "})();";
-}
-
-static NSString *NativeSdkMimeTypeForPath(NSString *path) {
-    NSString *ext = path.pathExtension.lowercaseString;
-    if ([ext isEqualToString:@"html"] || [ext isEqualToString:@"htm"]) return @"text/html";
-    if ([ext isEqualToString:@"js"] || [ext isEqualToString:@"mjs"]) return @"text/javascript";
-    if ([ext isEqualToString:@"css"]) return @"text/css";
-    if ([ext isEqualToString:@"json"]) return @"application/json";
-    if ([ext isEqualToString:@"svg"]) return @"image/svg+xml";
-    if ([ext isEqualToString:@"png"]) return @"image/png";
-    if ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"]) return @"image/jpeg";
-    if ([ext isEqualToString:@"gif"]) return @"image/gif";
-    if ([ext isEqualToString:@"webp"]) return @"image/webp";
-    if ([ext isEqualToString:@"woff"]) return @"font/woff";
-    if ([ext isEqualToString:@"woff2"]) return @"font/woff2";
-    if ([ext isEqualToString:@"ttf"]) return @"font/ttf";
-    if ([ext isEqualToString:@"otf"]) return @"font/otf";
-    if ([ext isEqualToString:@"wasm"]) return @"application/wasm";
-    return @"application/octet-stream";
 }
 
 static BOOL NativeSdkDirectoryExists(NSString *path) {
