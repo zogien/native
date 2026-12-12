@@ -1026,6 +1026,14 @@ struct WindowIconPair {
     HICON small_icon = nullptr;
 };
 
+/* An icon file's last write time and size (iconFileStamp), both zero when
+ * there is no file. */
+struct IconFileStamp {
+    uint64_t write_time = 0;
+    uint64_t bytes = 0;
+    bool operator==(const IconFileStamp &other) const { return write_time == other.write_time && bytes == other.bytes; }
+};
+
 /* The manifest's webview.context_menu, as native_sdk_windows_set_webview_
  * features hands it over (WebViewContextMenu's order). Outside the WebView2
  * guard: the stub build compiles the setter too. */
@@ -1195,6 +1203,19 @@ struct Host {
     std::string tray_icon_path;
     std::string tray_tooltip;
     bool tray_visible = true;
+    /* The icon loadNotificationIcon read for notification_icon_source at
+     * notification_icon_size, kept so a shell update that leaves the icon
+     * alone (a tooltip or visibility change, Explorer's TaskbarCreated)
+     * neither reads nor decodes the file again. Null while loaded means
+     * only the shared system default was found. Replaced when the path,
+     * the size or the file (notification_icon_stamp: an app may redraw
+     * its icon into the same file) changes; destroyed when the tray goes
+     * and with the host (destroyNotificationIcon). */
+    HICON notification_icon = nullptr;
+    std::string notification_icon_source;
+    int notification_icon_size = 0;
+    IconFileStamp notification_icon_stamp;
+    bool notification_icon_loaded = false;
     /* The window that owns the notification icon (ensureTrayWindow). */
     HWND tray_window = nullptr;
     int external_link_action = 0;
@@ -1350,20 +1371,43 @@ static NOTIFYICONDATAW notificationIconData(Host *host) {
 }
 
 static HICON loadAppIcon(const std::string &icon_path, int size);
+static IconFileStamp iconFileStamp(const std::string &icon_path);
+
+/* After the icon is deleted from the notification area (the tray goes, or
+ * the host). The system default is shared and never destroyed. */
+static void destroyNotificationIcon(Host *host) {
+    if (host->notification_icon) DestroyIcon(host->notification_icon);
+    host->notification_icon = nullptr;
+    host->notification_icon_source.clear();
+    host->notification_icon_size = 0;
+    host->notification_icon_stamp = IconFileStamp();
+    host->notification_icon_loaded = false;
+}
 
 /* The tray icon at the small-icon size the notification area draws: the
  * tray's own icon path, else the app's icon_path, read like a window
  * icon (an .ico, or a PNG decoded through WIC, relative paths resolved
  * against a packaged layout), else the executable's embedded icon, else
- * the shared system default, which the caller must not destroy. */
-static HICON loadNotificationIcon(Host *host, const std::string &icon_path, bool *destroy_icon) {
-    *destroy_icon = false;
-    std::string path = !icon_path.empty() ? icon_path : (host ? host->icon_path : std::string());
-    if (HICON icon = loadAppIcon(path, GetSystemMetrics(SM_CXSMICON))) {
-        *destroy_icon = true;
-        return icon;
+ * the shared system default. The host owns the result and loads once per
+ * path, size and file version, so an update checks the file's timestamp
+ * and size but reads and decodes it only after it changed. When it loads
+ * another, the one the shell may still show comes back in `retired` for
+ * the caller to destroy once the shell has the new one. */
+static HICON loadNotificationIcon(Host *host, HICON *retired) {
+    *retired = nullptr;
+    const std::string &path = !host->tray_icon_path.empty() ? host->tray_icon_path : host->icon_path;
+    const int size = GetSystemMetrics(SM_CXSMICON);
+    const IconFileStamp stamp = iconFileStamp(path);
+    if (!host->notification_icon_loaded || host->notification_icon_size != size || host->notification_icon_source != path ||
+        !(host->notification_icon_stamp == stamp)) {
+        *retired = host->notification_icon;
+        host->notification_icon = loadAppIcon(path, size);
+        host->notification_icon_source = path;
+        host->notification_icon_size = size;
+        host->notification_icon_stamp = stamp;
+        host->notification_icon_loaded = true;
     }
-    return LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    return host->notification_icon ? host->notification_icon : LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
 }
 
 /* Add the icon from the cached shell state, or update the one already
@@ -1378,14 +1422,14 @@ static bool showNotificationIcon(Host *host) {
     data.uCallbackMessage = kNotificationCallbackMessage;
     data.dwState = host->tray_visible ? 0 : NIS_HIDDEN;
     data.dwStateMask = NIS_HIDDEN;
-    bool destroy_icon = false;
-    data.hIcon = loadNotificationIcon(host, host->tray_icon_path, &destroy_icon);
+    HICON retired = nullptr;
+    data.hIcon = loadNotificationIcon(host, &retired);
     const std::string &tooltip = host->tray_tooltip;
     std::wstring tip = widen(!tooltip.empty() ? tooltip : (host->app_name.empty() ? std::string("native-sdk") : host->app_name));
     copyWideField(data.szTip, ARRAYSIZE(data.szTip), tip);
     const bool add = !host->notification_icon_added;
     BOOL ok = Shell_NotifyIconW(add ? NIM_ADD : NIM_MODIFY, &data);
-    if (destroy_icon && data.hIcon) DestroyIcon(data.hIcon);
+    if (retired) DestroyIcon(retired);
     if (!ok) return false;
     if (add) {
         data.uVersion = NOTIFYICON_VERSION_4;
@@ -3378,6 +3422,18 @@ static std::wstring iconFilePath(const std::string &icon_path) {
     std::replace(relative.begin(), relative.end(), L'/', L'\\');
     const std::wstring candidate = resources + L"\\" + relative;
     return regularFileExists(candidate) ? candidate : path;
+}
+
+/* The version of the file icon_path names, as loadIconFile resolves it:
+ * zero when there is none, so the fallbacks stay put. */
+static IconFileStamp iconFileStamp(const std::string &icon_path) {
+    IconFileStamp stamp;
+    if (icon_path.empty()) return stamp;
+    WIN32_FILE_ATTRIBUTE_DATA data = {};
+    if (!GetFileAttributesExW(iconFilePath(icon_path).c_str(), GetFileExInfoStandard, &data)) return stamp;
+    stamp.write_time = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
+    stamp.bytes = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    return stamp;
 }
 
 /* An icon file at exactly `size` pixels, owned by the caller (never
@@ -9908,6 +9964,7 @@ void native_sdk_windows_destroy(Host *host) {
      * so nothing here blocks. The cache download is cancelled. */
     audioReleaseSession(host, true);
     removeNotificationIcon(host);
+    destroyNotificationIcon(host);
     if (host->tray_window) {
         DestroyWindow(host->tray_window);
         host->tray_window = nullptr;
@@ -11443,6 +11500,7 @@ void native_sdk_windows_remove_tray(Host *host) {
     host->tray_alternate_activation_command.clear();
     host->tray_open_command.clear();
     removeNotificationIcon(host);
+    destroyNotificationIcon(host);
 }
 
 int native_sdk_windows_open_external_url(Host *host, const char *url, size_t url_len) {

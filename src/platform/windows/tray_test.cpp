@@ -18,6 +18,9 @@
  *             from a shown one, so only acceptance is checked), and is
  *             gone after removal. Without a notification area (no
  *             Shell_TrayWnd) these checks are skipped and said so.
+ *  updates    With build.zig's PNG as the icon, 500 tooltip updates keep
+ *             the icon the tray loaded (no read or decode per update),
+ *             gain no GDI or USER objects, and leave the icon showing.
  *
  * Nothing opens a menu here: the tray has no rows, so the menu path stops
  * after its open hook. */
@@ -29,6 +32,8 @@ namespace {
 
 const char *step = "window";
 Host *host = nullptr;
+/* argv[1]: a PNG for the tray, so the icon goes through WIC. */
+const char *icon_path = "";
 
 struct SeenCommand {
     std::string name;
@@ -78,18 +83,19 @@ bool iconPresent() {
 }
 
 int createTray(int visible) {
-    return native_sdk_windows_create_tray(host, "", 0, "Tray Test", 9, visible,
+    return native_sdk_windows_create_tray(host, icon_path, strlen(icon_path), "Tray Test", 9, visible,
         "tray.activate", 13, "tray.alternate", 14, "tray.open", 9);
 }
 
 int updateTray(const char *tooltip, int visible) {
-    return native_sdk_windows_update_tray_shell(host, "", 0, tooltip, strlen(tooltip), visible,
+    return native_sdk_windows_update_tray_shell(host, icon_path, strlen(icon_path), tooltip, strlen(tooltip), visible,
         "tray.activate", 13, "tray.alternate", 14, "tray.open", 9);
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc > 1) icon_path = argv[1];
     host = native_sdk_windows_create(
         "tray-test", 9, "Tray Test", 9,
         "dev.native-sdk.tray-test", sizeof("dev.native-sdk.tray-test") - 1,
@@ -153,6 +159,26 @@ int main() {
         require(updateTray("Shown", 1) == 1, "the shell accepts showing the icon again");
         require(iconPresent(), "the icon is still registered");
 
+        // Tooltip updates reuse the icon the tray loaded: the same handle,
+        // no file read or WIC decode, and no GDI or USER objects gained.
+        step = "updates";
+        const HICON loaded = host->notification_icon;
+        require(*icon_path == 0 || loaded != nullptr, "the tray loaded its PNG");
+        const DWORD gdi_before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        const DWORD user_before = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        char tooltip[32];
+        for (int update = 0; update < 500; ++update) {
+            snprintf(tooltip, sizeof(tooltip), "Update %d", update);
+            require(updateTray(tooltip, 1) == 1, "the shell accepts a tooltip update");
+            require(host->notification_icon == loaded, "a tooltip update keeps the loaded icon");
+        }
+        const DWORD gdi_after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        const DWORD user_after = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        fprintf(stderr, "tray-test: 500 tooltip updates: GDI %lu -> %lu, USER %lu -> %lu\n", gdi_before, gdi_after, user_before, user_after);
+        require(gdi_after == gdi_before && user_after == user_before, "tooltip updates allocate no GDI or USER objects");
+        require(iconPresent(), "the icon still shows after the updates");
+
+        step = "shell";
         native_sdk_windows_remove_tray(host);
         require(!iconPresent(), "removal takes the icon away");
         require(updateTray("Gone", 1) == 0, "a removed tray takes no updates");
