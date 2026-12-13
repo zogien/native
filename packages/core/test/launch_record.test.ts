@@ -28,3 +28,14 @@ test("system opens, bare cwd and malformed prefixes", () => {
     assert.equal(parseLaunch(bytes(raw), false), null);
   }
 });
+
+test("large launches preserve UTF-8 paths and empty arguments", () => {
+  const encode = (s: string) => new TextEncoder().encode(s);
+  const args = Array.from({ length: 400 }, (_, i) => "/目录/" + i + "x".repeat(240)).concat("");
+  const base = encode(["/cwd", ...args].join("\0"));
+  for (const [confirm, info] of [[true, false], [false, true], [true, true]] as const) {
+    const prefix = bytes((confirm ? "0123456789abcdef\0" : "") + (info ? "\xfe2\0/app\0" : ""));
+    const record = Uint8Array.from([...prefix, ...base]);
+    assert.deepEqual(parseLaunch(record, confirm)?.args, args.map(encode));
+  }
+});
