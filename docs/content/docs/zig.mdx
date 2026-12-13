@@ -43,9 +43,17 @@ Put these files side by side. The page subscribes first, then invokes the app's 
 <script>
   const historyView = document.querySelector("#history");
   function show(value) { historyView.append(document.createTextNode(value + "\n")); }
-  for (const name of ["updates", "command", "launch"]) {
+  for (const name of ["updates", "command"]) {
     window.zero.on(name, detail => show(name + " " + JSON.stringify(detail)));
   }
+  let launch = "";
+  window.zero.on("launch", ({ part, last }) => {
+    launch += part;
+    if (last) {
+      show("launch " + launch);
+      launch = "";
+    }
+  });
   window.zero.on("reply", ({ ok, text }) => show((ok ? "ok " : "err ") + text));
   for (const action of ["check", "download", "restart"]) {
     document.getElementById(action).onclick = () => window.zero.invoke("app." + action, null).catch(e => show(e.message));
@@ -128,15 +136,16 @@ const App = struct {
                 while (fx.takeMsgWithin(&batch)) |msg| switch (msg) {
                     .status => |s| if (s.kind == .data) try send(runtime, "updates", s.bytes),
                     .launch => |l| if (l.kind == .data) {
-                        // Paths on Unix can contain arbitrary bytes. Preserve the NUL separators too.
-                        // Forward records that fit one WebView event; handle larger batches in Zig.
-                        var buf: [sdk.platform.max_window_event_detail_bytes - 2]u8 = undefined;
-                        if (std.base64.standard.Encoder.calcSize(l.bytes.len) > buf.len) {
-                            const launch = try sdk.single_instance.parseLaunch(l.bytes, false);
-                            std.log.info("received a large launch from {s}", .{launch.cwd});
-                            continue;
+                        // Complete 3-byte groups concatenate without base64 padding between events.
+                        var remaining = l.bytes;
+                        var buf: [4 * 1024]u8 = undefined;
+                        while (true) {
+                            const n = @min(remaining.len, 3 * 1024);
+                            const part = std.base64.standard.Encoder.encode(&buf, remaining[0..n]);
+                            remaining = remaining[n..];
+                            try send(runtime, "launch", .{ .part = part, .last = remaining.len == 0 });
+                            if (remaining.len == 0) break;
                         }
-                        try send(runtime, "launch", std.base64.standard.Encoder.encode(&buf, l.bytes));
                     },
                     .reply => |r| try send(runtime, "reply", .{ .ok = r.ok, .text = r.bytes }),
                 };
