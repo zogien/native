@@ -474,6 +474,24 @@ export type NativeSdkPlatformFeatureSelector =
   | { feature: NativeSdkPlatformFeature; name?: never }
   | { feature?: never; name: NativeSdkPlatformFeature };
 
+/**
+ * The engine a page runs on. Without an engine (a build without a web layer,
+ * or the headless null platform) the core's and Zig's queries answer `none`,
+ * but there are no pages there, so a page never sees it.
+ */
+export type NativeSdkWebEngine = "webview2" | "wkwebview" | "webkitgtk" | "chromium";
+
+export interface NativeSdkWebEngineInfo {
+  engine: NativeSdkWebEngine;
+  /**
+   * The engine's dotted version, then possibly a space and more: the CEF
+   * version under Chromium, or a WebView2 preview channel's name.
+   * `"143.0.3650.80"`, `"144.0.7559.59 (CEF 144.0.6)"`. Compare the text
+   * before the first space. Empty when the host cannot tell.
+   */
+  version: string;
+}
+
 export interface NativeSdkCommandEvent {
   name: string;
   source: NativeSdkCommandSource;
@@ -739,6 +757,8 @@ export interface NativeSdkApi {
   };
   platform: {
     supports(value: NativeSdkPlatformFeature | NativeSdkPlatformFeatureSelector): Promise<boolean>;
+    /** The engine behind this page and its version (`native-sdk.platform.webEngine`). */
+    webEngine(): Promise<NativeSdkWebEngineInfo>;
   };
 }
 

@@ -24,7 +24,12 @@
  *             embeds none either.
  *  tray       The tray reads icon_path the same way (a PNG included),
  *             falls back to the embedded icon, and only without one to
- *             the shared system default.
+ *             the shared system default. It loads once per path, size
+ *             and file version: later shell updates reuse the icon
+ *             without new GDI or USER objects, another path or a
+ *             rewritten file hands the old icon back to destroy, and
+ *             removing the tray destroys the host's icon but never the
+ *             shared default.
  *  dpi        WM_DPICHANGED hands the icons over again.
  *  second     A window opened later at the same DPI shares the handles.
  *  teardown   Destroying the host releases the icons.
@@ -189,17 +194,91 @@ void CALLBACK check(HWND, UINT, UINT_PTR timer, DWORD) {
 
     step.store("tray");
     {
-        bool destroy = false;
-        HICON tray = loadNotificationIcon(fixture, std::string(), &destroy);
+        const HICON system_default = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+        HICON retired = nullptr;
+        HICON tray = loadNotificationIcon(fixture, &retired);
         require(tray != nullptr, "the tray always gets an icon");
+        require(retired == nullptr, "the first load retires nothing");
         if (expect == Expect::none) {
-            require(!destroy, "without a readable file or an embedded icon the tray shows the shared system default");
+            require(tray == system_default && fixture->notification_icon == nullptr, "without a readable file or an embedded icon the tray shows the shared system default");
         } else {
-            require(destroy, "the tray loads the app icon (a PNG icon_path included) rather than the system default");
+            require(tray != system_default && tray == fixture->notification_icon, "the tray loads the app icon (a PNG icon_path included) rather than the system default");
             if (expect == Expect::embedded) require(isEmbeddedIcon(tray, GetSystemMetrics(SM_CXSMICON)), "the tray falls back to the embedded app icon");
             if (expect == Expect::icon && embeds_icon) require(!isEmbeddedIcon(tray, GetSystemMetrics(SM_CXSMICON)), "the tray's icon_path wins over the embedded icon");
-            DestroyIcon(tray);
         }
+
+        // A shell update for the same path and size (a tooltip change,
+        // TaskbarCreated) neither reads nor decodes the file again.
+        const DWORD gdi_before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        const DWORD user_before = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        for (int update = 0; update < 50; ++update) {
+            require(loadNotificationIcon(fixture, &retired) == tray && retired == nullptr, "a shell update for the same path reuses the icon");
+        }
+        require(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) == gdi_before, "reused icons allocate no GDI objects");
+        require(GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) == user_before, "reused icons allocate no USER objects");
+
+        // Another path loads again and hands the old icon back for the
+        // caller to destroy once the shell holds the new one; the shared
+        // system default never comes back.
+        fixture->tray_icon_path = "missing-tray-icon.png";
+        HICON other = loadNotificationIcon(fixture, &retired);
+        require(retired == (expect == Expect::none ? nullptr : tray), "a new path retires the icon it replaces");
+        require(embeds_icon ? (other == fixture->notification_icon && isEmbeddedIcon(other, GetSystemMetrics(SM_CXSMICON))) : other == system_default,
+            "a missing path falls back to the embedded icon, else the system default");
+        if (retired) DestroyIcon(retired);
+        fixture->tray_icon_path.clear();
+        HICON back = loadNotificationIcon(fixture, &retired);
+        require(back != nullptr && (expect == Expect::none ? back == system_default : back != system_default), "the app icon path loads again");
+        if (retired) DestroyIcon(retired);
+
+        // An app that redraws its icon into the same file gets the new
+        // drawing at the next shell update: a changed write time or size
+        // loads the file again.
+        if (expect == Expect::icon) {
+            const std::wstring source = iconFilePath(fixture->icon_path);
+            const size_t dot = source.find_last_of(L'.');
+            wchar_t temp_dir[MAX_PATH] = {};
+            require(GetTempPathW(MAX_PATH, temp_dir) != 0, "the temp folder");
+            const std::wstring copy = std::wstring(temp_dir) + L"native-sdk-tray-icon-" + std::to_wstring(GetCurrentProcessId()) +
+                (dot == std::wstring::npos ? std::wstring(L".png") : source.substr(dot));
+            require(CopyFileW(source.c_str(), copy.c_str(), FALSE) != 0, "copy the icon file");
+            fixture->tray_icon_path = narrow(copy);
+            HICON first = loadNotificationIcon(fixture, &retired);
+            require(retired == back && first != back && first != system_default, "the copy loads as a new path");
+            DestroyIcon(retired);
+            require(loadNotificationIcon(fixture, &retired) == first && retired == nullptr, "an unchanged file is not read again");
+            HANDLE file = CreateFileW(copy.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            require(file != INVALID_HANDLE_VALUE, "open the copy");
+            FILETIME written = {};
+            require(GetFileTime(file, nullptr, nullptr, &written) != 0, "read the copy's write time");
+            ULARGE_INTEGER later = {};
+            later.LowPart = written.dwLowDateTime;
+            later.HighPart = written.dwHighDateTime;
+            later.QuadPart += 36000000000ull; // one hour
+            written.dwLowDateTime = later.LowPart;
+            written.dwHighDateTime = later.HighPart;
+            require(SetFileTime(file, nullptr, nullptr, &written) != 0, "rewrite the copy's write time");
+            CloseHandle(file);
+            HICON redrawn = loadNotificationIcon(fixture, &retired);
+            require(retired == first && redrawn != nullptr && redrawn != first && redrawn != system_default, "a rewritten file loads again and retires the old icon");
+            DestroyIcon(retired);
+            require(loadNotificationIcon(fixture, &retired) == redrawn && retired == nullptr, "the rewritten file is then reused");
+            DeleteFileW(copy.c_str());
+            fixture->tray_icon_path.clear();
+            back = loadNotificationIcon(fixture, &retired);
+            require(retired == redrawn && back != system_default, "the app icon path loads again");
+            DestroyIcon(retired);
+        }
+
+        // Removing the tray destroys the host's icon.
+        HICON owned = fixture->notification_icon;
+        native_sdk_windows_remove_tray(fixture);
+        ICONINFO info = {};
+        require(fixture->notification_icon == nullptr && !fixture->notification_icon_loaded, "removing the tray forgets the icon");
+        require(owned == nullptr || !GetIconInfo(owned, &info), "removing the tray destroys the icon it loaded");
+        require(GetIconInfo(system_default, &info) != 0, "the shared system default stays alive");
+        if (info.hbmColor) DeleteObject(info.hbmColor);
+        if (info.hbmMask) DeleteObject(info.hbmMask);
     }
 
     if (expect_icon) {

@@ -379,7 +379,15 @@ A URL of any other scheme opens only when an entry names that scheme: `*` does n
 
 URLs of those schemes never open as external links, whatever the list says. To open a local file, use `openPath` (see [Capabilities](/docs/capabilities)), which requires the `filesystem` permission.
 
-Earlier releases matched `*` against every scheme for page links, so a page could open `mailto:` links, or any URL a system app registered, through it. On Windows and Linux, a link with no `//` after its scheme, such as `mailto:` or `tel:`, also counted as the app's own inline content and was left to the WebView engine. Such links now follow `external_links` on every platform, unless `allowed_origins` contains `*`, which leaves every URL to the WebView. An app that relies on them opening lists their schemes, for example `"allowed_urls": ["*", "mailto:*", "tel:*"]`.
+Earlier releases matched `*` against every scheme for page links, so a page could open `mailto:` links, or any URL a system app registered, through it. On Windows and Linux, a link with no `//` after its scheme, such as `mailto:` or `tel:`, also counted as the app's own inline content and was left to the WebView engine. Such links now follow `external_links` on every platform when they navigate the page itself or ask for a new window, unless `allowed_origins` contains `*`, which leaves every URL to the WebView. An app that relies on them opening lists their schemes, for example `"allowed_urls": ["*", "mailto:*", "tel:*"]`.
+
+A link that navigates an iframe in place depends on the host, because the hosts check frames differently:
+
+- **Linux** applies the navigation policy and `external_links` to every frame: WebKitGTK asks the host about subframe navigations too.
+- **macOS** checks main-frame navigations only. With the system WebView the iframe opens nothing, because WKWebView never launches another app on its own. With Chromium, the host leaves the iframe's link to Chromium.
+- **Windows** checks main-frame navigations only, so WebView2 handles the iframe's link itself. For a scheme registered with the system it shows its own dialog asking whether to open that app, unless the user's settings suppress it; a cross-origin iframe without a user gesture is blocked.
+
+A link with `target="_top"` or `target="_blank"` in an iframe navigates the page or asks for a new window, so it follows `external_links` on every platform.
 
 For links on a page, an entry that is exactly an HTTP(S) origin, such as `https://example.com`, also allows that origin's other pages.
 
