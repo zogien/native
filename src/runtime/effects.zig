@@ -8269,6 +8269,9 @@ pub fn Effects(comptime Msg: type) type {
                 for (&self.channel_slots, 0..) |*slot, index| {
                     if (slot.state != .idle and slot.key == key) break :blk index;
                 }
+                // A large record requires an opened launch source. Preserve
+                // the damage verdict even if the journal never opened its key.
+                if (bytes.len > max_effect_channel_bytes) return error.ReplayDamagedRecord;
                 return error.EffectNotFound;
             };
             const slot = &self.channel_slots[slot_index];
