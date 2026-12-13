@@ -241,7 +241,7 @@ const Owner = struct {
     owned: bool = false,
     handle: ?effects.ChannelHandle = null,
     closing: bool = false,
-    activation_token: ?[]u8 = null,
+    activation_token: ?ActivationToken = null,
     confirm: bool = false,
     info: bool = false,
     // The endpoint serves one client at a time. System opens never occupy this slot.
@@ -262,11 +262,26 @@ const Owner = struct {
 
 var owner: Owner = .{};
 
-/// Host-only copy of the most recently delivered IPC launch's activation token.
-pub fn copyActivationToken(allocator: std.mem.Allocator) !?[]u8 {
+/// A received desktop activation token. The host owns the bytes after
+/// taking it and releases them with deinit, including when it is too old.
+pub const ActivationToken = struct {
+    bytes: []const u8,
+    received_ms: u64,
+
+    pub fn deinit(self: ActivationToken) void {
+        std.heap.page_allocator.free(self.bytes);
+    }
+};
+
+/// Transfers the latest IPC token to the host exactly once. received_ms
+/// uses the runtime monotonic clock and includes time spent waiting for
+/// the core to open or drain its launch channel.
+pub fn takeActivationToken() ?ActivationToken {
     owner.lock();
     defer owner.unlock();
-    return try allocator.dupe(u8, owner.activation_token orelse return null);
+    const pending = owner.activation_token;
+    owner.activation_token = null;
+    return pending;
 }
 
 /// The primary's answer to one launch, as it crosses the endpoint.
@@ -465,10 +480,6 @@ fn postLaunch(io: std.Io, launch: Launch, reply_deadline: ?u64, final: bool) ?Re
     const bytes = record[0 .. token_size + body.len];
     return switch (handle.postCountingFull(bytes, final)) {
         .accepted => blk: {
-            if (reply_deadline != null) {
-                if (owner.activation_token) |old| std.heap.page_allocator.free(old);
-                owner.activation_token = if (launch.activation_token.len == 0) null else std.heap.page_allocator.dupe(u8, launch.activation_token) catch null;
-            }
             if (owner.confirm) if (reply_deadline) |deadline| {
                 owner.pending = .{ .token = token, .deadline = deadline };
             };
@@ -586,8 +597,18 @@ const CoreSink = struct {
 
     fn deliver(context: *anyopaque, launch: Launch, deadline: u64) ?Response {
         const self: *CoreSink = @ptrCast(@alignCast(context));
+        const received_ms = clock.monotonicMs();
         owner.lock();
-        if (!owner.closing) owner.active_reply = .{ .io = self.io, .deadline = deadline };
+        if (!owner.closing) {
+            owner.active_reply = .{ .io = self.io, .deadline = deadline };
+            if (owner.activation_token) |previous| previous.deinit();
+            owner.activation_token = null;
+            if (launch.activation_token.len != 0) {
+                if (std.heap.page_allocator.dupe(u8, launch.activation_token)) |bytes| {
+                    owner.activation_token = .{ .bytes = bytes, .received_ms = received_ms };
+                } else |_| {}
+            }
+        }
         owner.unlock();
         return deliverToCore(self.io, launch, deadline, deadline);
     }
@@ -2571,26 +2592,41 @@ fn sendTestFrame(fd: c_int, frame: []const u8) void {
     Posix.writeAll(fd, frame[2..], deadline) catch return;
 }
 
-test "NSL4 activation metadata is available only to the host" {
+test "NSL4 keeps only the latest received activation token for one host take" {
     const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
     var fx = Fx.init(testing.allocator);
     defer fx.deinit();
     const saved = owner;
     defer owner = saved;
     owner = .{ .handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) }) };
-    defer if (owner.activation_token) |bytes| std.heap.page_allocator.free(bytes);
+    defer if (owner.activation_token) |token| token.deinit();
     var core: CoreSink = .{ .io = testing.io };
     defer core.finish();
     const deadline = clock.monotonicMs() + notify_timeout_ms;
     var out: [128]u8 = undefined;
-    for ([_][]const u8{ activationToken("xdg", "startup"), activationToken("", "startup"), "" }, [_][]const u8{ "xdg", "startup", "" }) |token, expected| {
+    var last_received: u64 = 0;
+    for ([_][]const u8{ activationToken("xdg", "old"), activationToken(null, "startup") }) |token| {
         const frame = encodeRequest(&out, .nsl4, .{ .base = "/cwd\x00arg", .activation_token = token }, deadline);
+        last_received = clock.monotonicMs();
         try testing.expectEqual(Reply.accepted, answer(frame, core.sink(), deadline).?.code);
         try testing.expectEqualStrings("/cwd\x00arg", fx.takeMsg().?.event.bytes);
-        const copy = try copyActivationToken(testing.allocator);
-        defer if (copy) |bytes| testing.allocator.free(bytes);
-        try testing.expectEqualStrings(expected, copy orelse "");
+        if (std.mem.eql(u8, token, "xdg")) try std.Io.sleep(testing.io, .fromMilliseconds(3), .awake);
     }
+    const latest = takeActivationToken().?;
+    defer latest.deinit();
+    try testing.expectEqualStrings("startup", latest.bytes);
+    try testing.expect(latest.received_ms >= last_received and latest.received_ms <= clock.monotonicMs());
+    try testing.expect(takeActivationToken() == null);
+    try testing.expectEqualStrings("xdg", activationToken("xdg", "startup"));
+    try testing.expectEqualStrings("", activationToken(null, null));
+
+    // A launcher with no activation metadata supersedes unused metadata too.
+    for ([_][]const u8{ "unused", "" }) |token| {
+        const frame = encodeRequest(&out, .nsl4, .{ .base = "/cwd", .activation_token = token }, deadline);
+        try testing.expectEqual(Reply.accepted, answer(frame, core.sink(), deadline).?.code);
+        try testing.expectEqualStrings("/cwd", fx.takeMsg().?.event.bytes);
+    }
+    try testing.expect(takeActivationToken() == null);
 }
 
 test "macOS uses the Darwin user temp directory when TMPDIR is unusable" {
