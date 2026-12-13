@@ -131,6 +131,12 @@ jobs:
       # 206 slices, 416 past the end, HEAD, and an <audio> seek that asks
       # AVFoundation's loader for a range from the middle of the file.
       - run: zig build test-macos-webview-asset-range
+      # Hundreds of app assets requested at once under a lowered open-file
+      # limit, then the handler driven directly with the main loop held: no
+      # task keeps a file open while it waits for the main queue, a stopped
+      # stream gets nothing more, and a file replaced or rewritten
+      # mid-stream fails its task once.
+      - run: zig build test-macos-webview-asset-fd-limit
       - run: zig build test-macos-open-path
       - name: Hand off a second launch to its owning core
         run: python3 tests/single-instance/probe.py

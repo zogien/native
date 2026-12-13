@@ -1173,6 +1173,7 @@ pub fn build(b: *std.Build) void {
             .{ .file = "webview_engine_version_test.m", .step = "test-macos-webview-engine-version", .description = "Verify the WebView engine version formats and the WebKit version the AppKit host reports" },
             .{ .file = "webview_inspection_test.m", .step = "test-macos-webview-inspection", .description = "Verify inspection capability for primary, lazy, secondary and child WebViews" },
             .{ .file = "webview_asset_range_test.m", .step = "test-macos-webview-asset-range", .description = "Exercise Range requests for app assets in system WebViews" },
+            .{ .file = "webview_asset_fd_limit_test.m", .step = "test-macos-webview-asset-fd-limit", .description = "Answer bursts of app asset requests under a low open-file limit in system WebViews" },
             .{ .file = "text_keyboard_test.m", .step = "test-macos-text-keyboard", .description = "Verify native Enter modifiers survive AppKit text interpretation" },
         }) |probe| {
             const probe_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc" });
