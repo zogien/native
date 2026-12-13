@@ -738,6 +738,17 @@ const Posix = struct {
         return addr;
     }
 
+    fn darwinSocketAddress(dir: []const u8, digest: Digest) !Address {
+        if (socketAddress(dir, digest)) |addr| return addr else |_| {}
+        // Container temp directories can leave less room than the old
+        // basename. Keep every digest bit while dropping its decoration.
+        const encoder = std.base64.url_safe_no_pad.Encoder;
+        var name: [encoder.calcSize(Scope.digest_len)]u8 = undefined;
+        var addr: Address = .{ .path = @splat(0) };
+        _ = try std.fmt.bufPrintZ(&addr.path, "{s}/{s}", .{ std.mem.trimEnd(u8, dir, "/"), encoder.encode(&name, &digest) });
+        return addr;
+    }
+
     fn privateDirectory(io: std.Io, path: []const u8, uid: c.uid_t) bool {
         if (!std.fs.path.isAbsolute(path)) return false;
         var dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch return false;
@@ -767,7 +778,7 @@ const Posix = struct {
             var buffer: [std.fs.max_path_bytes]u8 = undefined;
             if (darwinTemp(&buffer)) |path| {
                 if (privateDirectory(io, path, uid)) {
-                    if (socketAddress(path, digest)) |addr| return addr else |_| {}
+                    if (darwinSocketAddress(path, digest)) |addr| return addr else |_| {}
                 }
             }
         }
@@ -789,7 +800,7 @@ const Posix = struct {
         if (try lock.readPositional(io, &.{&record.path}, 0) != record.path.len) return null;
         const path = std.mem.sliceTo(&record.path, 0);
         const dir = std.fs.path.dirname(path) orelse return null;
-        const addr = socketAddress(dir, digest) catch return null;
+        const addr = (if (builtin.os.tag == .macos) darwinSocketAddress(dir, digest) else socketAddress(dir, digest)) catch return null;
         if (!std.mem.eql(u8, &addr.path, &record.path) or !privateDirectory(io, dir, uid)) return null;
         return addr;
     }
@@ -2429,7 +2440,36 @@ test "POSIX socket names fit sun_path and never embed the data root" {
     dir[0] = '/';
     const longest = try Posix.socketAddress(dir[0..room], digest);
     try testing.expectEqual(longest.path.len - 1, std.mem.sliceTo(&longest.path, 0).len);
-    try testing.expectError(error.NoSpaceLeft, Posix.socketAddress(dir[0 .. room + 1], digest));
+    if (builtin.os.tag == .macos) {
+        const short = try Posix.darwinSocketAddress(dir[0 .. room + 1], digest);
+        const path = std.mem.sliceTo(&short.path, 0);
+        const name_bytes = std.fs.path.basename(path);
+        var decoded: Posix.Digest = undefined;
+        try std.base64.url_safe_no_pad.Decoder.decode(&decoded, name_bytes);
+        try testing.expectEqualSlices(u8, &digest, &decoded);
+        try testing.expectError(error.NoSpaceLeft, Posix.darwinSocketAddress(dir[0 .. short.path.len - name_bytes.len - 1], digest));
+    } else {
+        try testing.expectError(error.NoSpaceLeft, Posix.socketAddress(dir[0 .. room + 1], digest));
+    }
+}
+
+test "macOS verifies the published compact address in a long private directory" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const uid = Posix.c.geteuid();
+    var buffer: [78]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, "/tmp/nsl-{d}-{x}-" ++ "c" ** 42, .{ Posix.c.getpid(), testing.random_seed });
+    try std.Io.Dir.cwd().createDir(io, path, .fromMode(0o700));
+    defer std.Io.Dir.cwd().deleteTree(io, path) catch {};
+    const lock = try Posix.openLock(io, .{ .root = path });
+    defer lock.close(io);
+    const digest = try Posix.lockDigest(lock, uid);
+    try testing.expectError(error.NoSpaceLeft, Posix.socketAddress(path, digest));
+    const addr = try Posix.darwinSocketAddress(path, digest);
+    try lock.writePositionalAll(io, &addr.path, 0);
+    const published = (try Posix.publishedEndpoint(io, lock, digest, uid)).?;
+    try testing.expectEqualStrings(&addr.path, &published.path);
+    try testing.expect(try Posix.publishedEndpoint(io, lock, @splat(0), uid) == null);
 }
 
 test "POSIX locks survive contention and release on close without unlinking" {
@@ -2558,7 +2598,7 @@ test "macOS uses the Darwin user temp directory when TMPDIR is unusable" {
     const digest: Posix.Digest = @splat(1);
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = Posix.darwinTemp(&buffer) orelse return error.SkipZigTest;
-    const expected = try Posix.socketAddress(path, digest);
+    const expected = try Posix.darwinSocketAddress(path, digest);
     const actual = try Posix.endpointWithDirectory(testing.io, digest, Posix.c.geteuid(), "/");
     try testing.expectEqualStrings(&expected.path, &actual.path);
 }
