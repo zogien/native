@@ -326,7 +326,7 @@ case "launch":
   return [{ ...model, lastLaunch: msg.bytes.slice() }, Cmd.showWindow("main")];
 ```
 
-A process handoff can carry a 256 KiB record. The launcher and owner share a 10-second deadline. While the core is opening the source or its queue is full, the owner retries every 25 milliseconds. During upgrades, handoffs involving an older process retain its 4096-byte limit. On macOS, any instance can open this source to receive system file and URL opens, including when `single_instance` is disabled or the app falls back to standalone. System opens have an empty working directory even on cold start. On Windows and Linux, a process without ownership gets a failed `started` event with `SingleInstanceNotOwned`. Other hosts report `UnsupportedChannelSource`. On Windows, the later launch also grants the owner permission to take the foreground, so `Cmd.showWindow` can bring its window to the front.
+A process handoff can carry a 256 KiB record. The launcher and owner share a 10-second deadline. While the core is opening the source or its queue is full, the owner retries every 25 milliseconds. It stops admitting records 250 milliseconds before the deadline, or 2 seconds before it when the source requests confirmation. For an older frame without a deadline, admission also ends 5 seconds after the connection was accepted. During upgrades, handoffs involving an older process retain its 4096-byte limit. On macOS, any instance can open this source to receive system file and URL opens, including when `single_instance` is disabled or the app falls back to standalone. System opens have an empty working directory even on cold start. On Windows and Linux, a process without ownership gets a failed `started` event with `SingleInstanceNotOwned`. Other hosts report `UnsupportedChannelSource`. On Windows, the later launch also grants the owner permission to take the foreground, so `Cmd.showWindow` can bring its window to the front.
 
 ### Launcher information
 
@@ -345,7 +345,7 @@ Pass `true` as the second argument when the source uses confirmation. The helper
 
 In the channel record, an optional confirmation token comes first. When information is present, byte `0xfe`, the version, NUL, the executable path and NUL precede the usual working directory and arguments. An older launcher or a macOS system open supplies the usual record without that prefix. A new launcher retries an older owner's supported format after the owner rejects the newer format before delivery.
 
-The information prefix shares the record limit with the arguments. The SDK omits the entire information prefix when it cannot resolve the executable path or when the prefix would displace the working directory, arguments or confirmation token. Missing information takes zero bytes. TypeScript then returns empty `version` and `executablePath` fields, and Zig returns `info == null`.
+The information prefix shares the record limit with the arguments. The SDK omits the entire information prefix when it cannot resolve the executable path or when the prefix would displace the working directory, arguments or confirmation token. When falling back to NSL3 with an older owner, the deadline field also takes space in the 4096-byte frame and can displace the information prefix. Missing information takes zero bytes. TypeScript then returns empty `version` and `executablePath` fields, and Zig returns `info == null`.
 
 ### Application confirmation
 
