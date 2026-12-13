@@ -887,6 +887,8 @@ const Posix = struct {
         var launch_buffer: [max_launch_bytes]u8 = undefined;
         var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
         var launch: ?Launch = null;
+        var initial_token: ?[]u8 = null;
+        defer if (initial_token) |bytes| gpa.free(bytes);
         var attempt: Handoff = .{};
         var closing_socket: ?SocketIdentity = null;
         while (remainingMs(deadline) != null) {
@@ -905,7 +907,13 @@ const Posix = struct {
                 owner.unlock();
                 return .primary;
             }
-            if (launch == null) launch = encodeCurrentLaunch(io, gpa, args, &launch_buffer, version, &path_buffer) orelse return .{ .secondary = .too_large };
+            if (launch == null) {
+                launch = encodeCurrentLaunch(io, gpa, args, &launch_buffer, version, &path_buffer) orelse return .{ .secondary = .too_large };
+                if (comptime builtin.os.tag == .linux) {
+                    initial_token = initialActivationToken(io, gpa) catch null;
+                    launch.?.activation_token = initial_token orelse activationToken(env("XDG_ACTIVATION_TOKEN"), env("DESKTOP_STARTUP_ID"));
+                }
+            }
             if (publishedEndpoint(io, lock, digest, uid) catch null) |addr| {
                 const socket = socketIdentity(io, &addr);
                 if (closing_socket == null or (socket != null and !std.meta.eql(closing_socket.?, socket.?))) {
@@ -1160,13 +1168,30 @@ fn encodeCurrentLaunch(io: std.Io, gpa: std.mem.Allocator, args: std.process.Arg
     }
     const base = writer.bytes() orelse return null;
     var plain: Launch = .{ .base = base };
-    if (comptime builtin.os.tag == .linux) {
-        plain.activation_token = activationToken(Posix.env("XDG_ACTIVATION_TOKEN"), Posix.env("DESKTOP_STARTUP_ID"));
-    }
     if (version.len == 0) return plain;
     const path = executablePath(io, path_buffer) orelse return plain;
     plain.info = .{ .version = version, .executable_path = path };
     return plain;
+}
+
+// GTK removes these variables before main. procfs exposes the initial
+// environment as a stream even though stat reports a zero-length file.
+fn initialActivationToken(io: std.Io, gpa: std.mem.Allocator) !?[]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, "/proc/self/environ", .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    const bytes = try reader.interface.allocRemaining(gpa, .limited(8 * 1024 * 1024));
+    defer gpa.free(bytes);
+    var xdg: ?[]const u8 = null;
+    var startup: ?[]const u8 = null;
+    var fields = std.mem.tokenizeScalar(u8, bytes, 0);
+    while (fields.next()) |entry| {
+        if (std.mem.cutPrefix(u8, entry, "XDG_ACTIVATION_TOKEN=")) |value| xdg = value;
+        if (std.mem.cutPrefix(u8, entry, "DESKTOP_STARTUP_ID=")) |value| startup = value;
+    }
+    const token = activationToken(xdg, startup);
+    return if (token.len == 0) null else try gpa.dupe(u8, token);
 }
 
 fn activationToken(xdg: ?[]const u8, startup_id: ?[]const u8) []const u8 {
