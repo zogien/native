@@ -402,6 +402,45 @@ def exercise_legacy(current, legacy, work):
             print(f"{log.name}: confirmed one small launch, oversized exit=6", flush=True)
 
 
+def exercise_activation_tokens(owner_binary, launcher, work):
+    # The secondary must load GTK, whose constructor removes both variables
+    # before main. Observe the token on the other side of the real transport.
+    assert "libgtk-4.so" in subprocess.check_output(["ldd", launcher], text=True)
+    log, token = work / "gtk-ready", work / "gtk-token"
+    env = dict(os.environ, LAUNCH_PROBE_LOG=str(log), LAUNCH_RECEIPT=str(work / "gtk-record"),
+               LAUNCH_ACTIVATION_LOG=str(token), NATIVE_SDK_DATA_DIR=str(work / "gtk-profile"))
+    with primary(owner_binary, work, env) as owner:
+        wait_for(log.exists, owner)
+        for xdg, startup, arg, expected in (
+            ("xdg-small", "fallback", "small", b"xdg-small"),
+            ("xdg-large", "fallback", "x" * 8000, b"xdg-large"),
+            ("", "startup-only", "fallback", b"startup-only"),
+        ):
+            secondary(launcher, work, dict(env, XDG_ACTIVATION_TOKEN=xdg, DESKTOP_STARTUP_ID=startup), arg)
+            actual = token.read_bytes()
+            assert actual == expected, (actual, expected)
+            print(f"GTK handoff: owner took {actual!r}, argument size {len(arg)}", flush=True)
+
+
+def exercise_admission_deadlines(owner_binary, launcher, legacy, work):
+    for index, (caller, delay, expected) in enumerate((
+        (launcher, 7000, 0), (launcher, 9900, 4), (legacy, 9900, 4),
+    )):
+        if caller is None:
+            continue
+        log, receipt = work / f"attach-{index}", work / f"receipt-{index}"
+        env = dict(os.environ, LAUNCH_PROBE_LOG=str(log), LAUNCH_RECEIPT=str(receipt),
+                   LAUNCH_ATTACH_DELAY_MS=str(delay), NATIVE_SDK_DATA_DIR=str(work / "attach-profile"))
+        with primary(owner_binary, work, env) as owner:
+            wait_for(log.exists, owner)
+            secondary(caller, work, env, "admission", expect=expected)
+            wait_for(lambda: log.read_bytes() == b"settled", owner)
+            assert receipt.exists() == (expected == 0)
+            if receipt.exists():
+                assert receipt.read_bytes().endswith(b"\0admission")
+            print(f"attach at {delay} ms: exit={expected}, delivered={receipt.exists()}", flush=True)
+
+
 def exercise_closing(binary, work, delay=3000, expected=None):
     log = work / "stopping.bin"
     started = work / "started.bin"
@@ -496,6 +535,9 @@ def main():
         exercise_launcher_info(binary, slow, work)
         if options.launch_info_only or os.name == "nt":
             return
+        exercise_admission_deadlines(slow, binary, legacy.resolve() if legacy else None, work)
+        if sys.platform == "linux":
+            exercise_activation_tokens(slow, binary, work)
         exercise_confirm(binary, work)
         exercise_fast_close(binary, work)
         if sys.platform == "darwin":
