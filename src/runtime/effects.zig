@@ -1158,13 +1158,15 @@ pub const EffectImageResult = struct {
 /// families' one key space.
 pub const max_effect_channels: usize = 8;
 
-/// Largest single `ChannelHandle.post` payload. Channel posts are
+/// Default single `ChannelHandle.post` payload limit. Channel posts are
 /// small-message-shaped (sensor readings, socket frames, watcher
 /// notifications) — the spawn line bound is the honest ceiling, and it
 /// keeps a post inside one completion-queue entry and one inline
 /// journal record. Oversized posts answer `.dropped_oversized` and
 /// count as drops.
 pub const max_effect_channel_bytes: usize = max_effect_line_bytes;
+/// Only the app launch source can stage a larger, heap-backed record.
+pub const max_launch_record_bytes: usize = max_effect_line_bytes_ceiling;
 
 /// Staged posts one channel holds between drains. The staging FIFO is
 /// NON-LOSSY: nothing already staged is ever evicted — a full stage
@@ -1407,9 +1409,16 @@ pub fn decodeAudioCaptureChannelEvent(channel: EffectChannelEvent) EffectAudioCa
 const ChannelStaging = struct {
     head: usize = 0,
     len: usize = 0,
+    large: [max_effect_channel_pending]?[]u8 = @splat(null),
+    allocator: std.mem.Allocator,
     lens: [max_effect_channel_pending]u32 = @splat(0),
     seqs: [max_effect_channel_pending]u64 = @splat(0),
     data: [max_effect_channel_pending][max_effect_channel_bytes]u8 = undefined,
+
+    fn destroy(self: *ChannelStaging) void {
+        for (self.large) |record| if (record) |bytes| process_allocator.free(bytes);
+        self.allocator.destroy(self);
+    }
 };
 
 /// The owner-side references a post may touch WHILE THE CHANNEL IS
@@ -1554,6 +1563,7 @@ pub const ChannelShared = struct {
     dropped_pending: u32 = 0,
     dropped_total: u32 = 0,
     staging: ?*ChannelStaging = null,
+    launch_source: bool = false,
     /// Valid only while `open` (see `ChannelOwnerRefs`).
     owner: ?ChannelOwnerRefs = null,
     /// The host-wake binding (its own mutex; see `ChannelWake` for the
@@ -1667,6 +1677,21 @@ pub const ChannelHandle = struct {
     /// that keeps going through drops (the documented pattern) cannot
     /// flood the host loop's queue.
     pub fn post(handle: ChannelHandle, bytes: []const u8) PostResult {
+        return handle.postCountingFull(bytes, true);
+    }
+
+    /// Mark this occupancy when the built-in launch source attaches. Stale
+    /// handles cannot raise the bound of a later occupancy in the same slot.
+    pub fn attachLaunchSource(handle: ChannelHandle) void {
+        const shared = handle.shared orelse return;
+        shared.mutex.lock();
+        defer shared.mutex.unlock();
+        if (shared.open and shared.generation == handle.generation) shared.launch_source = true;
+    }
+
+    /// The IPC listener retains a refused record until its deadline. Only its
+    /// final attempt counts a full queue as a drop.
+    pub fn postCountingFull(handle: ChannelHandle, bytes: []const u8, count_full: bool) PostResult {
         const shared = handle.shared orelse return .closed;
         {
             shared.mutex.lock();
@@ -1676,31 +1701,37 @@ pub const ChannelHandle = struct {
             // `ChannelOwnerRefs`) and staging is installed.
             const owner = shared.owner.?;
             const staging = shared.staging.?;
-            if (bytes.len > max_effect_channel_bytes or staging.len >= shared.max_pending) {
+            const index = (staging.head + staging.len) % max_effect_channel_pending;
+            const limit = if (shared.launch_source) max_launch_record_bytes else max_effect_channel_bytes;
+            if (bytes.len > limit) {
                 shared.dropped_pending +|= 1;
                 shared.dropped_total +|= 1;
-                // NO wake for a refusal — the invariant of this whole post
-                // site is that a wake is issued only when a post makes new
-                // work drainable. A full stage proves staged entries exist
-                // whose accepted posts already latched the wake, and the drop
-                // counters ride the next delivered event with no extra
-                // nudge; an oversized post stages nothing, so there is
-                // nothing to drain. Waking here would let a producer that
-                // keeps posting after `.dropped_full` — the documented
-                // producer contract — grow the host loop's queue without
-                // bound, defeating the bounded stage's back-pressure.
-                // (`.closed` answers above are pure no-ops for the same
-                // reason: nothing staged, nothing to drain.)
-                return if (bytes.len > max_effect_channel_bytes) .dropped_oversized else .dropped_full;
+                return .dropped_oversized;
+            }
+            if (staging.len >= shared.max_pending) {
+                if (count_full) {
+                    shared.dropped_pending +|= 1;
+                    shared.dropped_total +|= 1;
+                }
+                return .dropped_full;
+            }
+            if (bytes.len > max_effect_channel_bytes) {
+                staging.large[index] = process_allocator.dupe(u8, bytes) catch {
+                    if (count_full) {
+                        shared.dropped_pending +|= 1;
+                        shared.dropped_total +|= 1;
+                    }
+                    return .dropped_full;
+                };
+            } else {
+                @memcpy(staging.data[index][0..bytes.len], bytes);
             }
             // seq_cst: the coalescer's correctness argument orders this
             // stamp against the drain's clear-then-snapshot (see
             // `requestHostWake` and `drainBoundary`).
             const seq = owner.seq.fetchAdd(1, .seq_cst);
-            const index = (staging.head + staging.len) % max_effect_channel_pending;
             staging.lens[index] = @intCast(bytes.len);
             staging.seqs[index] = seq;
-            @memcpy(staging.data[index][0..bytes.len], bytes);
             staging.len += 1;
             // seq_cst: the poster's STORE side of the bind/post
             // store-buffer handshake — this increment must precede the
@@ -3712,6 +3743,7 @@ pub fn Effects(comptime Msg: type) type {
         };
 
         const ChannelSlot = struct {
+            launch_source: bool = false,
             state: ChannelSlotState = .idle,
             key: u64 = 0,
             /// The occupancy's generation — u64 from the channel-owned
@@ -5181,6 +5213,7 @@ pub fn Effects(comptime Msg: type) type {
         /// Scratch a delivered post is copied into so the event's byte
         /// slice stays valid while `update` runs (recycled per
         /// delivered channel Msg, the `drain_scratch` discipline).
+        channel_drain_large: ?[]u8 = null,
         channel_drain_scratch: [max_effect_channel_bytes]u8 = undefined,
         /// Fixed pty table (see `max_effect_ptys`): long-lived keyed
         /// occupancies beside the channel table. Loop-thread only —
@@ -5610,7 +5643,7 @@ pub fn Effects(comptime Msg: type) type {
                             );
                         }
                     }
-                    if (staging) |s| process_allocator.destroy(s);
+                    if (staging) |s| s.destroy();
                 }
                 channel_slot.* = .{};
             }
@@ -5945,6 +5978,8 @@ pub fn Effects(comptime Msg: type) type {
                     slot.stdin_buffer = null;
                 }
             }
+            if (self.channel_drain_large) |bytes| process_allocator.free(bytes);
+            self.channel_drain_large = null;
             self.releaseDrainFetchBody();
             if (self.drain_db_bytes) |buffer| {
                 self.allocator.free(buffer);
@@ -7788,6 +7823,7 @@ pub fn Effects(comptime Msg: type) type {
                 return dead;
             }
             const slot = &self.channel_slots[slot_index];
+            slot.launch_source = false;
             // Session replay: PARK the occupancy instead of arming a
             // live channel — the fake-slot discipline, channel-shaped.
             // The slot registers exactly as a live open (duplicate
@@ -7861,7 +7897,7 @@ pub fn Effects(comptime Msg: type) type {
                 self.rejectChannel(options.key, options.on_event, false);
                 return dead;
             };
-            staging.* = .{};
+            staging.* = .{ .allocator = self.channel_storage_allocator };
             const generation = self.nextChannelGeneration();
             slot.state = .open;
             slot.key = options.key;
@@ -7878,6 +7914,7 @@ pub fn Effects(comptime Msg: type) type {
             shared.dropped_pending = 0;
             shared.dropped_total = 0;
             shared.staging = staging;
+            shared.launch_source = false;
             shared.owner = .{
                 .seq = &self.channel_seq,
                 .pending = &self.channel_pending_count,
@@ -7916,6 +7953,9 @@ pub fn Effects(comptime Msg: type) type {
                 if (entry.key != key or !std.mem.eql(u8, encoded, entry.request[0..entry.request_len]) or
                     ((entry.state == .skipped) != (handle == null))) self.replay_channel_source_diverged = true;
                 const state = entry.state;
+                if (state == .started and std.mem.eql(u8, name, @import("single_instance.zig").source_name)) {
+                    if (self.findChannelSlot(key)) |slot| slot.launch_source = true;
+                }
                 const len = entry.failure_len;
                 @memcpy(self.channel_source_reply[0..len], entry.failure[0..len]);
                 self.replay_channel_source_len -= 1;
@@ -8199,10 +8239,8 @@ pub fn Effects(comptime Msg: type) type {
         /// `.closing`) channel's `on_event` at the next drain, in queue
         /// order with every other fed result. `.closed` and `.rejected`
         /// retire the channel slot at delivery, the same causal instant
-        /// live delivery frees the key. Bytes are clamped to
-        /// `max_effect_channel_bytes` for memory safety only — the
-        /// replay damage gate refuses over-bound records before they
-        /// reach here, and no recorder-produced journal carries one.
+        /// live delivery frees the key. Validate bytes against the source
+        /// attached by the replayed open before allocating its payload.
         ///
         /// Terminals feed only into PARKED (or already-retired-header)
         /// occupancies — the shapes replay constructs, where the
@@ -8226,7 +8264,7 @@ pub fn Effects(comptime Msg: type) type {
         /// before it could append a duplicate terminal to the pending
         /// ring or enqueue an event the terminal's retire would
         /// silently discard.
-        pub fn feedChannelEvent(self: *Self, key: u64, kind: EffectChannelEventKind, bytes: []const u8, dropped_pending: u32, dropped_total: u32) error{ EffectNotFound, EffectQueueFull, ChannelLiveFeed, ReplayDamagedRecord }!void {
+        pub fn feedChannelEvent(self: *Self, key: u64, kind: EffectChannelEventKind, bytes: []const u8, dropped_pending: u32, dropped_total: u32) error{ OutOfMemory, EffectNotFound, EffectQueueFull, ChannelLiveFeed, ReplayDamagedRecord }!void {
             const slot_index = blk: {
                 for (&self.channel_slots, 0..) |*slot, index| {
                     if (slot.state != .idle and slot.key == key) break :blk index;
@@ -8308,18 +8346,24 @@ pub fn Effects(comptime Msg: type) type {
                 // would turn that legal retry into a damage refusal of
                 // a valid journal.
             }
-            const staged_len = @min(bytes.len, max_effect_channel_bytes);
+            const limit = if (slot.launch_source) max_launch_record_bytes else max_effect_channel_bytes;
+            if (bytes.len > limit) return error.ReplayDamagedRecord;
             var entry: Entry = .{
                 .kind = .channel,
                 .slot_index = @intCast(slot_index),
                 .channel_generation = slot.generation,
                 .key = key,
-                .line_len = @intCast(staged_len),
+                .line_len = @intCast(bytes.len),
                 .dropped_before = dropped_pending,
                 .dropped_lines = dropped_total,
                 .channel_kind = kind,
             };
-            @memcpy(entry.line_bytes[0..staged_len], bytes[0..staged_len]);
+            if (bytes.len > entry.line_bytes.len) {
+                entry.heap_line = try self.allocator.dupe(u8, bytes);
+            } else {
+                @memcpy(entry.line_bytes[0..bytes.len], bytes);
+            }
+            errdefer if (entry.heap_line) |heap| self.allocator.free(heap);
             // Everything goes THROUGH the queue (the fed-image
             // discipline): a full queue back-pressures with
             // `error.EffectQueueFull` and the replay pump drains and
@@ -13087,6 +13131,9 @@ pub fn Effects(comptime Msg: type) type {
                         // kind, bytes, and drop counts deliver
                         // verbatim; the handler resolves from the live
                         // slot at delivery (the audio resolve rule).
+                        if (self.drain_heap_line) |previous| self.allocator.free(previous);
+                        self.drain_heap_line = entry.heap_line;
+                        entry.heap_line = null;
                         const channel_slot = &self.channel_slots[entry.slot_index];
                         if (channel_slot.state == .idle or entry.channel_generation != channel_slot.generation) continue;
                         const on_event = channel_slot.on_event;
@@ -13099,7 +13146,7 @@ pub fn Effects(comptime Msg: type) type {
                         const event: EffectChannelEvent = .{
                             .key = entry.key,
                             .kind = entry.channel_kind,
-                            .bytes = entry.line_bytes[0..entry.line_len],
+                            .bytes = self.drain_heap_line orelse entry.line_bytes[0..entry.line_len],
                             .dropped_pending = entry.dropped_before,
                             .dropped_total = entry.dropped_lines,
                         };
@@ -13273,10 +13320,17 @@ pub fn Effects(comptime Msg: type) type {
                 shared.mutex.lock();
                 const staging = shared.staging.?;
                 const len = staging.lens[staging.head];
-                @memcpy(self.channel_drain_scratch[0..len], staging.data[staging.head][0..len]);
+                if (self.channel_drain_large) |bytes| process_allocator.free(bytes);
+                self.channel_drain_large = staging.large[staging.head];
+                staging.large[staging.head] = null;
+                if (self.channel_drain_large) |bytes| {
+                    event.bytes = bytes;
+                } else {
+                    @memcpy(self.channel_drain_scratch[0..len], staging.data[staging.head][0..len]);
+                    event.bytes = self.channel_drain_scratch[0..len];
+                }
                 staging.head = (staging.head + 1) % max_effect_channel_pending;
                 staging.len -= 1;
-                event.bytes = self.channel_drain_scratch[0..len];
                 event.dropped_pending = shared.dropped_pending;
                 event.dropped_total = shared.dropped_total;
                 shared.dropped_pending = 0;
@@ -14692,7 +14746,7 @@ pub fn Effects(comptime Msg: type) type {
                 // dispatch a synchronous-marshal `wake_fn` may be
                 // waiting on (see `revokeChannelWake`).
                 revokeChannelWake(&shared.wake);
-                if (staging) |s| process_allocator.destroy(s);
+                if (staging) |s| s.destroy();
             }
             slot.state = .idle;
             slot.on_event = null;

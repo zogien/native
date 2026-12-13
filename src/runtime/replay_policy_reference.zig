@@ -123,7 +123,7 @@ pub fn ptyRecordProvenanceDamaged(record: journal.EffectResultRecord) bool {
 }
 
 pub fn channelRecordDamaged(record: journal.EffectResultRecord) bool {
-    if (record.payload.len > runtime_effects.max_effect_channel_bytes) return true;
+    if (record.payload.len > runtime_effects.max_launch_record_bytes) return true;
     return record.channel_kind != .data and record.payload.len > 0;
 }
 

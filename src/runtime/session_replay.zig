@@ -266,7 +266,7 @@ pub fn replaySession(
                 // `EffectImageResult`, so every downstream cast
                 // (i64/f64 arm fields) holds by type.
                 // Channel records obey the recorder the same way: a
-                // post can never exceed `max_effect_channel_bytes`
+                // post can never exceed `max_launch_record_bytes`
                 // (`ChannelHandle.post` refuses the bound before
                 // staging), and only `.data` events carry bytes at all
                 // — `.closed` and `.rejected` are payload-free
@@ -278,7 +278,7 @@ pub fn replaySession(
                 if (admission.damaged(2)) {
                     std.debug.print(
                         "replay refused after event {d}: channel record for key {d} claims .{s} with {d} payload bytes - a recorded post is bounded at {d} bytes and only .data events carry bytes, so the journal is damaged or hand-edited; re-record the session\n",
-                        .{ report.events_replayed, effect.key, @tagName(effect.channel_kind), effect.payload.len, runtime_effects.max_effect_channel_bytes },
+                        .{ report.events_replayed, effect.key, @tagName(effect.channel_kind), effect.payload.len, runtime_effects.max_launch_record_bytes },
                     );
                     return error.ReplayDamagedRecord;
                 }
