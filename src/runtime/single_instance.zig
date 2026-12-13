@@ -627,10 +627,11 @@ const info_magic = "NSL3";
 const request_magic = "NSL2";
 const legacy_magic = "NSL1";
 // NSL4 keeps transport-only metadata outside the application record:
-// magic | absolute deadline (u64 LE) | activation token | NUL | launch.
+// magic | absolute deadline (u64 LE) | payload length (u32 LE) | token | NUL | launch.
 const activation_magic = "NSL4";
 const max_activation_bytes = max_launch_bytes;
-const request_capacity = 4 + 8 + max_activation_bytes + 1 + max_launch_bytes;
+const nsl4_header_len = 4 + @sizeOf(u64) + @sizeOf(u32);
+const request_capacity = nsl4_header_len + max_activation_bytes + 1 + max_launch_bytes;
 const deadline_tag = 0xff;
 const deadline_header_len = 1 + @sizeOf(u64);
 // The owner can decide not_listening/queue_full at the absolute deadline.
@@ -642,7 +643,7 @@ const Protocol = enum { probe4, nsl4, nsl3, nsl2, nsl1 };
 fn frameSize(protocol: Protocol, launch: Launch) usize {
     return switch (protocol) {
         .probe4 => 4,
-        .nsl4 => 4 + 9 + launch.activation_token.len + @min(max_launch_bytes, launch.encodedSize(true)),
+        .nsl4 => nsl4_header_len + 1 + launch.activation_token.len + @min(max_launch_bytes, launch.encodedSize(true)),
         else => 4 + legacy_limit,
     };
 }
@@ -658,13 +659,15 @@ fn encodeRequest(out: []u8, protocol: Protocol, launch: Launch, deadline: u64) [
     if (protocol == .probe4) return out[0..at];
     if (protocol == .nsl4) {
         std.mem.writeInt(u64, out[at..][0..8], deadline, .little);
-        at += 8;
+        at = nsl4_header_len;
         @memcpy(out[at..][0..launch.activation_token.len], launch.activation_token);
         at += launch.activation_token.len;
         out[at] = 0;
         at += 1;
         const body = launch.write(out[at..][0..@min(out.len - at, max_launch_bytes)], true);
-        return out[0 .. at + body.len];
+        const end = at + body.len;
+        std.mem.writeInt(u32, out[12..16], @intCast(end - nsl4_header_len), .little);
+        return out[0..end];
     }
     if (protocol != .nsl1 and launch.base.len + deadline_header_len <= legacy_limit) {
         out[at] = deadline_tag;
@@ -1288,13 +1291,14 @@ fn serveNext(pipe: win.HANDLE, sink: Sink) void {
 fn answer(request: []const u8, sink: Sink, deadline: u64) ?Response {
     if (std.mem.startsWith(u8, request, activation_magic)) {
         if (request.len == 4) return .{ .code = .nsl4_ready };
-        if (request.len < 13) return .{ .code = .bad_request };
+        if (request.len <= nsl4_header_len or
+            std.mem.readInt(u32, request[12..16], .little) != request.len - nsl4_header_len) return .{ .code = .bad_request };
         const expires = @min(deadline, std.mem.readInt(u64, request[4..12], .little));
         if (remainingMs(expires) == null) return null;
-        const end = std.mem.indexOfScalarPos(u8, request, 12, 0) orelse return .{ .code = .bad_request };
-        if (end - 12 > max_activation_bytes or request.len - end - 1 > max_launch_bytes) return .{ .code = .too_large };
+        const end = std.mem.indexOfScalarPos(u8, request, nsl4_header_len, 0) orelse return .{ .code = .bad_request };
+        if (end - nsl4_header_len > max_activation_bytes or request.len - end - 1 > max_launch_bytes) return .{ .code = .too_large };
         var record = Launch.decode(request[end + 1 ..]) catch return .{ .code = .bad_request };
-        record.activation_token = request[12..end];
+        record.activation_token = request[nsl4_header_len..end];
         return sink.deliver(record, expires);
     }
     const legacy = std.mem.startsWith(u8, request, legacy_magic);
@@ -2065,7 +2069,7 @@ test "a 100 KiB launch preserves hundreds of arguments in every subscription" {
 }
 
 test "the new frame keeps the client deadline across a busy listener and fits legacy endpoints" {
-    var request: [4 + legacy_limit + deadline_header_len]u8 = undefined;
+    var request: [nsl4_header_len + 1 + legacy_limit]u8 = undefined;
     var recorder: Recorder = .{ .answer = .accepted };
     const expired = encodeRequest(&request, .nsl2, .{ .base = "/expired" }, 0);
     try testing.expect(answer(expired, recorder.sink(), clock.monotonicMs() + notify_timeout_ms) == null);
@@ -2735,4 +2739,26 @@ test "large launch data journals and feeds back through its replayed source" {
     try fx.feedChannelEvent(record.key, record.channel_kind, record.payload, record.dropped, record.channel_dropped_total);
     try testing.expectEqualStrings(data, fx.takeMsg().?.event.bytes);
     try fx.finishReplay();
+}
+
+test "NSL4 declares the complete payload length before its application record" {
+    var out: [128]u8 = undefined;
+    const frame = encodeRequest(&out, .nsl4, .{ .base = "/cwd\x00file", .activation_token = "demo" }, clock.monotonicMs() + notify_timeout_ms);
+    try testing.expectEqual(@as(u32, "demo\x00/cwd\x00file".len), std.mem.readInt(u32, frame[12..16], .little));
+}
+
+test "POSIX interrupted NSL4 write never reaches the sink" {
+    if (comptime !is_posix_desktop) return error.SkipZigTest;
+    var frame_buf: [256]u8 = undefined;
+    const deadline = clock.monotonicMs() + notify_timeout_ms;
+    const frame = encodeRequest(&frame_buf, .nsl4, .{ .base = "/cwd\x00" ++ "example" ** 16 }, deadline);
+    var pair: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), Posix.c.socketpair(Posix.c.AF.UNIX, Posix.c.SOCK.STREAM, 0, &pair));
+    defer _ = Posix.c.close(pair[0]);
+    defer _ = Posix.c.close(pair[1]);
+    try Posix.writeAll(pair[0], frame[0 .. frame.len / 2], deadline);
+    try testing.expectEqual(@as(c_int, 0), Posix.c.shutdown(pair[0], Posix.c.SHUT.WR));
+    var recorder: Recorder = .{ .answer = .accepted };
+    try testing.expectEqual(Reply.bad_request, (try Posix.readRequest(pair[1], recorder.sink(), deadline)).?.code);
+    try testing.expectEqual(@as(usize, 0), recorder.launch_len);
 }
