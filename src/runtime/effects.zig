@@ -1689,9 +1689,26 @@ pub const ChannelHandle = struct {
         if (shared.open and shared.generation == handle.generation) shared.launch_source = true;
     }
 
-    /// The IPC listener retains a refused record until its deadline. Only its
-    /// final attempt counts a full queue as a drop.
+    /// The launch listener ran out of time after a full-queue refusal. Its
+    /// retained record is now lost even if the consumer has just drained it.
+    pub fn countFullTimeout(handle: ChannelHandle) void {
+        const shared = handle.shared orelse return;
+        shared.mutex.lock();
+        defer shared.mutex.unlock();
+        if (!shared.open or shared.generation != handle.generation) return;
+        shared.dropped_pending +|= 1;
+        shared.dropped_total +|= 1;
+    }
+
+    /// An IPC listener retries full queues and counts the drop when its wait expires.
     pub fn postCountingFull(handle: ChannelHandle, bytes: []const u8, count_full: bool) PostResult {
+        return handle.postUntil(bytes, count_full, null).?;
+    }
+
+    /// Null means the admission deadline elapsed before publication. The
+    /// staging lock also covers this check, so a delayed producer cannot
+    /// publish after waiting for the consumer or allocating a large record.
+    pub fn postUntil(handle: ChannelHandle, bytes: []const u8, count_full: bool, deadline: ?u64) ?PostResult {
         const shared = handle.shared orelse return .closed;
         {
             shared.mutex.lock();
@@ -1725,6 +1742,15 @@ pub const ChannelHandle = struct {
                 };
             } else {
                 @memcpy(staging.data[index][0..bytes.len], bytes);
+            }
+            if (deadline) |cutoff| {
+                if (runtime_clock.monotonicMs() >= cutoff) {
+                    if (staging.large[index]) |large| {
+                        process_allocator.free(large);
+                        staging.large[index] = null;
+                    }
+                    return null;
+                }
             }
             // seq_cst: the coalescer's correctness argument orders this
             // stamp against the drain's clear-then-snapshot (see

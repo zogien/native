@@ -375,6 +375,8 @@ const info_tag = 0xfe;
 
 const Launch = struct {
     limit: usize = max_launch_bytes,
+    // Older frames without a launcher deadline retain their five-second hold.
+    hold_deadline: ?u64 = null,
     activation_token: []const u8 = "",
     base: []const u8,
     info: ?LauncherInfo = null,
@@ -435,27 +437,53 @@ const Sink = struct {
     }
 };
 
-/// Try the current listener before checking the hold deadline. A null
-/// response expires the connection without acknowledging it.
+/// System opens still get one attempt on the final poll. IPC must finish
+/// admission early enough for the peer (and optionally the app) to reply.
 fn deliverToCore(io: std.Io, launch: Launch, hold_deadline: u64, reply_deadline: ?u64) ?Response {
+    const received_ms = clock.monotonicMs();
+    var full_handle: ?effects.ChannelHandle = null;
     while (true) {
         owner.lock();
-        const final = remainingMs(hold_deadline) == null or reply_deadline == null;
-        const result = postLaunch(io, launch, reply_deadline, final);
+        const cutoff = if (reply_deadline) |deadline|
+            @min(hold_deadline, deadline -| (if (owner.handle != null and owner.confirm) confirmation_grace_ms else reply_grace_ms))
+        else
+            hold_deadline;
+        const result: ?Reply = if (owner.closing) .closing else if (reply_deadline != null and remainingMs(cutoff) == null)
+            .not_listening
+        else
+            postLaunch(io, launch, reply_deadline, if (reply_deadline != null) cutoff else null);
+        if (result == .not_listening) {
+            defer owner.unlock();
+            if (full_handle) |handle| {
+                handle.countFullTimeout();
+                return .{ .code = .queue_full };
+            }
+            return .{ .code = .not_listening };
+        }
+        full_handle = if (result == .queue_full) owner.handle else null;
+        if (result == .accepted and reply_deadline != null) {
+            if (owner.activation_token) |previous| previous.deinit();
+            owner.activation_token = null;
+            if (launch.activation_token.len != 0) {
+                if (std.heap.page_allocator.dupe(u8, launch.activation_token)) |bytes| {
+                    owner.activation_token = .{ .bytes = bytes, .received_ms = received_ms };
+                } else |_| {}
+            }
+        }
         const waiting = result == .accepted and reply_deadline != null and owner.pending != null;
         owner.unlock();
         if (waiting) return waitForReply(io);
         if (result) |code| {
-            if (code != .queue_full or final) return .{ .code = code };
-        } else if (remainingMs(hold_deadline) == null) return .{ .code = .not_listening };
-        const ms = remainingMs(hold_deadline) orelse continue;
+            if (code != .queue_full or reply_deadline == null) return .{ .code = code };
+        } else if (reply_deadline == null and remainingMs(cutoff) == null) return .{ .code = .not_listening };
+        const ms = remainingMs(cutoff) orelse continue;
         std.Io.sleep(io, .fromMilliseconds(@intCast(@min(25, ms))), .awake) catch return .{ .code = result orelse .not_listening };
     }
 }
 
 // Called under the owner lock so closing, changing channels, and publishing
 // a record with its token are ordered with respect to each other.
-fn postLaunch(io: std.Io, launch: Launch, reply_deadline: ?u64, final: bool) ?Reply {
+fn postLaunch(io: std.Io, launch: Launch, reply_deadline: ?u64, cutoff: ?u64) ?Reply {
     if (owner.closing) return .closing;
     const limit = if (reply_deadline == null) legacy_limit else launch.limit;
     if (launch.base.len > limit) return .too_large;
@@ -478,7 +506,7 @@ fn postLaunch(io: std.Io, launch: Launch, reply_deadline: ?u64, final: bool) ?Re
     }
     const body = launch.write(record[token_size..], owner.info);
     const bytes = record[0 .. token_size + body.len];
-    return switch (handle.postCountingFull(bytes, final)) {
+    return switch (handle.postUntil(bytes, cutoff == null, cutoff) orelse return .not_listening) {
         .accepted => blk: {
             if (owner.confirm) if (reply_deadline) |deadline| {
                 owner.pending = .{ .token = token, .deadline = deadline };
@@ -597,20 +625,10 @@ const CoreSink = struct {
 
     fn deliver(context: *anyopaque, launch: Launch, deadline: u64) ?Response {
         const self: *CoreSink = @ptrCast(@alignCast(context));
-        const received_ms = clock.monotonicMs();
         owner.lock();
-        if (!owner.closing) {
-            owner.active_reply = .{ .io = self.io, .deadline = deadline };
-            if (owner.activation_token) |previous| previous.deinit();
-            owner.activation_token = null;
-            if (launch.activation_token.len != 0) {
-                if (std.heap.page_allocator.dupe(u8, launch.activation_token)) |bytes| {
-                    owner.activation_token = .{ .bytes = bytes, .received_ms = received_ms };
-                } else |_| {}
-            }
-        }
+        if (!owner.closing) owner.active_reply = .{ .io = self.io, .deadline = deadline };
         owner.unlock();
-        return deliverToCore(self.io, launch, deadline, deadline);
+        return deliverToCore(self.io, launch, launch.hold_deadline orelse deadline, deadline);
     }
 
     fn finish(self: *CoreSink) void {
@@ -634,9 +652,8 @@ const nsl4_header_len = 4 + @sizeOf(u64) + @sizeOf(u32);
 const request_capacity = nsl4_header_len + max_activation_bytes + 1 + max_launch_bytes;
 const deadline_tag = 0xff;
 const deadline_header_len = 1 + @sizeOf(u64);
-// The owner can decide not_listening/queue_full at the absolute deadline.
-// Allow its final status to cross the transport after that decision.
-const reply_grace_ms = 250;
+const reply_grace_ms: u64 = 250;
+const confirmation_grace_ms: u64 = 2000;
 
 const Protocol = enum { probe4, nsl4, nsl3, nsl2, nsl1 };
 
@@ -1335,14 +1352,17 @@ fn answer(request: []const u8, sink: Sink, deadline: u64) ?Response {
     var launch = request[request_magic.len..];
     if (launch.len > legacy_limit) return .{ .code = .too_large };
     var expires = deadline;
+    var hold_deadline: ?u64 = deadline -| (notify_timeout_ms - hold_ms);
     if (!legacy and launch.len != 0 and launch[0] == deadline_tag) {
         if (launch.len < deadline_header_len) return .{ .code = .bad_request };
         expires = @min(deadline, std.mem.readInt(u64, launch[1..9], .little));
         if (remainingMs(expires) == null) return null;
+        hold_deadline = null;
         launch = launch[deadline_header_len..];
     }
     var record: Launch = if (has_info) Launch.decode(launch) catch return .{ .code = .bad_request } else .{ .base = launch };
     record.limit = legacy_limit;
+    record.hold_deadline = hold_deadline;
     const reply = sink.deliver(record, expires) orelse return null;
     if (legacy and (reply.code == .closing or reply.code == .rejected)) return .{ .code = .not_listening };
     return reply;
@@ -1967,7 +1987,7 @@ test "confirmation tokens expire on reply, timeout, and closing" {
 
     const deadline = clock.monotonicMs() + notify_timeout_ms;
     for ([_]bool{ true, false }) |accept| {
-        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd\x00arg" }, deadline, true).?);
+        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd\x00arg" }, deadline, null).?);
         const fields = fx.takeMsg().?.event.bytes;
         try testing.expectEqualStrings("\x00/cwd\x00arg", fields[16..]);
         const actual = fields[0..16].*;
@@ -1979,13 +1999,13 @@ test "confirmation tokens expire on reply, timeout, and closing" {
         try testing.expectEqualStrings("unknown_token", launchReply(&actual, true, "").?);
     }
 
-    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd" }, 0, true).?);
+    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd" }, 0, null).?);
     const expired = fx.takeMsg().?.event.bytes[0..16].*;
     try testing.expectEqualStrings("unknown_token", launchReply(&expired, true, "").?);
     try testing.expect(waitForReply(testing.io) == null);
     try testing.expect(owner.pending == null);
 
-    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd" }, deadline, true).?);
+    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd" }, deadline, null).?);
     const closing_token = fx.takeMsg().?.event.bytes[0..16].*;
     beginClosing();
     try testing.expectEqualStrings("unknown_token", launchReply(&closing_token, false, "").?);
@@ -2015,7 +2035,10 @@ test "IPC waits for a source that opens between five and ten seconds" {
     defer thread.join();
     var core: CoreSink = .{ .io = testing.io };
     defer core.finish();
-    const response = core.sink().deliver(.{ .base = "/late" }, clock.monotonicMs() + notify_timeout_ms).?;
+    const response = core.sink().deliver(.{ .base = "/late", .activation_token = "before-wait" }, clock.monotonicMs() + notify_timeout_ms).?;
+    const activation = takeActivationToken().?;
+    defer activation.deinit();
+    try testing.expect(clock.monotonicMs() - activation.received_ms >= hold_ms);
     try testing.expectEqual(Reply.accepted, response.code);
     try testing.expectEqualStrings("/late", fx.takeMsg().?.event.bytes);
 }
@@ -2055,7 +2078,7 @@ test "queue retries deliver once and count only a final refusal" {
     try testing.expectEqual(0, next.dropped_total);
     try testing.expect(fx.takeMsg() == null);
     _ = handle.post("full");
-    try testing.expectEqual(Reply.queue_full, deliverToCore(io, .{ .base = "/expired" }, 0, 0).?.code);
+    try testing.expectEqual(Reply.queue_full, deliverToCore(testing.io, .{ .base = "/expired" }, clock.monotonicMs() + 50, deadline).?.code);
     try testing.expectEqual(1, fx.takeMsg().?.event.dropped_total);
 }
 
@@ -2073,7 +2096,7 @@ test "a 100 KiB launch preserves hundreds of arguments in every subscription" {
     for ([_][]const u8{ "confirm", "info", "confirm,info" }) |mode| {
         try attach(mode, handle);
         const launch: Launch = .{ .base = base, .info = .{ .version = "2", .executable_path = "/app" } };
-        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, launch, deadline, true).?);
+        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, launch, deadline, null).?);
         const record = fx.takeMsg().?.event.bytes;
         var parsed = try parseLaunch(record, owner.confirm);
         try testing.expectEqualStrings("/cwd", parsed.cwd);
@@ -2090,9 +2113,9 @@ test "a 100 KiB launch preserves hundreds of arguments in every subscription" {
     }
     try attach("", handle);
     const exact = "x" ** (256 * 1024);
-    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = exact }, deadline, true).?);
+    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = exact }, deadline, null).?);
     try testing.expectEqualStrings(exact, fx.takeMsg().?.event.bytes);
-    try testing.expectEqual(Reply.too_large, postLaunch(testing.io, .{ .base = exact ++ "x" }, deadline, true).?);
+    try testing.expectEqual(Reply.too_large, postLaunch(testing.io, .{ .base = exact ++ "x" }, deadline, null).?);
     try testing.expectEqual(6, NotifyResult.too_large.exitCode());
 }
 
@@ -2171,7 +2194,7 @@ test "subscribed source chooses launcher info and confirmation independently" {
         const want_info = std.mem.endsWith(u8, option, "info");
         for ([_]?LauncherInfo{ info, null }) |sender_info| {
             const launch: Launch = .{ .base = base, .info = sender_info };
-            try testing.expectEqual(Reply.accepted, postLaunch(testing.io, launch, deadline, true).?);
+            try testing.expectEqual(Reply.accepted, postLaunch(testing.io, launch, deadline, null).?);
             const bytes = fx.takeMsg().?.event.bytes;
             var parsed = try parseLaunch(bytes, confirm);
             try testing.expectEqualDeep(if (want_info) sender_info else null, parsed.info);
@@ -2754,7 +2777,7 @@ test "large launch data journals and feeds back through its replayed source" {
         fx.bindJournal(.{ .context = &capture, .record_fn = Capture.write });
         const handle = fx.openChannel(.{ .key = 7, .on_event = Fx.channelMsg(.event) });
         try attach("", handle);
-        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = data }, 1, true).?);
+        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = data }, 1, null).?);
         try testing.expectEqualStrings(data, fx.takeMsg().?.event.bytes);
     }
     const record = try journal.decodeEffect(capture.encoded);
@@ -2791,4 +2814,106 @@ test "POSIX interrupted NSL4 write never reaches the sink" {
     var recorder: Recorder = .{ .answer = .accepted };
     try testing.expectEqual(Reply.bad_request, (try Posix.readRequest(pair[1], recorder.sink(), deadline)).?.code);
     try testing.expectEqual(@as(usize, 0), recorder.launch_len);
+}
+
+test "unframed legacy deadlines admit only within five seconds of accept" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) }) };
+    var core: CoreSink = .{ .io = testing.io };
+    defer core.finish();
+    for ([_]Protocol{ .nsl1, .nsl2, .nsl3 }) |protocol| {
+        var out: [4 + legacy_limit]u8 = undefined;
+        const deadline = clock.monotonicMs() + notify_timeout_ms;
+        const frame = encodeRequest(&out, protocol, .{ .base = "a" ** legacy_limit }, deadline);
+        try testing.expectEqual(Reply.accepted, answer(frame, core.sink(), deadline).?.code);
+        _ = fx.takeMsg().?;
+        // Same bytes on a connection accepted just over five seconds ago.
+        try testing.expectEqual(Reply.not_listening, answer(frame, core.sink(), deadline - hold_ms - 1).?.code);
+        try testing.expect(fx.takeMsg() == null);
+    }
+}
+
+test "unsuccessful admission preserves the previous activation token" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const saved = owner;
+    defer owner = saved;
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event), .max_pending = 1 });
+    owner = .{ .handle = handle };
+    defer if (owner.activation_token) |token| token.deinit();
+    var core: CoreSink = .{ .io = testing.io };
+    defer core.finish();
+    const deadline = clock.monotonicMs() + notify_timeout_ms;
+    try testing.expectEqual(Reply.accepted, core.sink().deliver(.{ .base = "/first", .activation_token = "keep" }, deadline).?.code);
+    const received_ms = owner.activation_token.?.received_ms;
+    for ([_]Reply{ .too_large, .queue_full, .not_listening }) |failure| {
+        if (failure == .not_listening) owner.handle = null;
+        const base: []const u8 = if (failure == .too_large) "a" ** (max_launch_bytes + 1) else "/next";
+        const until = clock.monotonicMs() + reply_grace_ms + 45;
+        try testing.expectEqual(failure, core.sink().deliver(.{ .base = base, .activation_token = "unused" }, until).?.code);
+        try testing.expectEqualStrings("keep", owner.activation_token.?.bytes);
+        try testing.expectEqual(received_ms, owner.activation_token.?.received_ms);
+    }
+}
+
+test "draining a queue after the IPC cutoff never admits the retained record" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event), .max_pending = 1 });
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .handle = handle };
+    try testing.expectEqual(effects.ChannelHandle.PostResult.accepted, handle.post("full"));
+    const LateDrain = struct {
+        fn sleep(context: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const queue: *Fx = @ptrCast(@alignCast(context.?));
+            try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
+            _ = queue.takeMsg().?;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.sleep = LateDrain.sleep;
+    const io: std.Io = .{ .vtable = &vtable, .userdata = &fx };
+    const now = clock.monotonicMs();
+    try testing.expectEqual(Reply.queue_full, deliverToCore(io, .{ .base = "/late" }, now + 50, now + notify_timeout_ms).?.code);
+    try testing.expect(fx.takeMsg() == null);
+    try testing.expectEqual(effects.ChannelHandle.PostResult.accepted, handle.post("next"));
+    try testing.expectEqual(1, fx.takeMsg().?.event.dropped_total);
+}
+
+test "a confirmed launch retains its activation token after an application rejection" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .owned = true, .confirm = true, .handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) }) };
+    defer if (owner.activation_token) |token| token.deinit();
+    const App = struct {
+        fn reject(queue: *Fx) void {
+            const deadline = clock.monotonicMs() + notify_timeout_ms;
+            while (remainingMs(deadline) != null) {
+                if (queue.takeMsg()) |msg| {
+                    const record = parseLaunch(msg.event.bytes, true) catch unreachable;
+                    _ = launchReply(record.token, false, "declined");
+                    return;
+                }
+                std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch return;
+            }
+        }
+    };
+    const app = try std.Thread.spawn(.{}, App.reject, .{&fx});
+    defer app.join();
+    var core: CoreSink = .{ .io = testing.io };
+    defer core.finish();
+    try testing.expectEqual(Reply.rejected, core.sink().deliver(.{ .base = "/doc", .activation_token = "present" }, clock.monotonicMs() + notify_timeout_ms).?.code);
+    const token = takeActivationToken().?;
+    defer token.deinit();
+    try testing.expectEqualStrings("present", token.bytes);
 }
