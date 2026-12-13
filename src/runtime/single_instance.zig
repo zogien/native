@@ -787,8 +787,11 @@ const Posix = struct {
 
     fn darwinTempEndpoint(io: std.Io, path: []const u8, digest: Digest, uid: c.uid_t) !Address {
         const dir = privateDirectoryStat(io, path, uid) orelse return error.UnsafeRuntimeDirectory;
-        if (darwinSocketAddress(path, digest)) |addr| return addr else |_| {}
+        if (socketAddress(path, digest)) |addr| return addr else |_| {}
+        return darwinVolumeAddress(io, dir, digest, uid) catch darwinSocketAddress(path, digest);
+    }
 
+    fn darwinVolumeAddress(io: std.Io, dir: DescriptorStat, digest: Digest, uid: c.uid_t) !Address {
         // volfs names the same container directory independently of its path length.
         // Publish the ordinary digest basename so existing launchers can verify it.
         var buffer: [48]u8 = undefined;
@@ -2493,7 +2496,7 @@ test "POSIX socket names fit sun_path and never embed the data root" {
     }
 }
 
-test "macOS keeps the published compact address for a 64-byte temp path" {
+test "macOS prefers a legacy-verifiable address and still reads a published compact address" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const uid = Posix.c.geteuid();
@@ -2508,11 +2511,13 @@ test "macOS keeps the published compact address for a 64-byte temp path" {
     const digest = try Posix.lockDigest(lock, uid);
     try testing.expectError(error.NoSpaceLeft, Posix.socketAddress(path, digest));
     const addr = try Posix.darwinTempEndpoint(io, &buffer, digest, uid);
-    const expected = try Posix.darwinSocketAddress(path, digest);
-    try testing.expectEqualSlices(u8, &expected.path, &addr.path);
-    try lock.writePositionalAll(io, &addr.path, 0);
+    const dir = std.fs.path.dirname(std.mem.sliceTo(&addr.path, 0)).?;
+    const legacy = try Posix.socketAddress(dir, digest);
+    try testing.expectEqualSlices(u8, &legacy.path, &addr.path);
+    const compact = try Posix.darwinSocketAddress(path, digest);
+    try lock.writePositionalAll(io, &compact.path, 0);
     const published = (try Posix.publishedEndpoint(io, lock, digest, uid)).?;
-    try testing.expectEqualStrings(&addr.path, &published.path);
+    try testing.expectEqualStrings(&compact.path, &published.path);
     try testing.expect(try Posix.publishedEndpoint(io, lock, @splat(0), uid) == null);
 }
 
