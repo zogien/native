@@ -363,9 +363,9 @@ def exercise_packaged(binary, work):
     with primary(executable, work, env) as owner:
         wait_for(log.exists, owner)
         secondary(executable, work, env, *args)
-        token, body = log.read_bytes().split(b"\\0", 1)
+        token, body = log.read_bytes().split(b"\0", 1)
         version = json.loads((app / "app.json").read_text())["version"]
-        expected = b"\\xfe" + b"\\0".join([version.encode(), os.fsencode(executable), os.fsencode(work.resolve()), *(a.encode() for a in args)])
+        expected = b"\xfe" + b"\0".join([version.encode(), os.fsencode(executable), os.fsencode(work.resolve()), *(a.encode() for a in args)])
         assert re.fullmatch(b"[0-9a-f]{16}", token) and body == expected
         print(f"packaged confirm,info: {len(body) + 17} bytes verified, exit=0", flush=True)
 
@@ -377,7 +377,7 @@ def exercise_legacy(current, legacy, work):
         with primary(owner_bin, work, env) as owner:
             wait_for(log.exists, owner)
             secondary(caller, work, env, "interop", "")
-            token, cwd, arg, empty = log.read_bytes().split(b"\\0")
+            token, cwd, arg, empty = log.read_bytes().split(b"\0")
             assert re.fullmatch(b"[0-9a-f]{16}", token) and (cwd, arg, empty) == (os.fsencode(work.resolve()), b"interop", b"")
             before = log.read_bytes()
             secondary(caller, work, env, "x" * 4097, expect=6)
