@@ -28,6 +28,7 @@
 #import <dispatch/dispatch.h>
 #import <Security/Security.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
@@ -7997,8 +7998,76 @@ static BOOL NativeSdkScrollDriverCanConsumeHorizontally(NativeSdkScrollDriverVie
 @end
 
 /* Bytes per didReceiveData: while a body streams, the file is read this
- * much at a time off the main thread. */
+ * much at a time off the main thread. A range no longer than this is read
+ * and answered inside startURLSchemeTask:. */
 static const uint64_t NativeSdkAssetChunkBytes = 256 * 1024;
+
+/* At most this many asset files are open at once for streamed reads. */
+static const long NativeSdkAssetReadSlots = 4;
+
+/* The file a streamed answer describes. Each chunk reopens the path and is
+ * read only while the file there is still this one. */
+typedef struct {
+    dev_t device;
+    ino_t inode;
+    off_t size;
+    struct timespec modified;
+} NativeSdkAssetFileIdentity;
+
+static NativeSdkAssetFileIdentity NativeSdkAssetIdentityOf(const struct stat *info) {
+    return (NativeSdkAssetFileIdentity){
+        .device = info->st_dev,
+        .inode = info->st_ino,
+        .size = info->st_size,
+        .modified = info->st_mtimespec,
+    };
+}
+
+static BOOL NativeSdkAssetIdentityMatches(NativeSdkAssetFileIdentity identity, const struct stat *info) {
+    return identity.device == info->st_dev && identity.inode == info->st_ino && identity.size == info->st_size &&
+        identity.modified.tv_sec == info->st_mtimespec.tv_sec && identity.modified.tv_nsec == info->st_mtimespec.tv_nsec;
+}
+
+/* Reads exactly `length` bytes at `offset`: NO on an error or an early end. */
+static BOOL NativeSdkAssetReadFully(int fd, void *buffer, size_t length, uint64_t offset) {
+    size_t done = 0;
+    while (done < length) {
+        const ssize_t got = pread(fd, (uint8_t *)buffer + done, length - done, (off_t)(offset + done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return NO;
+        done += (size_t)got;
+    }
+    return YES;
+}
+
+/* One chunk of a streamed body, or nil when the file at `path` cannot be
+ * opened, is not the file `identity` describes before and after the read
+ * (replaced, resized, or rewritten as far as its modification time shows),
+ * or ends early. The file is open only for this read, and at most
+ * NativeSdkAssetReadSlots such reads run at once, so streamed answers never
+ * hold more files open than that, however many are in flight. O_NONBLOCK
+ * keeps a path swapped for a FIFO from blocking a read slot in open(); it
+ * changes nothing for a regular file. */
+static NSData *NativeSdkAssetReadChunk(NSString *path, NativeSdkAssetFileIdentity identity, uint64_t offset, size_t length) {
+    static dispatch_semaphore_t slots;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ slots = dispatch_semaphore_create(NativeSdkAssetReadSlots); });
+    const char *fileSystemPath = path.fileSystemRepresentation;
+    NSMutableData *chunk = [NSMutableData dataWithLength:length];
+    BOOL complete = NO;
+    dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
+    const int fd = open(fileSystemPath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd >= 0) {
+        struct stat before;
+        struct stat after;
+        complete = fstat(fd, &before) == 0 && NativeSdkAssetIdentityMatches(identity, &before) &&
+            NativeSdkAssetReadFully(fd, chunk.mutableBytes, length, offset) &&
+            fstat(fd, &after) == 0 && NativeSdkAssetIdentityMatches(identity, &after);
+        close(fd);
+    }
+    dispatch_semaphore_signal(slots);
+    return complete ? chunk : nil;
+}
 
 @implementation NativeSdkAssetSchemeHandler {
     /* Tasks whose body is still streaming. WebKit raises an exception for
@@ -8074,11 +8143,39 @@ static const uint64_t NativeSdkAssetChunkBytes = 256 * 1024;
         return;
     }
 
-    /* The body is read from the file off the main thread a chunk at a
-     * time, so the host never holds the whole range; each chunk is handed
-     * over on the main thread, where a stopped task gets nothing more.
-     * WebKit takes the chunks as they come and buffers what the page has
-     * not read yet. */
+    /* A range that fits in one chunk is read and answered here, so its file
+     * is closed before this returns. A page that asks for hundreds of assets
+     * at once gets them one after another on the main thread, instead of
+     * holding a file open for each until the main queue gets back to it
+     * (past the GUI app's 256 open files, later requests failed). */
+    if (range.length <= NativeSdkAssetChunkBytes) {
+        NSMutableData *body = [NSMutableData dataWithLength:(NSUInteger)range.length];
+        const BOOL complete = NativeSdkAssetReadFully(fd, body.mutableBytes, (size_t)range.length, range.start);
+        close(fd);
+        if (!complete) {
+            /* A file that shrank since it was opened ends early. */
+            [urlSchemeTask didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorResourceUnavailable userInfo:nil]];
+            return;
+        }
+        [urlSchemeTask didReceiveData:body];
+        [urlSchemeTask didFinish];
+        return;
+    }
+
+    /* A larger body is read off the main thread a chunk at a time, so the
+     * host never holds the whole range; each chunk is handed over on the
+     * main thread, where a stopped task gets nothing more. No file stays
+     * open while a chunk waits for the main thread: each chunk reopens the
+     * path and is kept only if the file there is still the one this answer
+     * describes (NativeSdkAssetReadChunk), so a file replaced, resized or
+     * rewritten mid-stream fails the task instead of mixing two files'
+     * bytes. A rewrite is seen through the modification time, so one within
+     * the file system's timestamp resolution can still slip through. WebKit
+     * takes the chunks as they come and buffers what the page has not read
+     * yet. */
+    const NativeSdkAssetFileIdentity identity = NativeSdkAssetIdentityOf(&info);
+    close(fd);
+    NSString *readPath = filePath;
     [_streaming addObject:urlSchemeTask];
     NSHashTable<id<WKURLSchemeTask>> *streaming = _streaming;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -8086,14 +8183,10 @@ static const uint64_t NativeSdkAssetChunkBytes = 256 * 1024;
         uint64_t left = range.length;
         while (left > 0) {
             __block BOOL delivered = NO;
-            ssize_t got = 0;
+            const size_t wanted = (size_t)MIN(left, NativeSdkAssetChunkBytes);
             @autoreleasepool {
-                const size_t wanted = (size_t)MIN(left, NativeSdkAssetChunkBytes);
-                NSMutableData *chunk = [NSMutableData dataWithLength:wanted];
-                got = pread(fd, chunk.mutableBytes, wanted, (off_t)offset);
-                /* A file that shrank since it was opened ends early. */
-                if (got <= 0) break;
-                chunk.length = (NSUInteger)got;
+                NSData *chunk = NativeSdkAssetReadChunk(readPath, identity, offset, wanted);
+                if (!chunk) break;
                 dispatch_sync(dispatch_get_main_queue(), ^{
                     if (![streaming containsObject:urlSchemeTask]) return;
                     [urlSchemeTask didReceiveData:chunk];
@@ -8101,10 +8194,9 @@ static const uint64_t NativeSdkAssetChunkBytes = 256 * 1024;
                 });
             }
             if (!delivered) break;
-            offset += (uint64_t)got;
-            left -= (uint64_t)got;
+            offset += wanted;
+            left -= wanted;
         }
-        close(fd);
         dispatch_sync(dispatch_get_main_queue(), ^{
             if (![streaming containsObject:urlSchemeTask]) return;
             [streaming removeObject:urlSchemeTask];
