@@ -770,12 +770,29 @@ const Posix = struct {
         return addr;
     }
 
-    fn privateDirectory(io: std.Io, path: []const u8, uid: c.uid_t) bool {
-        if (!std.fs.path.isAbsolute(path)) return false;
-        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch return false;
+    fn privateDirectoryStat(io: std.Io, path: []const u8, uid: c.uid_t) ?DescriptorStat {
+        if (!std.fs.path.isAbsolute(path)) return null;
+        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch return null;
         defer dir.close(io);
-        const stat = descriptorStat(dir.handle) catch return false;
-        return stat.uid == uid and stat.mode & 0o777 == 0o700;
+        const stat = descriptorStat(dir.handle) catch return null;
+        return if (stat.uid == uid and stat.mode & 0o777 == 0o700) stat else null;
+    }
+
+    fn privateDirectory(io: std.Io, path: []const u8, uid: c.uid_t) bool {
+        return privateDirectoryStat(io, path, uid) != null;
+    }
+
+    fn darwinTempEndpoint(io: std.Io, path: []const u8, digest: Digest, uid: c.uid_t) !Address {
+        const dir = privateDirectoryStat(io, path, uid) orelse return error.UnsafeRuntimeDirectory;
+        if (darwinSocketAddress(path, digest)) |addr| return addr else |_| {}
+
+        // volfs names the same container directory independently of its path length.
+        // Publish the ordinary digest basename so existing launchers can verify it.
+        var buffer: [48]u8 = undefined;
+        const alias = try std.fmt.bufPrint(&buffer, "/.vol/{d}/{d}", .{ @as(u32, @bitCast(dir.dev)), dir.ino });
+        const resolved = privateDirectoryStat(io, alias, uid) orelse return error.UnsafeRuntimeDirectory;
+        if (dir.dev != resolved.dev or dir.ino != resolved.ino) return error.UnsafeRuntimeDirectory;
+        return socketAddress(alias, digest);
     }
 
     fn endpoint(io: std.Io, digest: Digest, uid: c.uid_t) !Address {
@@ -798,9 +815,7 @@ const Posix = struct {
         if (builtin.os.tag == .macos) {
             var buffer: [std.fs.max_path_bytes]u8 = undefined;
             if (darwinTemp(&buffer)) |path| {
-                if (privateDirectory(io, path, uid)) {
-                    if (darwinSocketAddress(path, digest)) |addr| return addr else |_| {}
-                }
+                if (darwinTempEndpoint(io, path, digest, uid)) |addr| return addr else |_| {}
             }
         }
         // The environment can be absent, shared, or longer than sun_path.
@@ -2474,23 +2489,63 @@ test "POSIX socket names fit sun_path and never embed the data root" {
     }
 }
 
-test "macOS verifies the published compact address in a long private directory" {
+test "macOS keeps the published compact address for a 64-byte temp path" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
     const uid = Posix.c.geteuid();
-    var buffer: [78]u8 = undefined;
-    const path = try std.fmt.bufPrint(&buffer, "/tmp/nsl-{d}-{x}-" ++ "c" ** 42, .{ Posix.c.getpid(), testing.random_seed });
+    var buffer: [64]u8 = @splat('c');
+    _ = try std.fmt.bufPrint(&buffer, "/tmp/nsl-{d}-{x}-", .{ Posix.c.getpid(), testing.random_seed });
+    buffer[buffer.len - 1] = '/';
+    const path = buffer[0 .. buffer.len - 1];
     try std.Io.Dir.cwd().createDir(io, path, .fromMode(0o700));
     defer std.Io.Dir.cwd().deleteTree(io, path) catch {};
     const lock = try Posix.openLock(io, .{ .root = path });
     defer lock.close(io);
     const digest = try Posix.lockDigest(lock, uid);
     try testing.expectError(error.NoSpaceLeft, Posix.socketAddress(path, digest));
-    const addr = try Posix.darwinSocketAddress(path, digest);
+    const addr = try Posix.darwinTempEndpoint(io, &buffer, digest, uid);
+    const expected = try Posix.darwinSocketAddress(path, digest);
+    try testing.expectEqualSlices(u8, &expected.path, &addr.path);
     try lock.writePositionalAll(io, &addr.path, 0);
     const published = (try Posix.publishedEndpoint(io, lock, digest, uid)).?;
     try testing.expectEqualStrings(&addr.path, &published.path);
     try testing.expect(try Posix.publishedEndpoint(io, lock, @splat(0), uid) == null);
+}
+
+test "macOS binds and reconnects inside a private directory longer than sun_path" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const uid = Posix.c.geteuid();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "long-container-" ** 8;
+    try tmp.dir.createDir(io, name, .fromMode(0o700));
+    var dir = try tmp.dir.openDir(io, name, .{});
+    defer dir.close(io);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buffer[0..try dir.realPath(io, &buffer)];
+    const lock = try Posix.openLock(io, .{ .root = path });
+    defer lock.close(io);
+    const digest = try Posix.lockDigest(lock, uid);
+    try testing.expectError(error.NoSpaceLeft, Posix.darwinSocketAddress(path, digest));
+    const addr = try Posix.darwinTempEndpoint(io, path, digest, uid);
+    try lock.writePositionalAll(io, &addr.path, 0);
+    const listener = try Posix.listen(io, &addr);
+    defer _ = Posix.c.close(listener);
+    const basename = std.fs.path.basename(std.mem.sliceTo(&addr.path, 0));
+    const stat = try dir.statFile(io, basename, .{ .follow_symlinks = false });
+    try testing.expectEqual(.unix_domain_socket, stat.kind);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+
+    const published = (try Posix.publishedEndpoint(io, lock, digest, uid)).?;
+    const peer = try Posix.newSocket(false);
+    defer _ = Posix.c.close(peer);
+    try testing.expectEqual(@as(c_int, 0), Posix.c.connect(peer, @ptrCast(&published), @sizeOf(Posix.Address)));
+    try testing.expect(try Posix.publishedEndpoint(io, lock, @splat(0), uid) == null);
+    try testing.expectError(error.UnsafeRuntimeDirectory, Posix.darwinTempEndpoint(io, path, digest, uid ^ 1));
+    try dir.setPermissions(io, .fromMode(0o755));
+    try testing.expectError(error.UnsafeRuntimeDirectory, Posix.darwinTempEndpoint(io, path, digest, uid));
+    try testing.expect(try Posix.publishedEndpoint(io, lock, digest, uid) == null);
 }
 
 test "POSIX locks survive contention and release on close without unlinking" {
@@ -2634,7 +2689,7 @@ test "macOS uses the Darwin user temp directory when TMPDIR is unusable" {
     const digest: Posix.Digest = @splat(1);
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = Posix.darwinTemp(&buffer) orelse return error.SkipZigTest;
-    const expected = try Posix.darwinSocketAddress(path, digest);
+    const expected = try Posix.darwinTempEndpoint(testing.io, path, digest, Posix.c.geteuid());
     const actual = try Posix.endpointWithDirectory(testing.io, digest, Posix.c.geteuid(), "/");
     try testing.expectEqualStrings(&expected.path, &actual.path);
 }
