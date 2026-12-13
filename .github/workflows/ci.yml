@@ -138,18 +138,8 @@ jobs:
       # mid-stream fails its task once.
       - run: zig build test-macos-webview-asset-fd-limit
       - run: zig build test-macos-open-path
-      - name: Check out the NSL3 compatibility fixture
-        uses: actions/checkout@v4
-        with:
-          ref: c9c0161779491bc6fbe36076bafd947ff8979ec7
-          path: .legacy-native
-      - name: Build the NSL3 fixture toolchain
-        working-directory: .legacy-native
-        run: |
-          npm ci --prefix packages/core
-          zig build cli
-      - name: Hand off launches across running app versions
-        run: python3 tests/single-instance/probe.py --legacy-repo .legacy-native
+      - name: Hand off a second launch to its owning core
+        run: python3 tests/single-instance/probe.py
       - name: Deliver macOS file and URL opens to the core
         run: python3 tests/macos-open/probe.py
       # Signed-package seal pin: an ad-hoc signed package must pass

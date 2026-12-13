@@ -370,6 +370,23 @@ def exercise_packaged(binary, work):
         print(f"packaged confirm,info: {len(body) + 17} bytes verified, exit=0", flush=True)
 
 
+def build_legacy_probe(work):
+    # CI's checkout is shallow. Build the pinned fixture in a separate tree
+    # so building the old SDK cannot replace the CLI or caches under test.
+    revision = "c9c0161779491bc6fbe36076bafd947ff8979ec7"
+    repo = work / "legacy-sdk"
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    upstream = subprocess.check_output(["git", "remote", "get-url", "origin"], cwd=REPO, text=True).strip()
+    subprocess.run(["git", "fetch", "-q", "--depth=1", upstream, revision], cwd=repo, check=True)
+    subprocess.run(["git", "checkout", "-q", "--detach", revision], cwd=repo, check=True)
+    subprocess.run(["npm", "ci", "--prefix", "packages/core"], cwd=repo, check=True)
+    subprocess.run(["zig", "build", "cli"], cwd=repo, check=True)
+    app = work / "legacy"
+    app.mkdir()
+    binary, _ = build_probe(app, repo=repo)
+    return binary
+
+
 def exercise_legacy(current, legacy, work):
     for owner_bin, caller in ((legacy, current), (current, legacy)):
         log = work / ("legacy-owner" if owner_bin == legacy else "new-owner")
@@ -465,17 +482,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--launch-info-only", action="store_true", help="run the cross-platform launcher info cases")
     parser.add_argument("--legacy-binary", type=Path, help="also drive a probe built from c9c01617")
-    parser.add_argument("--legacy-repo", type=Path, help="build the legacy probe from this checkout")
     options = parser.parse_args()
     subprocess.run(["zig", "build", "cli", "test-single-instance"], cwd=REPO, check=True)
     with tempfile.TemporaryDirectory(prefix="nsl-", dir=None if os.name == "nt" else "/tmp") as temp:
         work = Path(temp).resolve()
         binary, bundle_id = build_probe(work)
         legacy = options.legacy_binary
-        if options.legacy_repo:
-            legacy_dir = work / "legacy"
-            legacy_dir.mkdir()
-            legacy, _ = build_probe(legacy_dir, repo=options.legacy_repo.resolve())
+        if legacy is None and sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true":
+            legacy = build_legacy_probe(work)
         if legacy:
             exercise_legacy(binary, legacy.resolve(), work)
         slow, _ = build_probe(work, slow=True)
