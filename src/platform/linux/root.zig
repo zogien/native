@@ -139,6 +139,7 @@ extern fn native_sdk_gtk_set_web_profile(host: *GtkHost, path: [*]const u8, path
 extern fn native_sdk_gtk_set_webview_features(host: *GtkHost, inspection: c_int, zoom: c_int, swipe_navigation: c_int) void;
 extern fn native_sdk_gtk_set_webview_policies(host: *GtkHost, downloads: c_int, camera: c_int, microphone: c_int, geolocation: c_int, notifications: c_int, clipboard_read: c_int, display_name: [*]const u8, display_name_len: usize) void;
 extern fn native_sdk_gtk_run(host: *GtkHost, callback: GtkCallback, context: ?*anyopaque) void;
+extern fn native_sdk_gtk_set_activation_token_source(host: *GtkHost, take: ?*const fn ([*]u8, usize) callconv(.c) usize) void;
 extern fn native_sdk_gtk_stop(host: *GtkHost) void;
 extern fn native_sdk_gtk_wake(host: *GtkHost) void;
 extern fn native_sdk_gtk_request_frame(host: *GtkHost) void;
@@ -596,6 +597,10 @@ pub const LinuxPlatform = struct {
             .handler_context = handler_context,
         };
         native_sdk_gtk_set_bridge_callback(self.host, gtkBridgeCallback, &self.state);
+        // The host pulls a later launch's activation token on the GTK
+        // thread, inside its presenting paths only (a pushed token would be
+        // spent by a passive show); single_instance guards the take.
+        native_sdk_gtk_set_activation_token_source(self.host, @import("../../runtime/single_instance.zig").takeHostActivationToken);
         native_sdk_gtk_run(self.host, gtkCallback, &self.state);
         if (self.state.failed) return error.CallbackFailed;
     }

@@ -146,6 +146,15 @@ typedef struct {
 
 typedef void (*native_sdk_gtk_event_callback_t)(void *context, const native_sdk_gtk_event_t *event);
 typedef void (*native_sdk_gtk_bridge_callback_t)(void *context, uint64_t window_id, const char *webview_label, size_t webview_label_len, const char *message, size_t message_len, const char *origin, size_t origin_len);
+/* Takes the activation token a later launch forwarded (single_instance.zig
+ * takeHostActivationToken): copies it NUL-terminated into out and returns
+ * its length, or returns 0 when there is no fresh token. Each call consumes. */
+typedef size_t (*native_sdk_gtk_take_activation_token_t)(uint8_t *out, size_t capacity);
+
+/* Room for an activation token and its NUL. Compositor tokens and X11
+ * startup ids are far shorter, and a Wayland request carrying the token
+ * must fit the protocol's 4096-byte message limit. */
+#define NATIVE_SDK_GTK_ACTIVATION_TOKEN_CAPACITY 1024
 
 typedef struct {
     const char *title;
@@ -257,6 +266,8 @@ int native_sdk_gtk_decode_image(const uint8_t *bytes, size_t bytes_len, uint8_t 
 void native_sdk_gtk_load_webview(native_sdk_gtk_host_t *host, const char *source, size_t source_len, int source_kind, const char *asset_root, size_t asset_root_len, const char *asset_entry, size_t asset_entry_len, const char *asset_origin, size_t asset_origin_len, int spa_fallback);
 void native_sdk_gtk_load_window_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *source, size_t source_len, int source_kind, const char *asset_root, size_t asset_root_len, const char *asset_entry, size_t asset_entry_len, const char *asset_origin, size_t asset_origin_len, int spa_fallback);
 void native_sdk_gtk_set_bridge_callback(native_sdk_gtk_host_t *host, native_sdk_gtk_bridge_callback_t callback, void *context);
+/* Set before native_sdk_gtk_run; NULL (the default) presents without a token. */
+void native_sdk_gtk_set_activation_token_source(native_sdk_gtk_host_t *host, native_sdk_gtk_take_activation_token_t take);
 void native_sdk_gtk_bridge_respond(native_sdk_gtk_host_t *host, const char *response, size_t response_len);
 void native_sdk_gtk_bridge_respond_window(native_sdk_gtk_host_t *host, uint64_t window_id, const char *response, size_t response_len);
 void native_sdk_gtk_bridge_respond_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *webview_label, size_t webview_label_len, const char *response, size_t response_len);
