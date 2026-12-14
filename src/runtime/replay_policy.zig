@@ -24,6 +24,7 @@ pub fn request(record: effects.EffectResultRecord) [256]u8 {
     bytes[240..248].* = .{ @intFromBool(record.file_rejected_admission), @intFromBool(record.file_exists), @intFromBool(record.video_playing), @intFromBool(record.video_buffering), @intFromBool(record.truncated), @intFromBool(std.mem.allEqual(u8, &record.credentials_salt, 0)), @intFromBool(std.mem.allEqual(u8, &record.credentials_digest, 0)), 0 };
     // Closed relational outcome count is a schema fact, not an admission verdict.
     bytes[248] = @intCast(@typeInfo(effects.EffectDbOutcome).@"enum".fields.len);
+    std.mem.writeInt(u32, bytes[252..256], effects.max_launch_record_bytes, .little);
     return bytes;
 }
 // The native branch is retained for explicit Zig-core applications.

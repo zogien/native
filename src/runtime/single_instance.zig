@@ -32,9 +32,10 @@ pub const source_name = "native-sdk.app.launches";
 /// a NUL except the first. Paths and arguments never contain NUL, so the
 /// split is unambiguous; a launch without arguments is the bare working
 /// directory. The bound is the channel's post bound.
-pub const max_launch_bytes = effects.max_effect_channel_bytes;
+pub const max_launch_bytes = effects.max_launch_record_bytes;
+const legacy_limit = effects.max_effect_channel_bytes;
 
-/// Approximate hold while the core opens the source, polled every 25 ms.
+/// Hold for macOS system opens, which have no waiting launcher.
 pub const hold_ms: u64 = 5_000;
 
 /// A later launch's whole budget: waiting for a free endpoint, the
@@ -79,7 +80,7 @@ pub const NotifyResult = enum {
             .not_responding => "the running instance did not respond",
             .not_listening => "the running instance is not listening for launches (its core never opened " ++ source_name ++ ")",
             .queue_full => "the running instance's launch queue is full",
-            .too_large => std.fmt.comptimePrint("the launch arguments exceed the {d}-byte notification limit", .{max_launch_bytes}),
+            .too_large => "the launch record exceeds the peer's size limit (256 KiB, or 4096 bytes with older versions)",
             .rejected => "the application rejected the launch",
             .closing => "the running instance is shutting down",
             .ipc_failed => "the running instance's endpoint could not be reached or verified",
@@ -193,6 +194,7 @@ pub fn attach(payload: []const u8, handle: effects.ChannelHandle) !void {
     owner.lock();
     defer owner.unlock();
     if (builtin.os.tag != .macos and !owner.owned) return error.SingleInstanceNotOwned;
+    handle.attachLaunchSource();
     owner.handle = handle;
     owner.confirm = confirm;
     owner.info = info;
@@ -239,6 +241,7 @@ const Owner = struct {
     owned: bool = false,
     handle: ?effects.ChannelHandle = null,
     closing: bool = false,
+    activation_token: ?ActivationToken = null,
     confirm: bool = false,
     info: bool = false,
     // The endpoint serves one client at a time. System opens never occupy this slot.
@@ -259,6 +262,28 @@ const Owner = struct {
 
 var owner: Owner = .{};
 
+/// A received desktop activation token. The host owns the bytes after
+/// taking it and releases them with deinit, including when it is too old.
+pub const ActivationToken = struct {
+    bytes: []const u8,
+    received_ms: u64,
+
+    pub fn deinit(self: ActivationToken) void {
+        std.heap.page_allocator.free(self.bytes);
+    }
+};
+
+/// Transfers the latest IPC token to the host exactly once. received_ms
+/// uses the runtime monotonic clock and includes time spent waiting for
+/// the core to open or drain its launch channel.
+pub fn takeActivationToken() ?ActivationToken {
+    owner.lock();
+    defer owner.unlock();
+    const pending = owner.activation_token;
+    owner.activation_token = null;
+    return pending;
+}
+
 /// The primary's answer to one launch, as it crosses the endpoint.
 const Reply = enum(u8) {
     accepted = 0,
@@ -268,6 +293,7 @@ const Reply = enum(u8) {
     bad_request = 4,
     closing = 5,
     rejected = 6,
+    nsl4_ready = 7,
     _,
 };
 
@@ -348,6 +374,10 @@ pub const LauncherInfo = struct {
 const info_tag = 0xfe;
 
 const Launch = struct {
+    limit: usize = max_launch_bytes,
+    // Older frames without a launcher deadline retain their five-second hold.
+    hold_deadline: ?u64 = null,
+    activation_token: []const u8 = "",
     base: []const u8,
     info: ?LauncherInfo = null,
 
@@ -358,6 +388,11 @@ const Launch = struct {
         const path = fields.next() orelse return error.InvalidLaunch;
         if (version.len == 0 or path.len == 0 or fields.index == null) return error.InvalidLaunch;
         return .{ .base = fields.rest(), .info = .{ .version = version, .executable_path = path } };
+    }
+
+    fn encodedSize(self: Launch, include_info: bool) usize {
+        if (include_info) if (self.info) |info| return self.base.len + 3 + info.version.len + info.executable_path.len;
+        return self.base.len;
     }
 
     // Reserve space for the entire base before considering optional fields.
@@ -402,45 +437,76 @@ const Sink = struct {
     }
 };
 
-/// Try the current listener before checking the hold deadline. A null
-/// response expires the connection without acknowledging it.
+/// System opens still get one attempt on the final poll. IPC must finish
+/// admission early enough for the peer (and optionally the app) to reply.
 fn deliverToCore(io: std.Io, launch: Launch, hold_deadline: u64, reply_deadline: ?u64) ?Response {
+    const received_ms = clock.monotonicMs();
+    var full_handle: ?effects.ChannelHandle = null;
     while (true) {
         owner.lock();
-        const result = postLaunch(io, launch, reply_deadline);
+        const cutoff = if (reply_deadline) |deadline|
+            @min(hold_deadline, deadline -| (if (owner.handle != null and owner.confirm) confirmation_grace_ms else reply_grace_ms))
+        else
+            hold_deadline;
+        const result: ?Reply = if (owner.closing) .closing else if (reply_deadline != null and remainingMs(cutoff) == null)
+            .not_listening
+        else
+            postLaunch(io, launch, reply_deadline, if (reply_deadline != null) cutoff else null);
+        if (result == .not_listening) {
+            defer owner.unlock();
+            if (full_handle) |handle| {
+                handle.countFullTimeout();
+                return .{ .code = .queue_full };
+            }
+            return .{ .code = .not_listening };
+        }
+        full_handle = if (result == .queue_full) owner.handle else null;
+        if (result == .accepted and reply_deadline != null) {
+            if (owner.activation_token) |previous| previous.deinit();
+            owner.activation_token = null;
+            if (launch.activation_token.len != 0) {
+                if (std.heap.page_allocator.dupe(u8, launch.activation_token)) |bytes| {
+                    owner.activation_token = .{ .bytes = bytes, .received_ms = received_ms };
+                } else |_| {}
+            }
+        }
         const waiting = result == .accepted and reply_deadline != null and owner.pending != null;
         owner.unlock();
         if (waiting) return waitForReply(io);
-        if (result) |code| return .{ .code = code };
-        if (remainingMs(hold_deadline) == null) return .{ .code = .not_listening };
-        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch return .{ .code = .not_listening };
+        if (result) |code| {
+            if (code != .queue_full or reply_deadline == null) return .{ .code = code };
+        } else if (reply_deadline == null and remainingMs(cutoff) == null) return .{ .code = .not_listening };
+        const ms = remainingMs(cutoff) orelse continue;
+        std.Io.sleep(io, .fromMilliseconds(@intCast(@min(25, ms))), .awake) catch return .{ .code = result orelse .not_listening };
     }
 }
 
 // Called under the owner lock so closing, changing channels, and publishing
 // a record with its token are ordered with respect to each other.
-fn postLaunch(io: std.Io, launch: Launch, reply_deadline: ?u64) ?Reply {
+fn postLaunch(io: std.Io, launch: Launch, reply_deadline: ?u64, cutoff: ?u64) ?Reply {
     if (owner.closing) return .closing;
-    if (launch.base.len > max_launch_bytes) return .too_large;
+    const limit = if (reply_deadline == null) legacy_limit else launch.limit;
+    if (launch.base.len > limit) return .too_large;
     const handle = owner.handle orelse return null;
-    var record: [max_launch_bytes]u8 = undefined;
     var token: Token = undefined;
-    var at: usize = 0;
+    const token_size: usize = if (!owner.confirm) 0 else if (reply_deadline != null) token.len + 1 else 1;
+    if (token_size + launch.base.len > limit) return .too_large;
+    const needed = @min(limit, token_size + launch.encodedSize(owner.info));
+    var small: [legacy_limit]u8 = undefined;
+    const record = if (needed <= small.len) small[0..needed] else std.heap.page_allocator.alloc(u8, needed) catch return .queue_full;
+    defer if (needed > small.len) std.heap.page_allocator.free(record);
     if (owner.confirm) {
-        const prefix_len: usize = if (reply_deadline != null) token.len + 1 else 1;
-        if (prefix_len + launch.base.len > record.len) return .too_large;
         if (reply_deadline != null) {
             var random: [8]u8 = undefined;
             io.randomSecure(&random) catch return .bad_request;
             token = std.fmt.bytesToHex(random, .lower);
             record[0..token.len].* = token;
         }
-        record[prefix_len - 1] = 0;
-        at = prefix_len;
+        record[token_size - 1] = 0;
     }
-    const body = launch.write(record[at..], owner.info);
-    const bytes = record[0 .. at + body.len];
-    return switch (handle.post(bytes)) {
+    const body = launch.write(record[token_size..], owner.info);
+    const bytes = record[0 .. token_size + body.len];
+    return switch (handle.postUntil(bytes, cutoff == null, cutoff) orelse return .not_listening) {
         .accepted => blk: {
             if (owner.confirm) if (reply_deadline) |deadline| {
                 owner.pending = .{ .token = token, .deadline = deadline };
@@ -480,7 +546,7 @@ pub fn deliverSystemOpen(fields: [*]const u8, len: usize, received_ms: u64) call
     if (drops.not_listening != 0) std.log.warn("dropped {d} system open item(s): core was not listening on " ++ source_name ++ " at timeout", .{drops.not_listening});
     if (drops.closing != 0) std.log.warn("dropped {d} system open item(s): app is shutting down", .{drops.closing});
     if (drops.queue_full != 0) std.log.warn("dropped {d} system open item(s): launch queue full", .{drops.queue_full});
-    if (drops.too_large != 0) std.log.warn("dropped {d} system open item(s): field exceeds the {d}-byte record limit", .{ drops.too_large, max_launch_bytes });
+    if (drops.too_large != 0) std.log.warn("dropped {d} system open item(s): field exceeds the {d}-byte record limit", .{ drops.too_large, legacy_limit });
 }
 
 const OpenDrops = struct {
@@ -520,12 +586,12 @@ fn postOpenFields(io: std.Io, fields: []const u8, deadline: u64) OpenDrops {
     while (pos < fields.len) {
         std.debug.assert(fields[pos] == 0);
         const end = std.mem.indexOfScalarPos(u8, fields, pos + 1, 0) orelse fields.len;
-        if (end - start > max_launch_bytes) {
+        if (end - start > legacy_limit) {
             drops.post(io, fields[start..pos], count, deadline);
             start = pos;
             count = 0;
         }
-        if (end - pos > max_launch_bytes) {
+        if (end - pos > legacy_limit) {
             drops.too_large += 1;
             start = end;
         } else {
@@ -562,7 +628,7 @@ const CoreSink = struct {
         owner.lock();
         if (!owner.closing) owner.active_reply = .{ .io = self.io, .deadline = deadline };
         owner.unlock();
-        return deliverToCore(self.io, launch, @min(clock.monotonicMs() + hold_ms, deadline), deadline);
+        return deliverToCore(self.io, launch, launch.hold_deadline orelse deadline, deadline);
     }
 
     fn finish(self: *CoreSink) void {
@@ -578,29 +644,54 @@ const CoreSink = struct {
 const info_magic = "NSL3";
 const request_magic = "NSL2";
 const legacy_magic = "NSL1";
-const request_capacity = request_magic.len + max_launch_bytes;
-// A process cwd is absolute (or empty on lookup failure). 0xff cannot lead
-// that field. A tagged monotonic deadline keeps time spent in the backlog
-// inside the launcher's budget. Omit it for near-limit launches: they fit
-// the old endpoint buffer, and already exceed the confirm-mode record limit.
+// NSL4 keeps transport-only metadata outside the application record:
+// magic | absolute deadline (u64 LE) | payload length (u32 LE) | token | NUL | launch.
+const activation_magic = "NSL4";
+const max_activation_bytes = max_launch_bytes;
+const nsl4_header_len = 4 + @sizeOf(u64) + @sizeOf(u32);
+const request_capacity = nsl4_header_len + max_activation_bytes + 1 + max_launch_bytes;
 const deadline_tag = 0xff;
 const deadline_header_len = 1 + @sizeOf(u64);
+const reply_grace_ms: u64 = 250;
+const confirmation_grace_ms: u64 = 2000;
 
-const Protocol = enum { nsl3, nsl2, nsl1 };
+const Protocol = enum { probe4, nsl4, nsl3, nsl2, nsl1 };
 
-fn encodeRequest(out: *[request_capacity]u8, protocol: Protocol, launch: Launch, deadline: u64) []u8 {
+fn frameSize(protocol: Protocol, launch: Launch) usize {
+    return switch (protocol) {
+        .probe4 => 4,
+        .nsl4 => nsl4_header_len + 1 + launch.activation_token.len + @min(max_launch_bytes, launch.encodedSize(true)),
+        else => 4 + legacy_limit,
+    };
+}
+
+fn encodeRequest(out: []u8, protocol: Protocol, launch: Launch, deadline: u64) []u8 {
     out[0..4].* = switch (protocol) {
+        .probe4, .nsl4 => activation_magic.*,
         .nsl3 => info_magic.*,
         .nsl2 => request_magic.*,
         .nsl1 => legacy_magic.*,
     };
     var at: usize = 4;
-    if (protocol != .nsl1 and launch.base.len + deadline_header_len <= max_launch_bytes) {
+    if (protocol == .probe4) return out[0..at];
+    if (protocol == .nsl4) {
+        std.mem.writeInt(u64, out[at..][0..8], deadline, .little);
+        at = nsl4_header_len;
+        @memcpy(out[at..][0..launch.activation_token.len], launch.activation_token);
+        at += launch.activation_token.len;
+        out[at] = 0;
+        at += 1;
+        const body = launch.write(out[at..][0..@min(out.len - at, max_launch_bytes)], true);
+        const end = at + body.len;
+        std.mem.writeInt(u32, out[12..16], @intCast(end - nsl4_header_len), .little);
+        return out[0..end];
+    }
+    if (protocol != .nsl1 and launch.base.len + deadline_header_len <= legacy_limit) {
         out[at] = deadline_tag;
         std.mem.writeInt(u64, out[at + 1 ..][0..8], deadline, .little);
         at += deadline_header_len;
     }
-    const body = launch.write(out[at..], protocol == .nsl3);
+    const body = launch.write(out[at .. 4 + legacy_limit], protocol == .nsl3);
     return out[0 .. at + body.len];
 }
 const reply_capacity = 1 + max_reason_bytes;
@@ -688,18 +779,66 @@ const Posix = struct {
         return addr;
     }
 
-    fn privateDirectory(io: std.Io, path: []const u8, uid: c.uid_t) bool {
-        if (!std.fs.path.isAbsolute(path)) return false;
-        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch return false;
+    fn darwinSocketAddress(dir: []const u8, digest: Digest) !Address {
+        if (socketAddress(dir, digest)) |addr| return addr else |_| {}
+        // Container temp directories can leave less room than the old
+        // basename. Keep every digest bit while dropping its decoration.
+        const encoder = std.base64.url_safe_no_pad.Encoder;
+        var name: [encoder.calcSize(Scope.digest_len)]u8 = undefined;
+        var addr: Address = .{ .path = @splat(0) };
+        _ = try std.fmt.bufPrintZ(&addr.path, "{s}/{s}", .{ std.mem.trimEnd(u8, dir, "/"), encoder.encode(&name, &digest) });
+        return addr;
+    }
+
+    fn privateDirectoryStat(io: std.Io, path: []const u8, uid: c.uid_t) ?DescriptorStat {
+        if (!std.fs.path.isAbsolute(path)) return null;
+        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false }) catch return null;
         defer dir.close(io);
-        const stat = descriptorStat(dir.handle) catch return false;
-        return stat.uid == uid and stat.mode & 0o777 == 0o700;
+        const stat = descriptorStat(dir.handle) catch return null;
+        return if (stat.uid == uid and stat.mode & 0o777 == 0o700) stat else null;
+    }
+
+    fn privateDirectory(io: std.Io, path: []const u8, uid: c.uid_t) bool {
+        return privateDirectoryStat(io, path, uid) != null;
+    }
+
+    fn darwinTempEndpoint(io: std.Io, path: []const u8, digest: Digest, uid: c.uid_t) !Address {
+        const dir = privateDirectoryStat(io, path, uid) orelse return error.UnsafeRuntimeDirectory;
+        if (socketAddress(path, digest)) |addr| return addr else |_| {}
+        return darwinVolumeAddress(io, dir, digest, uid) catch darwinSocketAddress(path, digest);
+    }
+
+    fn darwinVolumeAddress(io: std.Io, dir: DescriptorStat, digest: Digest, uid: c.uid_t) !Address {
+        // volfs names the same container directory independently of its path length.
+        // Publish the ordinary digest basename so existing launchers can verify it.
+        var buffer: [48]u8 = undefined;
+        const alias = try std.fmt.bufPrint(&buffer, "/.vol/{d}/{d}", .{ @as(u32, @bitCast(dir.dev)), dir.ino });
+        const resolved = privateDirectoryStat(io, alias, uid) orelse return error.UnsafeRuntimeDirectory;
+        if (dir.dev != resolved.dev or dir.ino != resolved.ino) return error.UnsafeRuntimeDirectory;
+        return socketAddress(alias, digest);
     }
 
     fn endpoint(io: std.Io, digest: Digest, uid: c.uid_t) !Address {
-        if (env(if (builtin.os.tag == .macos) "TMPDIR" else "XDG_RUNTIME_DIR")) |path| {
+        return endpointWithDirectory(io, digest, uid, env(if (builtin.os.tag == .macos) "TMPDIR" else "XDG_RUNTIME_DIR"));
+    }
+
+    extern "c" fn confstr(name: c_int, buf: [*]u8, len: usize) usize;
+
+    fn darwinTemp(buffer: []u8) ?[]const u8 {
+        const n = confstr(65537, buffer.ptr, buffer.len); // _CS_DARWIN_USER_TEMP_DIR
+        return if (n > 1 and n <= buffer.len) buffer[0 .. n - 1] else null;
+    }
+
+    fn endpointWithDirectory(io: std.Io, digest: Digest, uid: c.uid_t, directory: ?[]const u8) !Address {
+        if (directory) |path| {
             if (privateDirectory(io, path, uid)) {
                 if (socketAddress(path, digest)) |addr| return addr else |_| {}
+            }
+        }
+        if (builtin.os.tag == .macos) {
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            if (darwinTemp(&buffer)) |path| {
+                if (darwinTempEndpoint(io, path, digest, uid)) |addr| return addr else |_| {}
             }
         }
         // The environment can be absent, shared, or longer than sun_path.
@@ -720,7 +859,7 @@ const Posix = struct {
         if (try lock.readPositional(io, &.{&record.path}, 0) != record.path.len) return null;
         const path = std.mem.sliceTo(&record.path, 0);
         const dir = std.fs.path.dirname(path) orelse return null;
-        const addr = socketAddress(dir, digest) catch return null;
+        const addr = (if (builtin.os.tag == .macos) darwinSocketAddress(dir, digest) else socketAddress(dir, digest)) catch return null;
         if (!std.mem.eql(u8, &addr.path, &record.path) or !privateDirectory(io, dir, uid)) return null;
         return addr;
     }
@@ -763,8 +902,10 @@ const Posix = struct {
         var held_for_process = false;
         defer if (!held_for_process) lock.close(io);
         var launch_buffer: [max_launch_bytes]u8 = undefined;
-        var path_buffer: [max_launch_bytes]u8 = undefined;
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
         var launch: ?Launch = null;
+        var initial_token: ?[]u8 = null;
+        defer if (initial_token) |bytes| gpa.free(bytes);
         var attempt: Handoff = .{};
         var closing_socket: ?SocketIdentity = null;
         while (remainingMs(deadline) != null) {
@@ -783,12 +924,18 @@ const Posix = struct {
                 owner.unlock();
                 return .primary;
             }
-            if (launch == null) launch = encodeCurrentLaunch(io, gpa, args, &launch_buffer, version, &path_buffer) orelse return .{ .secondary = .too_large };
+            if (launch == null) {
+                launch = encodeCurrentLaunch(io, gpa, args, &launch_buffer, version, &path_buffer) orelse return .{ .secondary = .too_large };
+                if (comptime builtin.os.tag == .linux) {
+                    initial_token = initialActivationToken(io, gpa) catch null;
+                    launch.?.activation_token = initial_token orelse activationToken(env("XDG_ACTIVATION_TOKEN"), env("DESKTOP_STARTUP_ID"));
+                }
+            }
             if (publishedEndpoint(io, lock, digest, uid) catch null) |addr| {
                 const socket = socketIdentity(io, &addr);
                 if (closing_socket == null or (socket != null and !std.meta.eql(closing_socket.?, socket.?))) {
                     attempt.closing = false;
-                    const outcome = notifyOwner(&addr, launch.?, deadline, attempt.protocol);
+                    const outcome = notifyOwner(&addr, launch.?, deadline, attempt.wireProtocol(launch.?));
                     if (attempt.observe(outcome)) |result| return .{ .secondary = result };
                     if (attempt.closing) closing_socket = socket;
                 }
@@ -900,6 +1047,7 @@ const Posix = struct {
     }
 
     fn notifyOwner(addr: *const Address, launch: Launch, deadline: u64, protocol: Protocol) NotifyOutcome {
+        if (protocol != .probe4 and protocol != .nsl4 and launch.base.len > legacy_limit) return .{ .result = .too_large };
         const failed: NotifyOutcome = .{ .result = .ipc_failed };
         const fd = newSocket(true) catch return failed;
         defer _ = c.close(fd);
@@ -917,18 +1065,19 @@ const Posix = struct {
             else => return failed,
         }
         if (!trustedPeer(fd, c.geteuid())) return failed;
-        var request: [request_capacity]u8 = undefined;
-        writeAll(fd, encodeRequest(&request, protocol, launch, deadline), deadline) catch |err| return .{ .result = ioFailure(err) };
+        const request = std.heap.page_allocator.alloc(u8, frameSize(protocol, launch)) catch return .{ .result = .ipc_failed };
+        defer std.heap.page_allocator.free(request);
+        writeAll(fd, encodeRequest(request, protocol, launch, deadline), deadline) catch |err| return .{ .result = ioFailure(err) };
         if (c.shutdown(fd, c.SHUT.WR) != 0) return failed;
         var reply: [reply_capacity + 1]u8 = undefined;
         var n: usize = 0;
         while (n < reply.len) {
-            const count = readSome(fd, reply[n..], deadline) catch |err| return .{ .result = ioFailure(err) };
+            const count = readSome(fd, reply[n..], deadline + reply_grace_ms) catch |err| return .{ .result = ioFailure(err) };
             if (count == 0) break;
             n += count;
         }
         if (n == 0 and remainingMs(deadline) == null) return .{ .result = .not_responding };
-        return decodeResponse(reply[0..n]);
+        return handoffResponse(protocol, reply[0..n]);
     }
 
     fn listenMain(server: c_int) void {
@@ -948,17 +1097,23 @@ const Posix = struct {
             const deadline = clock.monotonicMs() + notify_timeout_ms;
             const reply = (readRequest(fd, core.sink(), deadline) catch continue) orelse continue;
             var out: [reply_capacity]u8 = undefined;
-            writeAll(fd, reply.encode(&out), deadline) catch continue;
+            writeAll(fd, reply.encode(&out), deadline + reply_grace_ms) catch continue;
         }
     }
 
     fn readRequest(fd: c_int, sink: Sink, deadline: u64) TransferError!?Response {
-        var request: [request_capacity + 1]u8 = undefined;
+        var small: [4 + legacy_limit + 1]u8 = undefined;
+        var request: []u8 = &small;
+        defer if (request.ptr != &small) std.heap.page_allocator.free(request);
         var n: usize = 0;
         while (n < request.len) {
             const read = try readSome(fd, request[n..], deadline);
             if (read == 0) return answer(request[0..n], sink, deadline);
             n += read;
+            if (n == small.len and request.ptr == &small) {
+                request = std.heap.page_allocator.alloc(u8, request_capacity + 1) catch return error.Failed;
+                @memcpy(request[0..n], &small);
+            }
         }
         return .{ .code = .too_large };
     }
@@ -975,7 +1130,7 @@ fn claimWindows(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, scop
     defer security.deinit();
 
     var launch_buffer: [max_launch_bytes]u8 = undefined;
-    var path_buffer: [max_launch_bytes]u8 = undefined;
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     var launch: ?Launch = null;
     const deadline = clock.monotonicMs() + notify_timeout_ms;
     var attempt: Handoff = .{};
@@ -1011,7 +1166,7 @@ fn claimWindows(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, scop
             attempt.closing = false;
         }
         if (launch == null) launch = encodeCurrentLaunch(io, gpa, args, &launch_buffer, version, &path_buffer) orelse return .{ .secondary = .too_large };
-        if (attempt.observe(notify(name, launch.?, deadline, attempt.protocol, &closing_process))) |result| return .{ .secondary = result };
+        if (attempt.observe(notify(name, launch.?, deadline, attempt.wireProtocol(launch.?), &closing_process))) |result| return .{ .secondary = result };
         if (attempt.closing) std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
     }
     return .{ .secondary = attempt.timeout() };
@@ -1029,15 +1184,43 @@ fn encodeCurrentLaunch(io: std.Io, gpa: std.mem.Allocator, args: std.process.Arg
         if (filter.keep(argument)) writer.addArgument(argument);
     }
     const base = writer.bytes() orelse return null;
-    const plain: Launch = .{ .base = base };
+    var plain: Launch = .{ .base = base };
     if (version.len == 0) return plain;
     const path = executablePath(io, path_buffer) orelse return plain;
-    return .{ .base = base, .info = .{ .version = version, .executable_path = path } };
+    plain.info = .{ .version = version, .executable_path = path };
+    return plain;
+}
+
+// GTK removes these variables before main. procfs exposes the initial
+// environment as a stream even though stat reports a zero-length file.
+fn initialActivationToken(io: std.Io, gpa: std.mem.Allocator) !?[]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, "/proc/self/environ", .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    const bytes = try reader.interface.allocRemaining(gpa, .limited(8 * 1024 * 1024));
+    defer gpa.free(bytes);
+    var xdg: ?[]const u8 = null;
+    var startup: ?[]const u8 = null;
+    var fields = std.mem.tokenizeScalar(u8, bytes, 0);
+    while (fields.next()) |entry| {
+        if (std.mem.cutPrefix(u8, entry, "XDG_ACTIVATION_TOKEN=")) |value| xdg = value;
+        if (std.mem.cutPrefix(u8, entry, "DESKTOP_STARTUP_ID=")) |value| startup = value;
+    }
+    const token = activationToken(xdg, startup);
+    return if (token.len == 0) null else try gpa.dupe(u8, token);
+}
+
+fn activationToken(xdg: ?[]const u8, startup_id: ?[]const u8) []const u8 {
+    for ([_]?[]const u8{ xdg, startup_id }) |candidate| {
+        if (candidate) |token| if (token.len > 0 and token.len <= max_activation_bytes) return token;
+    }
+    return "";
 }
 
 fn executablePath(io: std.Io, out: []u8) ?[]const u8 {
     if (comptime is_windows) {
-        var wide: [max_launch_bytes]u16 = undefined;
+        var wide: [std.os.windows.PATH_MAX_WIDE]u16 = undefined;
         const n = win.GetModuleFileNameW(null, &wide, wide.len);
         if (n == 0 or n == wide.len or std.unicode.calcWtf8Len(wide[0..n]) > out.len) return null;
         return out[0..std.unicode.wtf16LeToWtf8(out, wide[0..n])];
@@ -1095,7 +1278,7 @@ fn createEndpoint(name: [*:0]const u16, attributes: ?*win.SECURITY_ATTRIBUTES) C
         win.PIPE_TYPE_MESSAGE | win.PIPE_READMODE_MESSAGE | win.PIPE_WAIT | win.PIPE_REJECT_REMOTE_CLIENTS,
         1,
         reply_capacity,
-        request_capacity,
+        4 + legacy_limit,
         0,
         attributes,
     );
@@ -1120,15 +1303,27 @@ fn serveNext(pipe: win.HANDLE, sink: Sink) void {
         }
     }
     defer _ = win.DisconnectNamedPipe(pipe);
-    var request: [request_capacity]u8 = undefined;
-    var read: win.DWORD = 0;
+    var small: [4 + legacy_limit]u8 = undefined;
+    var request: []u8 = &small;
+    defer if (request.ptr != &small) std.heap.page_allocator.free(request);
+    var total: usize = 0;
     const deadline = clock.monotonicMs() + notify_timeout_ms;
-    const reply: Response = if (win.ReadFile(pipe, &request, request.len, &read, null) != 0)
-        answer(request[0..read], sink, deadline) orelse return
-    else if (lastError() == win.ERROR_MORE_DATA) oversized: {
-        drainMessage(pipe);
-        break :oversized .{ .code = .too_large };
-    } else return;
+    const reply: Response = while (true) {
+        var read: win.DWORD = 0;
+        const chunk = request[total..];
+        const ok = win.ReadFile(pipe, chunk.ptr, @intCast(chunk.len), &read, null);
+        total += read;
+        if (ok != 0) break answer(request[0..total], sink, deadline) orelse return;
+        if (lastError() != win.ERROR_MORE_DATA or read == 0) return;
+        if (total == request_capacity) {
+            drainMessage(pipe);
+            break .{ .code = .too_large };
+        }
+        if (request.ptr == &small) {
+            request = std.heap.page_allocator.alloc(u8, request_capacity) catch return;
+            @memcpy(request[0..total], small[0..total]);
+        }
+    };
     var buffer: [reply_capacity]u8 = undefined;
     const out = reply.encode(&buffer);
     var written: win.DWORD = 0;
@@ -1139,19 +1334,35 @@ fn serveNext(pipe: win.HANDLE, sink: Sink) void {
 }
 
 fn answer(request: []const u8, sink: Sink, deadline: u64) ?Response {
+    if (std.mem.startsWith(u8, request, activation_magic)) {
+        if (request.len == 4) return .{ .code = .nsl4_ready };
+        if (request.len <= nsl4_header_len or
+            std.mem.readInt(u32, request[12..16], .little) != request.len - nsl4_header_len) return .{ .code = .bad_request };
+        const expires = @min(deadline, std.mem.readInt(u64, request[4..12], .little));
+        if (remainingMs(expires) == null) return null;
+        const end = std.mem.indexOfScalarPos(u8, request, nsl4_header_len, 0) orelse return .{ .code = .bad_request };
+        if (end - nsl4_header_len > max_activation_bytes or request.len - end - 1 > max_launch_bytes) return .{ .code = .too_large };
+        var record = Launch.decode(request[end + 1 ..]) catch return .{ .code = .bad_request };
+        record.activation_token = request[nsl4_header_len..end];
+        return sink.deliver(record, expires);
+    }
     const legacy = std.mem.startsWith(u8, request, legacy_magic);
     const has_info = std.mem.startsWith(u8, request, info_magic);
     if (!has_info and !legacy and !std.mem.startsWith(u8, request, request_magic)) return .{ .code = .bad_request };
     var launch = request[request_magic.len..];
-    if (launch.len > max_launch_bytes) return .{ .code = .too_large };
+    if (launch.len > legacy_limit) return .{ .code = .too_large };
     var expires = deadline;
+    var hold_deadline: ?u64 = deadline -| (notify_timeout_ms - hold_ms);
     if (!legacy and launch.len != 0 and launch[0] == deadline_tag) {
         if (launch.len < deadline_header_len) return .{ .code = .bad_request };
         expires = @min(deadline, std.mem.readInt(u64, launch[1..9], .little));
         if (remainingMs(expires) == null) return null;
+        hold_deadline = null;
         launch = launch[deadline_header_len..];
     }
-    const record: Launch = if (has_info) Launch.decode(launch) catch return .{ .code = .bad_request } else .{ .base = launch };
+    var record: Launch = if (has_info) Launch.decode(launch) catch return .{ .code = .bad_request } else .{ .base = launch };
+    record.limit = legacy_limit;
+    record.hold_deadline = hold_deadline;
     const reply = sink.deliver(record, expires) orelse return null;
     if (legacy and (reply.code == .closing or reply.code == .rejected)) return .{ .code = .not_listening };
     return reply;
@@ -1167,6 +1378,7 @@ fn drainMessage(pipe: win.HANDLE) void {
 }
 
 const NotifyOutcome = union(enum) {
+    nsl4_ready,
     bad_request,
     result: NotifyResult,
     /// No endpoint exists under the name.
@@ -1176,23 +1388,36 @@ const NotifyOutcome = union(enum) {
 // Older listeners reject unknown magic before delivery. Only that explicit
 // reply permits a downgrade: losing an ACK must never duplicate the launch.
 const Handoff = struct {
-    protocol: Protocol = .nsl3,
+    protocol: Protocol = .nsl4,
+    verified_large_frame: bool = false,
     closing: bool = false,
+
+    // An old stream listener may close after reading just 4101 bytes. Ask
+    // with a magic-only, non-delivering frame before sending anything larger.
+    fn wireProtocol(self: Handoff, launch: Launch) Protocol {
+        if (self.protocol == .nsl4 and !self.verified_large_frame and frameSize(.nsl4, launch) > 4 + legacy_limit) return .probe4;
+        return self.protocol;
+    }
 
     fn observe(self: *Handoff, outcome: NotifyOutcome) ?NotifyResult {
         switch (outcome) {
+            .nsl4_ready => {
+                if (self.verified_large_frame or self.protocol != .nsl4) return .ipc_failed;
+                self.verified_large_frame = true;
+            },
             .bad_request => {
                 self.protocol = switch (self.protocol) {
+                    .probe4 => unreachable,
+                    .nsl4 => .nsl3,
                     .nsl3 => .nsl2,
                     .nsl2 => .nsl1,
                     .nsl1 => return .ipc_failed,
                 };
             },
-            .vanished => self.protocol = .nsl3,
+            .vanished => self.* = .{ .closing = self.closing },
             .result => |result| switch (result) {
                 .closing => {
-                    self.closing = true;
-                    self.protocol = .nsl3;
+                    self.* = .{ .closing = true };
                 },
                 .not_responding => return self.timeout(),
                 else => return result,
@@ -1206,10 +1431,18 @@ const Handoff = struct {
     }
 };
 
+fn handoffResponse(protocol: Protocol, bytes: []const u8) NotifyOutcome {
+    const outcome = decodeResponse(bytes);
+    if (outcome == .bad_request) return outcome;
+    if ((outcome == .nsl4_ready) != (protocol == .probe4)) return .{ .result = .ipc_failed };
+    return outcome;
+}
+
 fn decodeResponse(bytes: []const u8) NotifyOutcome {
     if (bytes.len == 0 or bytes.len > reply_capacity) return .{ .result = .ipc_failed };
     const code: Reply = @enumFromInt(bytes[0]);
     if (code != .rejected and bytes.len != 1) return .{ .result = .ipc_failed };
+    if (code == .nsl4_ready) return .nsl4_ready;
     if (code == .bad_request) return .bad_request;
     return .{ .result = switch (code) {
         .accepted => .delivered,
@@ -1230,6 +1463,7 @@ fn decodeResponse(bytes: []const u8) NotifyOutcome {
 /// Hands one launch to the endpoint's owner and waits for its reply.
 fn notify(name: [*:0]const u16, launch: Launch, deadline: u64, protocol: Protocol, closing_process: ?*?win.HANDLE) NotifyOutcome {
     if (comptime !is_windows) unreachable;
+    if (protocol != .probe4 and protocol != .nsl4 and launch.base.len > legacy_limit) return .{ .result = .too_large };
     const pipe = connect: while (true) {
         const candidate = win.CreateFileW(name, win.GENERIC_READ | win.GENERIC_WRITE, 0, null, win.OPEN_EXISTING, win.FILE_FLAG_OVERLAPPED, null);
         if (candidate != win.INVALID_HANDLE_VALUE) break :connect candidate;
@@ -1258,14 +1492,15 @@ fn transact(pipe: win.HANDLE, launch: Launch, deadline: u64, protocol: Protocol,
     var mode: win.DWORD = win.PIPE_READMODE_MESSAGE;
     if (win.SetNamedPipeHandleState(pipe, &mode, null, null) == 0) return .{ .result = .ipc_failed };
 
-    var request: [request_capacity]u8 = undefined;
-    const bytes = encodeRequest(&request, protocol, launch, deadline);
+    const request = std.heap.page_allocator.alloc(u8, frameSize(protocol, launch)) catch return .{ .result = .ipc_failed };
+    defer std.heap.page_allocator.free(request);
+    const bytes = encodeRequest(request, protocol, launch, deadline);
     const event = win.CreateEventW(null, 1, 0, null) orelse return .{ .result = .ipc_failed };
     defer _ = win.CloseHandle(event);
     _ = transfer(pipe, event, .write, bytes, deadline) catch |err| return .{ .result = ioFailure(err) };
     var reply: [reply_capacity]u8 = undefined;
-    const read = transfer(pipe, event, .read, &reply, deadline) catch |err| return .{ .result = if (remainingMs(deadline) == null) .not_responding else ioFailure(err) };
-    const outcome = decodeResponse(reply[0..read]);
+    const read = transfer(pipe, event, .read, &reply, deadline + reply_grace_ms) catch |err| return .{ .result = if (remainingMs(deadline) == null) .not_responding else ioFailure(err) };
+    const outcome = handoffResponse(protocol, reply[0..read]);
     if (outcome == .result and outcome.result == .closing) {
         if (closing_process) |process| process.* = win.OpenProcess(win.SYNCHRONIZE, 0, server_pid);
     }
@@ -1676,7 +1911,7 @@ test "system opens split at whole fields, with one empty cwd per record" {
     defer forgetHandle(handle);
 
     const deadline = clock.monotonicMs() + hold_ms;
-    const exact = "\x00" ++ ("x" ** (max_launch_bytes - 1));
+    const exact = "\x00" ++ ("x" ** (legacy_limit - 1));
     const oversized = exact ++ "y";
     const pair = "\x00/tmp/a b\x00probe://hello?x=two%20words";
     const drops = postOpenFields(testing.io, oversized ++ exact ++ pair ++ oversized, deadline);
@@ -1730,7 +1965,7 @@ test "system opens try the listener before checking the polling deadline" {
 
     // No listener on that poll: count every item in the expired batch.
     forgetHandle(handle);
-    const exact = "\x00" ++ ("x" ** (max_launch_bytes - 1));
+    const exact = "\x00" ++ ("x" ** (legacy_limit - 1));
     try testing.expectEqual(OpenDrops{ .not_listening = 3 }, postOpenFields(testing.io, exact ++ pair, 0));
     try testing.expect(fx.takeMsg() == null);
 }
@@ -1752,7 +1987,7 @@ test "confirmation tokens expire on reply, timeout, and closing" {
 
     const deadline = clock.monotonicMs() + notify_timeout_ms;
     for ([_]bool{ true, false }) |accept| {
-        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd\x00arg" }, deadline).?);
+        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd\x00arg" }, deadline, null).?);
         const fields = fx.takeMsg().?.event.bytes;
         try testing.expectEqualStrings("\x00/cwd\x00arg", fields[16..]);
         const actual = fields[0..16].*;
@@ -1764,13 +1999,13 @@ test "confirmation tokens expire on reply, timeout, and closing" {
         try testing.expectEqualStrings("unknown_token", launchReply(&actual, true, "").?);
     }
 
-    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd" }, 0).?);
+    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd" }, 0, null).?);
     const expired = fx.takeMsg().?.event.bytes[0..16].*;
     try testing.expectEqualStrings("unknown_token", launchReply(&expired, true, "").?);
     try testing.expect(waitForReply(testing.io) == null);
     try testing.expect(owner.pending == null);
 
-    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd" }, deadline).?);
+    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = "/cwd" }, deadline, null).?);
     const closing_token = fx.takeMsg().?.event.bytes[0..16].*;
     beginClosing();
     try testing.expectEqualStrings("unknown_token", launchReply(&closing_token, false, "").?);
@@ -1782,17 +2017,119 @@ test "confirmation tokens expire on reply, timeout, and closing" {
     try testing.expectEqualStrings("unsupported", launchReply(token, true, "").?);
 }
 
+test "IPC waits for a source that opens between five and ten seconds" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) });
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .owned = true };
+    const Late = struct {
+        fn open(channel: effects.ChannelHandle) void {
+            std.Io.sleep(testing.io, .fromMilliseconds(5250), .awake) catch unreachable;
+            attach("", channel) catch unreachable;
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Late.open, .{handle});
+    defer thread.join();
+    var core: CoreSink = .{ .io = testing.io };
+    defer core.finish();
+    const response = core.sink().deliver(.{ .base = "/late", .activation_token = "before-wait" }, clock.monotonicMs() + notify_timeout_ms).?;
+    const activation = takeActivationToken().?;
+    defer activation.deinit();
+    try testing.expect(clock.monotonicMs() - activation.received_ms >= hold_ms);
+    try testing.expectEqual(Reply.accepted, response.code);
+    try testing.expectEqualStrings("/late", fx.takeMsg().?.event.bytes);
+}
+
+test "queue retries deliver once and count only a final refusal" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event), .max_pending = 1 });
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .handle = handle };
+    try testing.expectEqual(effects.ChannelHandle.PostResult.accepted, handle.post("first"));
+    const Consumer = struct {
+        fx: *Fx,
+        polls: usize = 0,
+        flushed: ?effects.EffectChannelEvent = null,
+
+        fn drain(context: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.polls += 1;
+            if (self.polls == 3) self.flushed = self.fx.takeMsg().?.event;
+        }
+    };
+    var consumer: Consumer = .{ .fx = &fx };
+    var vtable = testing.io.vtable.*;
+    vtable.sleep = Consumer.drain;
+    const io: std.Io = .{ .vtable = &vtable, .userdata = &consumer };
+    const deadline = clock.monotonicMs() + notify_timeout_ms;
+    try testing.expectEqual(Reply.accepted, deliverToCore(io, .{ .base = "/next" }, deadline, deadline).?.code);
+    try testing.expectEqual(3, consumer.polls);
+    try testing.expectEqual(0, consumer.flushed.?.dropped_pending);
+    try testing.expectEqual(0, consumer.flushed.?.dropped_total);
+    const next = fx.takeMsg().?.event;
+    try testing.expectEqualStrings("/next", next.bytes);
+    try testing.expectEqual(0, next.dropped_pending);
+    try testing.expectEqual(0, next.dropped_total);
+    try testing.expect(fx.takeMsg() == null);
+    _ = handle.post("full");
+    try testing.expectEqual(Reply.queue_full, deliverToCore(testing.io, .{ .base = "/expired" }, clock.monotonicMs() + 50, deadline).?.code);
+    try testing.expectEqual(1, fx.takeMsg().?.event.dropped_total);
+}
+
+test "a 100 KiB launch preserves hundreds of arguments in every subscription" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) });
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .owned = true };
+    const path = "/路径/" ++ ("a" ** 240);
+    const base = "/cwd" ++ (("\x00" ++ path ++ "\x00") ** 400);
+    const deadline = clock.monotonicMs() + notify_timeout_ms;
+    for ([_][]const u8{ "confirm", "info", "confirm,info" }) |mode| {
+        try attach(mode, handle);
+        const launch: Launch = .{ .base = base, .info = .{ .version = "2", .executable_path = "/app" } };
+        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, launch, deadline, null).?);
+        const record = fx.takeMsg().?.event.bytes;
+        var parsed = try parseLaunch(record, owner.confirm);
+        try testing.expectEqualStrings("/cwd", parsed.cwd);
+        if (owner.info) try testing.expectEqualStrings("/app", parsed.info.?.executable_path);
+        for (0..400) |_| {
+            try testing.expectEqualStrings(path, parsed.arguments.next().?);
+            try testing.expectEqualStrings("", parsed.arguments.next().?);
+        }
+        try testing.expect(parsed.arguments.next() == null);
+        if (owner.confirm) {
+            try testing.expect(launchReply(parsed.token, true, "") == null);
+            try testing.expectEqual(Reply.accepted, waitForReply(testing.io).?.code);
+        }
+    }
+    try attach("", handle);
+    const exact = "x" ** (256 * 1024);
+    try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = exact }, deadline, null).?);
+    try testing.expectEqualStrings(exact, fx.takeMsg().?.event.bytes);
+    try testing.expectEqual(Reply.too_large, postLaunch(testing.io, .{ .base = exact ++ "x" }, deadline, null).?);
+    try testing.expectEqual(6, NotifyResult.too_large.exitCode());
+}
+
 test "the new frame keeps the client deadline across a busy listener and fits legacy endpoints" {
-    var request: [request_capacity]u8 = undefined;
+    var request: [nsl4_header_len + 1 + legacy_limit]u8 = undefined;
     var recorder: Recorder = .{ .answer = .accepted };
     const expired = encodeRequest(&request, .nsl2, .{ .base = "/expired" }, 0);
     try testing.expect(answer(expired, recorder.sink(), clock.monotonicMs() + notify_timeout_ms) == null);
     try testing.expectEqual(@as(usize, 0), recorder.launch_len);
 
     const deadline = clock.monotonicMs() + notify_timeout_ms;
-    const launch = "/" ++ "x" ** (max_launch_bytes - 1);
-    for ([_]usize{ 1, max_launch_bytes - deadline_header_len, max_launch_bytes }) |n| {
-        for (std.enums.values(Protocol)) |protocol| {
+    const launch = "/" ++ "x" ** (legacy_limit - 1);
+    for ([_]usize{ 1, legacy_limit - deadline_header_len, legacy_limit }) |n| {
+        for ([_]Protocol{ .nsl4, .nsl3, .nsl2, .nsl1 }) |protocol| {
             const frame = encodeRequest(&request, protocol, .{ .base = launch[0..n] }, deadline);
             try testing.expect(frame.len <= request_capacity);
             try testing.expectEqual(Reply.accepted, answer(frame, recorder.sink(), deadline).?.code);
@@ -1805,16 +2142,15 @@ test "explicit magic rejection downgrades once per generation before delivery" {
     const base = "/here\x00two words\x00";
     const launch: Launch = .{ .base = base, .info = .{ .version = "1.2.3+build", .executable_path = "/new/app" } };
     const deadline = clock.monotonicMs() + notify_timeout_ms;
-    for (std.enums.values(Protocol)) |supported| {
+    for ([_]Protocol{ .nsl4, .nsl3, .nsl2, .nsl1 }) |supported| {
         var recorder: Recorder = .{ .answer = .accepted };
         var attempt: Handoff = .{};
         var requests: usize = 0;
-        while (requests < 3) {
+        while (requests < 4) {
             requests += 1;
-            var out: [request_capacity]u8 = undefined;
+            var out: [4 + legacy_limit]u8 = undefined;
             const frame = encodeRequest(&out, attempt.protocol, launch, deadline);
-            const reply: Response = if ((supported != .nsl3 and std.mem.startsWith(u8, frame, "NSL3")) or
-                (supported == .nsl1 and std.mem.startsWith(u8, frame, "NSL2")))
+            const reply: Response = if (@intFromEnum(attempt.protocol) < @intFromEnum(supported))
                 .{ .code = .bad_request }
             else
                 answer(frame, recorder.sink(), deadline).?;
@@ -1827,11 +2163,13 @@ test "explicit magic rejection downgrades once per generation before delivery" {
         }
         try testing.expectEqual(supported, attempt.protocol);
         try testing.expectEqual(@as(usize, switch (supported) {
-            .nsl3 => 1,
-            .nsl2 => 2,
-            .nsl1 => 3,
+            .probe4 => unreachable,
+            .nsl4 => 1,
+            .nsl3 => 2,
+            .nsl2 => 3,
+            .nsl1 => 4,
         }), requests);
-        const expected = if (supported == .nsl3) "\xfe1.2.3+build\x00/new/app\x00" ++ base else base;
+        const expected = if (supported == .nsl3 or supported == .nsl4) "\xfe1.2.3+build\x00/new/app\x00" ++ base else base;
         try testing.expectEqualStrings(expected, recorder.launch[0..recorder.launch_len]);
         try testing.expectEqual(NotifyResult.ipc_failed, attempt.observe(decodeResponse("")).?);
     }
@@ -1856,7 +2194,7 @@ test "subscribed source chooses launcher info and confirmation independently" {
         const want_info = std.mem.endsWith(u8, option, "info");
         for ([_]?LauncherInfo{ info, null }) |sender_info| {
             const launch: Launch = .{ .base = base, .info = sender_info };
-            try testing.expectEqual(Reply.accepted, postLaunch(testing.io, launch, deadline).?);
+            try testing.expectEqual(Reply.accepted, postLaunch(testing.io, launch, deadline, null).?);
             const bytes = fx.takeMsg().?.event.bytes;
             var parsed = try parseLaunch(bytes, confirm);
             try testing.expectEqualDeep(if (want_info) sender_info else null, parsed.info);
@@ -1875,20 +2213,20 @@ test "subscribed source chooses launcher info and confirmation independently" {
 }
 
 test "oversized launcher info yields the complete base at the wire and confirm limits" {
-    var request: [request_capacity]u8 = undefined;
+    var request: [4 + legacy_limit + deadline_header_len]u8 = undefined;
     var recorder: Recorder = .{ .answer = .accepted };
     const deadline = clock.monotonicMs() + notify_timeout_ms;
     const info: LauncherInfo = .{ .version = "1", .executable_path = "/bin/app" };
-    const base = "/" ++ ("x" ** (max_launch_bytes - 1));
-    for ([_]usize{ max_launch_bytes, max_launch_bytes - 17 }) |len| {
+    const base = "/" ++ ("x" ** (legacy_limit - 1));
+    for ([_]usize{ legacy_limit, legacy_limit - 17 }) |len| {
         const launch: Launch = .{ .base = base[0..len], .info = info };
         const frame = encodeRequest(&request, .nsl3, launch, deadline);
         try testing.expectEqual(Reply.accepted, answer(frame, recorder.sink(), deadline).?.code);
         try testing.expectEqualStrings(launch.base, recorder.launch[0..recorder.launch_len]);
     }
     // Fits the frame with its 9-byte deadline but not a 17-byte token.
-    const launch: Launch = .{ .base = base[0 .. max_launch_bytes - 22], .info = info };
-    var out: [max_launch_bytes]u8 = undefined;
+    const launch: Launch = .{ .base = base[0 .. legacy_limit - 22], .info = info };
+    var out: [legacy_limit]u8 = undefined;
     try testing.expect((try Launch.decode(launch.write(out[9..], true))).info != null);
     try testing.expectEqualStrings(launch.base, launch.write(out[17..], true));
     try testing.expectEqual(Reply.bad_request, answer("NSL3\xfe1\x00/unterminated", recorder.sink(), deadline).?.code);
@@ -2111,6 +2449,35 @@ test "a later launch reaches the owner and carries the owner's answer back" {
     }
 }
 
+test "Windows reads a large NSL4 launch across pipe message fragments" {
+    if (comptime !is_windows) return error.SkipZigTest;
+    var name_buffer: [pipe_name_capacity:0]u16 = undefined;
+    const name = testPipeName(&name_buffer, "fragments");
+    var security: Security = undefined;
+    try initTestSecurity(&security);
+    defer security.deinit();
+    const endpoint = createEndpoint(name, &security.attributes);
+    try testing.expect(endpoint == .owned);
+    defer _ = win.CloseHandle(endpoint.owned);
+
+    var recorder: Recorder = .{ .answer = .accepted };
+    const launch: Launch = .{ .base = "/cwd\x00" ++ ("x" ** (100 * 1024)) };
+    var handoff = Handoff{};
+    for ([_]Protocol{ .probe4, .nsl4 }) |protocol| {
+        try testing.expectEqual(protocol, handoff.wireProtocol(launch));
+        const server = try std.Thread.spawn(.{}, serveNext, .{ endpoint.owned, recorder.sink() });
+        const outcome = notify(name, launch, clock.monotonicMs() + notify_timeout_ms, protocol, null);
+        server.join();
+        if (protocol == .probe4) {
+            try testing.expect(handoff.observe(outcome) == null);
+            try testing.expectEqual(0, recorder.launch_len);
+        } else {
+            try testing.expectEqual(NotifyResult.delivered, handoff.observe(outcome).?);
+            try testing.expectEqualStrings(launch.base, recorder.launch[0..recorder.launch_len]);
+        }
+    }
+}
+
 test "a launch with no owner finds no endpoint, and a silent owner times out" {
     if (comptime !is_windows) return error.SkipZigTest;
     var name_buffer: [pipe_name_capacity:0]u16 = undefined;
@@ -2164,7 +2531,78 @@ test "POSIX socket names fit sun_path and never embed the data root" {
     dir[0] = '/';
     const longest = try Posix.socketAddress(dir[0..room], digest);
     try testing.expectEqual(longest.path.len - 1, std.mem.sliceTo(&longest.path, 0).len);
-    try testing.expectError(error.NoSpaceLeft, Posix.socketAddress(dir[0 .. room + 1], digest));
+    if (builtin.os.tag == .macos) {
+        const short = try Posix.darwinSocketAddress(dir[0 .. room + 1], digest);
+        const path = std.mem.sliceTo(&short.path, 0);
+        const name_bytes = std.fs.path.basename(path);
+        var decoded: Posix.Digest = undefined;
+        try std.base64.url_safe_no_pad.Decoder.decode(&decoded, name_bytes);
+        try testing.expectEqualSlices(u8, &digest, &decoded);
+        try testing.expectError(error.NoSpaceLeft, Posix.darwinSocketAddress(dir[0 .. short.path.len - name_bytes.len - 1], digest));
+    } else {
+        try testing.expectError(error.NoSpaceLeft, Posix.socketAddress(dir[0 .. room + 1], digest));
+    }
+}
+
+test "macOS prefers a legacy-verifiable address and still reads a published compact address" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const uid = Posix.c.geteuid();
+    var buffer: [64]u8 = @splat('c');
+    _ = try std.fmt.bufPrint(&buffer, "/tmp/nsl-{d}-{x}-", .{ Posix.c.getpid(), testing.random_seed });
+    buffer[buffer.len - 1] = '/';
+    const path = buffer[0 .. buffer.len - 1];
+    try std.Io.Dir.cwd().createDir(io, path, .fromMode(0o700));
+    defer std.Io.Dir.cwd().deleteTree(io, path) catch {};
+    const lock = try Posix.openLock(io, .{ .root = path });
+    defer lock.close(io);
+    const digest = try Posix.lockDigest(lock, uid);
+    try testing.expectError(error.NoSpaceLeft, Posix.socketAddress(path, digest));
+    const addr = try Posix.darwinTempEndpoint(io, &buffer, digest, uid);
+    const dir = std.fs.path.dirname(std.mem.sliceTo(&addr.path, 0)).?;
+    const legacy = try Posix.socketAddress(dir, digest);
+    try testing.expectEqualSlices(u8, &legacy.path, &addr.path);
+    const compact = try Posix.darwinSocketAddress(path, digest);
+    try lock.writePositionalAll(io, &compact.path, 0);
+    const published = (try Posix.publishedEndpoint(io, lock, digest, uid)).?;
+    try testing.expectEqualStrings(&compact.path, &published.path);
+    try testing.expect(try Posix.publishedEndpoint(io, lock, @splat(0), uid) == null);
+}
+
+test "macOS binds and reconnects inside a private directory longer than sun_path" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const uid = Posix.c.geteuid();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "long-container-" ** 8;
+    try tmp.dir.createDir(io, name, .fromMode(0o700));
+    var dir = try tmp.dir.openDir(io, name, .{});
+    defer dir.close(io);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buffer[0..try dir.realPath(io, &buffer)];
+    const lock = try Posix.openLock(io, .{ .root = path });
+    defer lock.close(io);
+    const digest = try Posix.lockDigest(lock, uid);
+    try testing.expectError(error.NoSpaceLeft, Posix.darwinSocketAddress(path, digest));
+    const addr = try Posix.darwinTempEndpoint(io, path, digest, uid);
+    try lock.writePositionalAll(io, &addr.path, 0);
+    const listener = try Posix.listen(io, &addr);
+    defer _ = Posix.c.close(listener);
+    const basename = std.fs.path.basename(std.mem.sliceTo(&addr.path, 0));
+    const stat = try dir.statFile(io, basename, .{ .follow_symlinks = false });
+    try testing.expectEqual(.unix_domain_socket, stat.kind);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+
+    const published = (try Posix.publishedEndpoint(io, lock, digest, uid)).?;
+    const peer = try Posix.newSocket(false);
+    defer _ = Posix.c.close(peer);
+    try testing.expectEqual(@as(c_int, 0), Posix.c.connect(peer, @ptrCast(&published), @sizeOf(Posix.Address)));
+    try testing.expect(try Posix.publishedEndpoint(io, lock, @splat(0), uid) == null);
+    try testing.expectError(error.UnsafeRuntimeDirectory, Posix.darwinTempEndpoint(io, path, digest, uid ^ 1));
+    try dir.setPermissions(io, .fromMode(0o755));
+    try testing.expectError(error.UnsafeRuntimeDirectory, Posix.darwinTempEndpoint(io, path, digest, uid));
+    try testing.expect(try Posix.publishedEndpoint(io, lock, digest, uid) == null);
 }
 
 test "POSIX locks survive contention and release on close without unlinking" {
@@ -2236,8 +2674,8 @@ test "POSIX verifies both socket peers and reads a bounded EOF-delimited frame" 
     const uid = c.geteuid();
     const cases = [_]struct { []const u8, Reply }{
         .{ request_magic ++ "/cwd\x00one\x00", .accepted },
-        .{ request_magic ++ ("x" ** max_launch_bytes), .accepted },
-        .{ request_magic ++ ("x" ** (max_launch_bytes + 1)), .too_large },
+        .{ request_magic ++ ("x" ** legacy_limit), .accepted },
+        .{ request_magic ++ ("x" ** (legacy_limit + 1)), .too_large },
         .{ "NSL", .bad_request },
     };
     for (cases) |case| {
@@ -2264,4 +2702,218 @@ fn sendTestFrame(fd: c_int, frame: []const u8) void {
     Posix.writeAll(fd, frame[0..2], deadline) catch return;
     std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch return;
     Posix.writeAll(fd, frame[2..], deadline) catch return;
+}
+
+test "NSL4 keeps only the latest received activation token for one host take" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) }) };
+    defer if (owner.activation_token) |token| token.deinit();
+    var core: CoreSink = .{ .io = testing.io };
+    defer core.finish();
+    const deadline = clock.monotonicMs() + notify_timeout_ms;
+    var out: [128]u8 = undefined;
+    var last_received: u64 = 0;
+    for ([_][]const u8{ activationToken("xdg", "old"), activationToken(null, "startup") }) |token| {
+        const frame = encodeRequest(&out, .nsl4, .{ .base = "/cwd\x00arg", .activation_token = token }, deadline);
+        last_received = clock.monotonicMs();
+        try testing.expectEqual(Reply.accepted, answer(frame, core.sink(), deadline).?.code);
+        try testing.expectEqualStrings("/cwd\x00arg", fx.takeMsg().?.event.bytes);
+        if (std.mem.eql(u8, token, "xdg")) try std.Io.sleep(testing.io, .fromMilliseconds(3), .awake);
+    }
+    const latest = takeActivationToken().?;
+    defer latest.deinit();
+    try testing.expectEqualStrings("startup", latest.bytes);
+    try testing.expect(latest.received_ms >= last_received and latest.received_ms <= clock.monotonicMs());
+    try testing.expect(takeActivationToken() == null);
+    try testing.expectEqualStrings("xdg", activationToken("xdg", "startup"));
+    try testing.expectEqualStrings("", activationToken(null, null));
+
+    // A launcher with no activation metadata supersedes unused metadata too.
+    for ([_][]const u8{ "unused", "" }) |token| {
+        const frame = encodeRequest(&out, .nsl4, .{ .base = "/cwd", .activation_token = token }, deadline);
+        try testing.expectEqual(Reply.accepted, answer(frame, core.sink(), deadline).?.code);
+        try testing.expectEqualStrings("/cwd", fx.takeMsg().?.event.bytes);
+    }
+    try testing.expect(takeActivationToken() == null);
+}
+
+test "macOS uses the Darwin user temp directory when TMPDIR is unusable" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const digest: Posix.Digest = @splat(1);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = Posix.darwinTemp(&buffer) orelse return error.SkipZigTest;
+    const expected = try Posix.darwinTempEndpoint(testing.io, path, digest, Posix.c.geteuid());
+    const actual = try Posix.endpointWithDirectory(testing.io, digest, Posix.c.geteuid(), "/");
+    try testing.expectEqualStrings(&expected.path, &actual.path);
+}
+
+test "large launch data journals and feeds back through its replayed source" {
+    const journal = @import("session_journal.zig");
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    const Capture = struct {
+        buffer: []u8,
+        encoded: []const u8 = "",
+
+        fn write(context: *anyopaque, record: effects.EffectResultRecord) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.encoded = journal.encodeEffect(record, self.buffer) catch unreachable;
+        }
+    };
+    const data = "/here\x00" ++ "a" ** (100 * 1024);
+    var capture = Capture{ .buffer = try testing.allocator.alloc(u8, data.len + 1024) };
+    defer testing.allocator.free(capture.buffer);
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .owned = true };
+    const fx = try testing.allocator.create(Fx);
+    defer testing.allocator.destroy(fx);
+    fx.* = Fx.init(testing.allocator);
+    {
+        defer fx.deinit();
+        fx.bindJournal(.{ .context = &capture, .record_fn = Capture.write });
+        const handle = fx.openChannel(.{ .key = 7, .on_event = Fx.channelMsg(.event) });
+        try attach("", handle);
+        try testing.expectEqual(Reply.accepted, postLaunch(testing.io, .{ .base = data }, 1, null).?);
+        try testing.expectEqualStrings(data, fx.takeMsg().?.event.bytes);
+    }
+    const record = try journal.decodeEffect(capture.encoded);
+    try testing.expect(!@import("replay_policy.zig").plan(null, record).damaged(2));
+    fx.* = Fx.init(testing.allocator);
+    defer fx.deinit();
+    fx.armReplay();
+    _ = fx.openChannel(.{ .key = 7, .on_event = Fx.channelMsg(.event) });
+    try testing.expectError(error.ReplayDamagedRecord, fx.feedChannelEvent(7, .data, data, 0, 0));
+    try fx.pushReplayChannelSource(.{ .kind = .channel_source, .key = 7, .code = 1, .payload = ([_]u8{source_name.len}) ++ source_name ++ "\x00\x00\x00\x00" });
+    try testing.expectEqual(effects.EffectChannelSourceState.started, fx.startChannelSource(7, fx.channelHandle(7), source_name, "").state);
+    try fx.feedChannelEvent(record.key, record.channel_kind, record.payload, record.dropped, record.channel_dropped_total);
+    try testing.expectEqualStrings(data, fx.takeMsg().?.event.bytes);
+    try fx.finishReplay();
+}
+
+test "NSL4 declares the complete payload length before its application record" {
+    var out: [128]u8 = undefined;
+    const frame = encodeRequest(&out, .nsl4, .{ .base = "/cwd\x00file", .activation_token = "demo" }, clock.monotonicMs() + notify_timeout_ms);
+    try testing.expectEqual(@as(u32, "demo\x00/cwd\x00file".len), std.mem.readInt(u32, frame[12..16], .little));
+}
+
+test "POSIX interrupted NSL4 write never reaches the sink" {
+    if (comptime !is_posix_desktop) return error.SkipZigTest;
+    var frame_buf: [256]u8 = undefined;
+    const deadline = clock.monotonicMs() + notify_timeout_ms;
+    const frame = encodeRequest(&frame_buf, .nsl4, .{ .base = "/cwd\x00" ++ "example" ** 16 }, deadline);
+    var pair: [2]c_int = undefined;
+    try testing.expectEqual(@as(c_int, 0), Posix.c.socketpair(Posix.c.AF.UNIX, Posix.c.SOCK.STREAM, 0, &pair));
+    defer _ = Posix.c.close(pair[0]);
+    defer _ = Posix.c.close(pair[1]);
+    try Posix.writeAll(pair[0], frame[0 .. frame.len / 2], deadline);
+    try testing.expectEqual(@as(c_int, 0), Posix.c.shutdown(pair[0], Posix.c.SHUT.WR));
+    var recorder: Recorder = .{ .answer = .accepted };
+    try testing.expectEqual(Reply.bad_request, (try Posix.readRequest(pair[1], recorder.sink(), deadline)).?.code);
+    try testing.expectEqual(@as(usize, 0), recorder.launch_len);
+}
+
+test "unframed legacy deadlines admit only within five seconds of accept" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) }) };
+    var core: CoreSink = .{ .io = testing.io };
+    defer core.finish();
+    for ([_]Protocol{ .nsl1, .nsl2, .nsl3 }) |protocol| {
+        var out: [4 + legacy_limit]u8 = undefined;
+        const deadline = clock.monotonicMs() + notify_timeout_ms;
+        const frame = encodeRequest(&out, protocol, .{ .base = "a" ** legacy_limit }, deadline);
+        try testing.expectEqual(Reply.accepted, answer(frame, core.sink(), deadline).?.code);
+        _ = fx.takeMsg().?;
+        // Same bytes on a connection accepted just over five seconds ago.
+        try testing.expectEqual(Reply.not_listening, answer(frame, core.sink(), deadline - hold_ms - 1).?.code);
+        try testing.expect(fx.takeMsg() == null);
+    }
+}
+
+test "unsuccessful admission preserves the previous activation token" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const saved = owner;
+    defer owner = saved;
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event), .max_pending = 1 });
+    owner = .{ .handle = handle };
+    defer if (owner.activation_token) |token| token.deinit();
+    var core: CoreSink = .{ .io = testing.io };
+    defer core.finish();
+    const deadline = clock.monotonicMs() + notify_timeout_ms;
+    try testing.expectEqual(Reply.accepted, core.sink().deliver(.{ .base = "/first", .activation_token = "keep" }, deadline).?.code);
+    const received_ms = owner.activation_token.?.received_ms;
+    for ([_]Reply{ .too_large, .queue_full, .not_listening }) |failure| {
+        if (failure == .not_listening) owner.handle = null;
+        const base: []const u8 = if (failure == .too_large) "a" ** (max_launch_bytes + 1) else "/next";
+        const until = clock.monotonicMs() + reply_grace_ms + 45;
+        try testing.expectEqual(failure, core.sink().deliver(.{ .base = base, .activation_token = "unused" }, until).?.code);
+        try testing.expectEqualStrings("keep", owner.activation_token.?.bytes);
+        try testing.expectEqual(received_ms, owner.activation_token.?.received_ms);
+    }
+}
+
+test "draining a queue after the IPC cutoff never admits the retained record" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event), .max_pending = 1 });
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .handle = handle };
+    try testing.expectEqual(effects.ChannelHandle.PostResult.accepted, handle.post("full"));
+    const LateDrain = struct {
+        fn sleep(context: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const queue: *Fx = @ptrCast(@alignCast(context.?));
+            try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
+            _ = queue.takeMsg().?;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.sleep = LateDrain.sleep;
+    const io: std.Io = .{ .vtable = &vtable, .userdata = &fx };
+    const now = clock.monotonicMs();
+    try testing.expectEqual(Reply.queue_full, deliverToCore(io, .{ .base = "/late" }, now + 50, now + notify_timeout_ms).?.code);
+    try testing.expect(fx.takeMsg() == null);
+    try testing.expectEqual(effects.ChannelHandle.PostResult.accepted, handle.post("next"));
+    try testing.expectEqual(1, fx.takeMsg().?.event.dropped_total);
+}
+
+test "a confirmed launch retains its activation token after an application rejection" {
+    const Fx = effects.Effects(union(enum) { event: effects.EffectChannelEvent });
+    var fx = Fx.init(testing.allocator);
+    defer fx.deinit();
+    const saved = owner;
+    defer owner = saved;
+    owner = .{ .owned = true, .confirm = true, .handle = fx.openChannel(.{ .key = 1, .on_event = Fx.channelMsg(.event) }) };
+    defer if (owner.activation_token) |token| token.deinit();
+    const App = struct {
+        fn reject(queue: *Fx) void {
+            const deadline = clock.monotonicMs() + notify_timeout_ms;
+            while (remainingMs(deadline) != null) {
+                if (queue.takeMsg()) |msg| {
+                    const record = parseLaunch(msg.event.bytes, true) catch unreachable;
+                    _ = launchReply(record.token, false, "declined");
+                    return;
+                }
+                std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch return;
+            }
+        }
+    };
+    const app = try std.Thread.spawn(.{}, App.reject, .{&fx});
+    defer app.join();
+    var core: CoreSink = .{ .io = testing.io };
+    defer core.finish();
+    try testing.expectEqual(Reply.rejected, core.sink().deliver(.{ .base = "/doc", .activation_token = "present" }, clock.monotonicMs() + notify_timeout_ms).?.code);
+    const token = takeActivationToken().?;
+    defer token.deinit();
+    try testing.expectEqualStrings("present", token.bytes);
 }

@@ -43,9 +43,17 @@ Put these files side by side. The page subscribes first, then invokes the app's 
 <script>
   const historyView = document.querySelector("#history");
   function show(value) { historyView.append(document.createTextNode(value + "\n")); }
-  for (const name of ["updates", "command", "launch"]) {
+  for (const name of ["updates", "command"]) {
     window.zero.on(name, detail => show(name + " " + JSON.stringify(detail)));
   }
+  let launch = "";
+  window.zero.on("launch", ({ part, last }) => {
+    launch += part;
+    if (last) {
+      show("launch " + launch);
+      launch = "";
+    }
+  });
   window.zero.on("reply", ({ ok, text }) => show((ok ? "ok " : "err ") + text));
   for (const action of ["check", "download", "restart"]) {
     document.getElementById(action).onclick = () => window.zero.invoke("app." + action, null).catch(e => show(e.message));
@@ -128,9 +136,16 @@ const App = struct {
                 while (fx.takeMsgWithin(&batch)) |msg| switch (msg) {
                     .status => |s| if (s.kind == .data) try send(runtime, "updates", s.bytes),
                     .launch => |l| if (l.kind == .data) {
-                        // Paths on Unix can contain arbitrary bytes. Preserve the NUL separators too.
-                        var buf: [std.base64.standard.Encoder.calcSize(4096)]u8 = undefined;
-                        try send(runtime, "launch", std.base64.standard.Encoder.encode(&buf, l.bytes));
+                        // Complete 3-byte groups concatenate without base64 padding between events.
+                        var remaining = l.bytes;
+                        var buf: [4 * 1024]u8 = undefined;
+                        while (true) {
+                            const n = @min(remaining.len, 3 * 1024);
+                            const part = std.base64.standard.Encoder.encode(&buf, remaining[0..n]);
+                            remaining = remaining[n..];
+                            try send(runtime, "launch", .{ .part = part, .last = remaining.len == 0 });
+                            if (remaining.len == 0) break;
+                        }
                     },
                     .reply => |r| try send(runtime, "reply", .{ .ok = r.ok, .text = r.bytes }),
                 };
@@ -178,7 +193,7 @@ Follow the update channel from `checking` to `available`, then from `downloading
 
 ### Confirm a second launch
 
-With an empty source payload, each launch event carries the caller's working directory and arguments as NUL-separated bytes. The example base64-encodes the record for transport to JavaScript. To have the second process wait for the app's decision, pass `"confirm"` to `startChannelSource`. The first field is then a single-use token. A macOS system file or URL open has an empty token and needs no reply.
+Process handoffs carry up to 256 KiB, including any confirmation prefix. The owner waits for a listener or queue space until the launcher's 10-second deadline. With an empty source payload, each launch event carries the caller's working directory and arguments as NUL-separated bytes. The example base64-encodes the record for transport to JavaScript. To have the second process wait for the app's decision, pass `"confirm"` to `startChannelSource`. The first field is then a single-use token. A macOS system file or URL open has an empty token and needs no reply.
 
 For a nonempty token, send an effects host request named `native-sdk.app.launchReply`. Its payload is one byte for acceptance (1 or 0), followed by the reason and token, each prefixed by its byte length as a little-endian `u32`. An acceptance has an empty reason. A rejection can include up to 1024 bytes of UTF-8 text. Reply promptly while the secondary process is waiting. [Single-instance launches and exit codes](/docs/app-zon#application-confirmation)
 

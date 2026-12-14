@@ -994,7 +994,7 @@ test("replay admission refuses every truncated packet and invalid flags", () => 
   const bytes = replayRequest(1);
   for (let n = 0; n < bytes.length; n++) assert.throws(() => native_effect_policy(bytes.subarray(0,n)));
   for (let at = 240; at < 247; at++) { bytes[at] = 2; assert.throws(() => native_effect_policy(bytes)); bytes[at] = at >= 245 ? 1 : 0; }
-  for (let at = 247; at < 256; at++) if (at !== 248) { bytes[at] = 1; assert.throws(() => native_effect_policy(bytes)); bytes[at] = 0; }
+  for (let at = 247; at < 252; at++) if (at !== 248) { bytes[at] = 1; assert.throws(() => native_effect_policy(bytes)); bytes[at] = 0; }
 });
 test("replay decisions retain external truth and reject hostile scalar words", () => {
   for (let kind = 1; kind <= 20; kind++) {

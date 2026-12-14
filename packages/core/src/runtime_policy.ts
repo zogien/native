@@ -2995,7 +2995,7 @@ function sessionReplayPolicy(request: Uint8Array): Uint8Array {
     throw new Error("invalid replay admission request");
   for (let at = 240; at < 247; at++) if (request[at]! > 1) throw new Error("invalid replay admission flag");
   if (request[247] !== 0 || request[248] === 0) throw new Error("invalid replay schema facts");
-  for (let at = 249; at < 256; at++) if (request[at] !== 0) throw new Error("invalid replay reserved byte");
+  for (let at = 249; at < 252; at++) if (request[at] !== 0) throw new Error("invalid replay reserved byte");
   const view = new DataView(request.buffer, request.byteOffset, request.byteLength);
   const kind = request[1]!, reason = request[2]!, fileOp = request[3]!, fileEvent = request[4]!, fileOutcome = request[5]!;
   const image = request[6]!, channel = request[7]!, video = request[8]!, pty = request[10]!;
@@ -3021,7 +3021,8 @@ function sessionReplayPolicy(request: Uint8Array): Uint8Array {
   }
   if (kind === 4 && badFile) damage |= 1;
   if (kind === 11 && image === 0 && !imageBlob) damage |= 2;
-  if (kind === 12 && (exceeds(0, 20) || (channel !== 0 && payload))) damage |= 4;
+  const overLaunchLimit = view.getUint32(28, true) !== 0 || view.getUint32(24, true) > view.getUint32(252, true);
+  if (kind === 12 && ((exceeds(0, 20) && overLaunchLimit) || (channel !== 0 && payload))) damage |= 4;
   if (kind === 12 && (reason === 3 ? channel !== 2 : reason !== 0)) damage |= 8;
   let badImage = image !== 0 ? nonzero(5) || nonzero(6) : !nonzero(5) || !nonzero(6) || exceeds(5, 21) || exceeds(6, 21);
   if (image === 0 && !badImage) {

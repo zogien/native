@@ -162,6 +162,10 @@ async function checkRoutes(origin) {
     assert.equal(md.headers.get("link"), `<${canonical}>; rel="canonical"`);
     const markdown = await md.text();
     assertCleanMarkdown(page.source, markdown, `${page.path}.md`);
+    if (page.path === "/docs/app-zon") {
+      const info = markdown.split("### Launcher information")[1]?.split("### ")[0] ?? "";
+      assert.match(info, /NSL3[^.]*deadline[^.]*information prefix/i, "Document the NSL3 deadline and optional launcher information");
+    }
     // Keep generated attribute descriptions and both language samples visible to agents.
     if (page.source.includes("<AttrTable")) assert.ok(markdown.includes("Attribute") && markdown.includes("Description"), `${page.path}: attributes`);
     if (page.source.includes("<CodeToggle>")) assert.ok(markdown.includes("```ts") && markdown.includes("```zig"), `${page.path}: both language samples`);

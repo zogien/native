@@ -326,7 +326,7 @@ case "launch":
   return [{ ...model, lastLaunch: msg.bytes.slice() }, Cmd.showWindow("main")];
 ```
 
-A launch is at most 4096 bytes. The runtime waits about 5 seconds (polled every 25 milliseconds). Each poll tries the current listener first, including the first poll at or after the deadline. On macOS, any instance can open this source to receive system file and URL opens, including when `single_instance` is disabled or the app falls back to standalone. System opens have an empty working directory even on cold start. On Windows and Linux, a process without ownership gets a failed `started` event with `SingleInstanceNotOwned`. Other hosts report `UnsupportedChannelSource`. On Windows, the later launch also grants the owner permission to take the foreground, so `Cmd.showWindow` can bring its window to the front.
+A process handoff can carry a 256 KiB record. The launcher and owner share a 10-second deadline. While the core is opening the source or its queue is full, the owner retries every 25 milliseconds. It stops admitting records 250 milliseconds before the deadline, or 2 seconds before it when the source requests confirmation. For an older frame without a deadline, admission also ends 5 seconds after the connection was accepted. During upgrades, handoffs involving an older process retain its 4096-byte limit. On macOS, any instance can open this source to receive system file and URL opens, including when `single_instance` is disabled or the app falls back to standalone. System opens have an empty working directory even on cold start. On Windows and Linux, a process without ownership gets a failed `started` event with `SingleInstanceNotOwned`. Other hosts report `UnsupportedChannelSource`. On Windows, the later launch also grants the owner permission to take the foreground, so `Cmd.showWindow` can bring its window to the front.
 
 ### Launcher information
 
@@ -345,11 +345,11 @@ Pass `true` as the second argument when the source uses confirmation. The helper
 
 In the channel record, an optional confirmation token comes first. When information is present, byte `0xfe`, the version, NUL, the executable path and NUL precede the usual working directory and arguments. An older launcher or a macOS system open supplies the usual record without that prefix. A new launcher retries an older owner's supported format after the owner rejects the newer format before delivery.
 
-The same 4096-byte limit applies. The SDK omits the entire information prefix when it cannot resolve the executable path or when the prefix would displace the working directory, arguments, deadline or confirmation token. Missing information takes zero bytes. TypeScript then returns empty `version` and `executablePath` fields, and Zig returns `info == null`.
+The information prefix shares the record limit with the arguments. The SDK omits the entire information prefix when it cannot resolve the executable path or when the prefix would displace the working directory, arguments or confirmation token. When falling back to NSL3 with an older owner, the deadline field also takes space in the 4096-byte frame and can displace the information prefix. Missing information takes zero bytes. TypeScript then returns empty `version` and `executablePath` fields, and Zig returns `info == null`.
 
 ### Application confirmation
 
-Pass `utf8Bytes("confirm")` as the source payload to have the later process wait for an application decision. The first field of each record is then a single-use token of 16 lowercase hexadecimal bytes, followed by NUL and the usual working directory and arguments. The 4096-byte limit includes the prefix. A macOS system open has an empty token and an empty working directory, so its paths or URLs follow two NUL bytes.
+Pass `utf8Bytes("confirm")` as the source payload to have the later process wait for an application decision. The first field of each record is then a single-use token of 16 lowercase hexadecimal bytes, followed by NUL and the usual working directory and arguments. The 256 KiB limit includes this prefix. A macOS system open has an empty token and an empty working directory, so its paths or URLs follow two NUL bytes.
 
 ```ts
 Cmd.channelOpenSource(1, "native-sdk.app.launches", utf8Bytes("confirm"), { event: "launch", started: "launch_source" })
@@ -378,9 +378,9 @@ A later launch's exit code reports what happened, and a failure also prints the 
   <tbody>
     <tr><td><code>0</code></td><td>The owner queued the launch in default mode, or the application explicitly accepted it in confirmation mode.</td></tr>
     <tr><td><code>3</code></td><td>The owner did not reply within 10 seconds.</td></tr>
-    <tr><td><code>4</code></td><td>The owner is running, but its core did not open <code>native-sdk.app.launches</code> in time.</td></tr>
-    <tr><td><code>5</code></td><td>The owner's launch queue was full.</td></tr>
-    <tr><td><code>6</code></td><td>The launch record exceeds 4096 bytes, including any confirmation prefix.</td></tr>
+    <tr><td><code>4</code></td><td>The owner is running, but its core did not open <code>native-sdk.app.launches</code> by the launcher's deadline.</td></tr>
+    <tr><td><code>5</code></td><td>The owner's launch queue was still full at the deadline.</td></tr>
+    <tr><td><code>6</code></td><td>The launch record exceeds 256 KiB (4096 bytes with an older peer), including any confirmation prefix.</td></tr>
     <tr><td><code>7</code></td><td>The owner could not be reached, or its endpoint is not owned by this user in this session.</td></tr>
     <tr><td><code>8</code></td><td>The application rejected the launch. Its reason is printed to stderr.</td></tr>
     <tr><td><code>9</code></td><td>The running instance was shutting down and ownership stayed unavailable for 10 seconds.</td></tr>

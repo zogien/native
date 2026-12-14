@@ -530,6 +530,12 @@ test "compiled replay admission preserves every damage predicate, provenance and
     defer std.testing.allocator.free(saved);
     const Record = native_sdk.runtime.EffectResultRecord;
     const words = [_]u64{ 0, 1, 255, 256, 4096, 4097, 65536, 65537, 262144, 262145, 8388608, 8388609, 16777216, 16777217, 0xffffffff, 0x100000000, 9007199254740991, 9007199254740992, 9007199254740993, std.math.maxInt(u64) };
+    const launches = "x" ** (256 * 1024 + 1);
+    for ([_]usize{ 4097, 100 * 1024, launches.len - 1, launches.len }) |n| {
+        const launch: Record = .{ .kind = .channel, .key = 1, .payload = launches[0..n] };
+        try compareReplay(launch);
+        try std.testing.expectEqual(n > 256 * 1024, native_sdk.runtime.replay_policy.plan(null, launch).damaged(2));
+    }
     for (1..20) |kind| {
         var record: Record = .{ .kind = @enumFromInt(kind), .key = std.math.maxInt(u64) };
         try compareReplay(record);

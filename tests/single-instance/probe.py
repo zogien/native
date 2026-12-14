@@ -218,7 +218,12 @@ def exercise(binary, work, bundle_id):
         sock, = runtime.glob("*.sock")
         assert stat.S_IMODE(sock.stat().st_mode) == 0o600
         assert stat.S_IMODE(runtime.stat().st_mode) == 0o700
-        secondary(binary, cwd, env, "a" * 4097, expect=6)
+        large = ["路径/" + str(i) + "a" * 240 for i in range(400)] + [""]
+        secondary(binary, cwd, env, *large)
+        full_record = os.fsencode(cwd.resolve()) + b"".join(b"\0" + arg.encode() for arg in large)
+        wait_for(lambda: log.read_bytes() == full_record, owner)
+        print(f"large handoff: {len(full_record)} bytes, {len(large)} arguments, exit=0", flush=True)
+        secondary(binary, cwd, env, *(["x" * 1024] * 256), expect=6)
 
     # SIGKILL leaves the socket behind and releases the kernel lock.
     assert owner.returncode == -signal.SIGKILL and sock.exists()
@@ -288,7 +293,7 @@ def exercise(binary, work, bundle_id):
         start = time.monotonic()
         secondary(binary, cwd, silent_env, expect=4)
         elapsed = time.monotonic() - start
-        assert 4.8 <= elapsed < 10, f"unexpected hold time {elapsed}"
+        assert 9.7 <= elapsed < 12, f"unexpected hold time {elapsed}"
         print(f"unopened source returned exit 4 after {elapsed:.2f}s", flush=True)
 
 
@@ -344,6 +349,96 @@ def exercise_launcher_info(owner_binary, caller_binary, work):
                 assert re.fullmatch(b"[0-9a-f]{16}", token)
             assert data == expected, data
             print(f"{key}: exit=0, record={data!r}", flush=True)
+
+
+def exercise_packaged(binary, work):
+    app = binary.parents[2]
+    bundle = work / "LaunchProbe.app"
+    subprocess.run([REPO / "zig-out/bin/native", "package", "--target", "macos",
+                    "--binary", binary, "--output", bundle, "--signing", "adhoc"], cwd=app, check=True)
+    executable = bundle / "Contents/MacOS" / binary.name
+    log = work / "packaged.bin"
+    env = dict(os.environ, NATIVE_SDK_DATA_DIR=str(work / "packaged-profile"), LAUNCH_CONFIRM_INFO_LOG=str(log))
+    args = ["路径/" + "x" * 240 + str(i) for i in range(400)] + [""]
+    with primary(executable, work, env) as owner:
+        wait_for(log.exists, owner)
+        secondary(executable, work, env, *args)
+        token, body = log.read_bytes().split(b"\0", 1)
+        version = json.loads((app / "app.json").read_text())["version"]
+        expected = b"\xfe" + b"\0".join([version.encode(), os.fsencode(executable), os.fsencode(work.resolve()), *(a.encode() for a in args)])
+        assert re.fullmatch(b"[0-9a-f]{16}", token) and body == expected
+        print(f"packaged confirm,info: {len(body) + 17} bytes verified, exit=0", flush=True)
+
+
+def build_legacy_probe(work):
+    # CI's checkout is shallow. Build the pinned fixture in a separate tree
+    # so building the old SDK cannot replace the CLI or caches under test.
+    revision = "c9c0161779491bc6fbe36076bafd947ff8979ec7"
+    repo = work / "legacy-sdk"
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    upstream = subprocess.check_output(["git", "remote", "get-url", "origin"], cwd=REPO, text=True).strip()
+    subprocess.run(["git", "fetch", "-q", "--depth=1", upstream, revision], cwd=repo, check=True)
+    subprocess.run(["git", "checkout", "-q", "--detach", revision], cwd=repo, check=True)
+    subprocess.run(["npm", "ci", "--prefix", "packages/core"], cwd=repo, check=True)
+    subprocess.run(["zig", "build", "cli"], cwd=repo, check=True)
+    app = work / "legacy"
+    app.mkdir()
+    binary, _ = build_probe(app, repo=repo)
+    return binary
+
+
+def exercise_legacy(current, legacy, work):
+    for owner_bin, caller in ((legacy, current), (current, legacy)):
+        log = work / ("legacy-owner" if owner_bin == legacy else "new-owner")
+        env = dict(os.environ, NATIVE_SDK_DATA_DIR=str(work / "interop-profile"), LAUNCH_CONFIRM_LOG=str(log))
+        with primary(owner_bin, work, env) as owner:
+            wait_for(log.exists, owner)
+            secondary(caller, work, env, "interop", "")
+            token, cwd, arg, empty = log.read_bytes().split(b"\0")
+            assert re.fullmatch(b"[0-9a-f]{16}", token) and (cwd, arg, empty) == (os.fsencode(work.resolve()), b"interop", b"")
+            before = log.read_bytes()
+            secondary(caller, work, env, "x" * 4097, expect=6)
+            assert log.read_bytes() == before
+            print(f"{log.name}: confirmed one small launch, oversized exit=6", flush=True)
+
+
+def exercise_activation_tokens(owner_binary, launcher, work):
+    # The secondary must load GTK, whose constructor removes both variables
+    # before main. Observe the token on the other side of the real transport.
+    assert "libgtk-4.so" in subprocess.check_output(["ldd", launcher], text=True)
+    log, token = work / "gtk-ready", work / "gtk-token"
+    env = dict(os.environ, LAUNCH_PROBE_LOG=str(log), LAUNCH_RECEIPT=str(work / "gtk-record"),
+               LAUNCH_ACTIVATION_LOG=str(token), NATIVE_SDK_DATA_DIR=str(work / "gtk-profile"))
+    with primary(owner_binary, work, env) as owner:
+        wait_for(log.exists, owner)
+        for xdg, startup, arg, expected in (
+            ("xdg-small", "fallback", "small", b"xdg-small"),
+            ("xdg-large", "fallback", "x" * 8000, b"xdg-large"),
+            ("", "startup-only", "fallback", b"startup-only"),
+        ):
+            secondary(launcher, work, dict(env, XDG_ACTIVATION_TOKEN=xdg, DESKTOP_STARTUP_ID=startup), arg)
+            actual = token.read_bytes()
+            assert actual == expected, (actual, expected)
+            print(f"GTK handoff: owner took {actual!r}, argument size {len(arg)}", flush=True)
+
+
+def exercise_admission_deadlines(owner_binary, launcher, legacy, work):
+    for index, (caller, delay, expected) in enumerate((
+        (launcher, 7000, 0), (launcher, 9900, 4), (legacy, 9900, 4),
+    )):
+        if caller is None:
+            continue
+        log, receipt = work / f"attach-{index}", work / f"receipt-{index}"
+        env = dict(os.environ, LAUNCH_PROBE_LOG=str(log), LAUNCH_RECEIPT=str(receipt),
+                   LAUNCH_ATTACH_DELAY_MS=str(delay), NATIVE_SDK_DATA_DIR=str(work / "attach-profile"))
+        with primary(owner_binary, work, env) as owner:
+            wait_for(log.exists, owner)
+            secondary(caller, work, env, "admission", expect=expected)
+            wait_for(lambda: log.read_bytes() == b"settled", owner)
+            assert receipt.exists() == (expected == 0)
+            if receipt.exists():
+                assert receipt.read_bytes().endswith(b"\0admission")
+            print(f"attach at {delay} ms: exit={expected}, delivered={receipt.exists()}", flush=True)
 
 
 def exercise_closing(binary, work, delay=3000, expected=None):
@@ -425,18 +520,28 @@ def exercise_confirm(binary, work):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--launch-info-only", action="store_true", help="run the cross-platform launcher info cases")
+    parser.add_argument("--legacy-binary", type=Path, help="also drive a probe built from c9c01617")
     options = parser.parse_args()
     subprocess.run(["zig", "build", "cli", "test-single-instance"], cwd=REPO, check=True)
     with tempfile.TemporaryDirectory(prefix="nsl-", dir=None if os.name == "nt" else "/tmp") as temp:
         work = Path(temp).resolve()
         binary, bundle_id = build_probe(work)
+        legacy = options.legacy_binary
+        if legacy is None and sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true":
+            legacy = build_legacy_probe(work)
+        if legacy:
+            exercise_legacy(binary, legacy.resolve(), work)
         slow, _ = build_probe(work, slow=True)
         exercise_launcher_info(binary, slow, work)
         if options.launch_info_only or os.name == "nt":
             return
+        exercise_admission_deadlines(slow, binary, legacy.resolve() if legacy else None, work)
+        if sys.platform == "linux":
+            exercise_activation_tokens(slow, binary, work)
         exercise_confirm(binary, work)
         exercise_fast_close(binary, work)
         if sys.platform == "darwin":
+            exercise_packaged(binary, work)
             exercise_exfat(binary, work)
         exercise_lock_files(binary, work)
         exercise(binary, work, bundle_id)
