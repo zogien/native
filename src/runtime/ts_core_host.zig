@@ -1903,10 +1903,14 @@ pub fn TsCoreHostWithRuntimeModel(comptime core: type, comptime compiled_model: 
         /// effect discipline's REPLACE: the in-flight predecessor is
         /// dropped (marked, its engine call cancelled, its terminal
         /// swallowed — no message) and the new op takes a fresh entry.
-        /// A full table is a panic like the request table's — it
-        /// mirrors the engine's slot count, which cannot hold more in
-        /// flight either (a dropped entry holds its slot only until
-        /// its `.cancelled` terminal drains).
+        /// A full table refuses the newcomer through its own err arm
+        /// with "rejected", exactly as the engine answers its own full
+        /// slot table: an app that issues a burst of ops gets one
+        /// ordinary refusal per op past the bound, never a dead
+        /// process. A keyed replacement drops (cancels) its predecessor
+        /// before asking for a slot, and the dropped entry holds its
+        /// slot until its `.cancelled` terminal drains, so at capacity
+        /// the replacement is refused after its predecessor is gone.
         fn allocEffectEntry(fx: *Fx, head: RoutedHead) ?u64 {
             return allocEffectEntryWithFileResult(fx, head, null);
         }
@@ -1925,18 +1929,15 @@ pub fn TsCoreHostWithRuntimeModel(comptime core: type, comptime compiled_model: 
                 };
             };
             if (!plan.admitted) {
-                if (file_op) |operation| stageFileRejected(fx, head, operation) else fx.stageLoopMsg(msgFromTagStaticBytes(plan.err_tag, "rejected"));
+                stageEffectRejected(fx, head, file_op, plan.err_tag);
                 return null;
             }
             // A dropped predecessor remains occupied until its terminal drains.
             // Preserve the reference order even when no free slot is available.
             if (plan.drop) |existing| dropEffectEntry(fx, existing);
             const index = plan.slot orelse {
-                if (file_op) |operation| {
-                    stageFileRejected(fx, head, operation);
-                    return null;
-                }
-                @panic("ts core host: more than 16 named engine ops in flight - the op table mirrors the engine's max_effects slots");
+                stageEffectRejected(fx, head, file_op, plan.err_tag);
+                return null;
             };
             const entry = &effects_table[index];
             entry.used = true;
@@ -1947,6 +1948,14 @@ pub fn TsCoreHostWithRuntimeModel(comptime core: type, comptime compiled_model: 
             entry.ok_tag = plan.ok_tag;
             entry.err_tag = plan.err_tag;
             return index;
+        }
+
+        /// One refusal for a named op the bridge did not admit, whether a
+        /// key collision blocked it or no table entry was free: complete
+        /// file terminals keep their full rejected record, routed ops their
+        /// err arm with "rejected".
+        fn stageEffectRejected(fx: *Fx, head: RoutedHead, file_op: ?runtime_effects.EffectFileOp, err_tag: u8) void {
+            if (file_op) |operation| stageFileRejected(fx, head, operation) else fx.stageLoopMsg(msgFromTagStaticBytes(err_tag, "rejected"));
         }
 
         /// The silent drop shared by replace and wire cancel: the entry
@@ -4200,8 +4209,9 @@ pub fn TsCoreHostWithRuntimeModel(comptime core: type, comptime compiled_model: 
         }
 
         /// Streaming services are one admission, not a channel-open/request
-        /// batch. A duplicate route key or an already-open channel rejects
-        /// before either table changes; otherwise the ordinary channel and
+        /// batch. A duplicate route key, a full request table, or an
+        /// already-open channel rejects before either table changes;
+        /// otherwise the ordinary channel and
         /// request issuers retain their journal/replay behavior. An engine-side
         /// channel refusal is followed by the service err arm's matching
         /// rejection without starting the service transport.
@@ -4222,11 +4232,12 @@ pub fn TsCoreHostWithRuntimeModel(comptime core: type, comptime compiled_model: 
                 const plan = compiledRequestPlan(3, .host, key, reservedWireKeyOccupied(key), true, ok_tag, err_tag, false, false, 0, occupied);
                 switch (plan[3]) {
                     0 => {},
-                    1 => {
+                    // A duplicate key and a full request table refuse the
+                    // same way, before any channel opens.
+                    1, 2 => {
                         stageRequestRejected(fx, err_tag);
                         return;
                     },
-                    2 => @panic("ts core host: more than 16 host requests in flight - the request table mirrors the engine's max_effects slots"),
                     3 => {
                         const value = channel_key orelse @panic("ts core host: compiled service refusal names an invalid channel");
                         fx.stageLoopMsg(msgFromTagChannel(event_tag, .{ .key = value, .kind = .rejected }));
@@ -4240,10 +4251,11 @@ pub fn TsCoreHostWithRuntimeModel(comptime core: type, comptime compiled_model: 
                     stageRequestRejected(fx, err_tag);
                     return;
                 }
-                // Fail the existing request-table bound before opening a channel;
+                // Refuse at the request-table bound before opening a channel;
                 // an admission failure must not leave an orphaned stream.
                 if (freeRequestIndex() == null) {
-                    @panic("ts core host: more than 16 host requests in flight - the request table mirrors the engine's max_effects slots");
+                    stageRequestRejected(fx, err_tag);
+                    return;
                 }
 
                 const channel_key = exactEngineKey(channel_value);
