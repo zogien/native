@@ -340,6 +340,9 @@ const mini_core = struct {
         write_save_chunk, // 103: write_file_chunk "save" -> wrote/failed
         close_save_sink, // 104: write_file_close "save" -> wrote/failed
         dock_on, // 105: dock_presence true
+        fill_files, // 106: seventeen unkeyed write_file ops exceed the named-op table
+        fill_requests, // 107: sixteen unkeyed requests fill the host request table
+        watch_stream, // 108: a streaming service request "watch" on channel 41
     };
 
     const stream_fill_keys = [_][]const u8{
@@ -689,6 +692,23 @@ const mini_core = struct {
             .hide_win => return .{ .model = model, .cmd = cmdWindowHide("player") },
             .dock_off => return .{ .model = model, .cmd = cmdDockPresence(false) },
             .dock_on => return .{ .model = model, .cmd = cmdDockPresence(true) },
+            .fill_files => {
+                const one = cmdWriteFile("", 12, 8, "burst.bin", "x");
+                const out = rt.frameAlloc(u8, one.len * 17);
+                for (0..17) |index| @memcpy(out[index * one.len ..][0..one.len], one);
+                return .{ .model = model, .cmd = out };
+            },
+            .fill_requests => {
+                const one = cmdRequest("fill.read", "", 7, 8, "");
+                const out = rt.frameAlloc(u8, one.len * 16);
+                for (0..16) |index| @memcpy(out[index * one.len ..][0..one.len], one);
+                return .{ .model = model, .cmd = out };
+            },
+            .watch_stream => {
+                var channel_bytes: [8]u8 = undefined;
+                std.mem.writeInt(u64, &channel_bytes, @bitCast(@as(f64, 41)), .little);
+                return .{ .model = model, .cmd = cmdServiceStreamRequest(41, 47, 4, "svc.watch", "watch", 7, 8, &channel_bytes) };
+            },
             .quit_app => return .{ .model = model, .cmd = cmdQuitApp() },
             .open_chan => return .{ .model = model, .cmd = cmdChannelOpen(41, 47) },
             .close_chan => return .{ .model = model, .cmd = cmdChannelClose(41) },
@@ -956,6 +976,25 @@ const mini_core = struct {
         out[off + 2] = 0; // raw byte request, not a generated typed service call
         std.mem.writeInt(u32, out[off + 3 ..][0..4], @intCast(payload.len), .little);
         @memcpy(out[off + 7 ..][0..payload.len], payload);
+        return out;
+    }
+
+    fn cmdServiceStreamRequest(channel_key: f64, event_tag: u8, max_pending: u8, name: []const u8, key: []const u8, ok_tag: u8, err_tag: u8, payload: []const u8) []const u8 {
+        const out = rt.frameAlloc(u8, 1 + 8 + 2 + 1 + name.len + 1 + key.len + 2 + 4 + payload.len);
+        out[0] = 0x28;
+        std.mem.writeInt(u64, out[1..9], @bitCast(channel_key), .little);
+        out[9] = event_tag;
+        out[10] = max_pending;
+        out[11] = @intCast(name.len);
+        @memcpy(out[12..][0..name.len], name);
+        var off: usize = 12 + name.len;
+        out[off] = @intCast(key.len);
+        @memcpy(out[off + 1 ..][0..key.len], key);
+        off += 1 + key.len;
+        out[off] = ok_tag;
+        out[off + 1] = err_tag;
+        std.mem.writeInt(u32, out[off + 2 ..][0..4], @intCast(payload.len), .little);
+        @memcpy(out[off + 6 ..][0..payload.len], payload);
         return out;
     }
 
@@ -2231,6 +2270,60 @@ test "a seventeenth live stream is rejected instead of panicking" {
     try std.testing.expectEqual(@as(usize, 16), fx.pendingFetchCount());
     try std.testing.expectEqual(@as(i64, 1), Host.model().errs);
     try std.testing.expectEqualStrings("rejected", Host.model().last_err);
+}
+
+test "a seventeenth named engine op is rejected through its err arm instead of panicking" {
+    const fx = freshChannel();
+    defer fx.deinit();
+    Host.init(fx);
+    try fx.feedHostResult(boot_request_key, true, "ready");
+    Host.drain(fx);
+
+    // One update issues seventeen unkeyed writes: sixteen fill the named-op
+    // table (and the engine's shared slots), the seventeenth is refused.
+    Host.dispatch(fx, .fill_files);
+    Host.drain(fx);
+    try std.testing.expectEqual(@as(usize, 16), fx.pendingFileCount());
+    try std.testing.expectEqual(@as(i64, 1), Host.model().errs);
+    try std.testing.expectEqualStrings("rejected", Host.model().last_err);
+
+    // Every family sharing the table refuses the same way while it is full.
+    Host.dispatch(fx, .get);
+    Host.dispatch(fx, .paste);
+    Host.dispatch(fx, .load_file);
+    Host.drain(fx);
+    try std.testing.expectEqual(@as(i64, 4), Host.model().errs);
+    try std.testing.expectEqual(@as(usize, 0), fx.pendingFetchCount());
+    try std.testing.expectEqual(@as(usize, 16), fx.pendingFileCount());
+
+    // The app keeps running: a completed write frees its entry for the next op.
+    try fx.feedFileResult(load_effect_key, .ok, "");
+    Host.drain(fx);
+    try std.testing.expect(Host.model().saved);
+    Host.dispatch(fx, .save_file);
+    Host.drain(fx);
+    try std.testing.expectEqual(@as(usize, 16), fx.pendingFileCount());
+    try std.testing.expectEqual(@as(i64, 4), Host.model().errs);
+}
+
+test "a streaming service request past the host request table is rejected before its channel opens" {
+    const fx = freshChannel();
+    defer fx.deinit();
+    Host.init(fx);
+    try fx.feedHostResult(boot_request_key, true, "ready");
+    Host.drain(fx);
+
+    Host.dispatch(fx, .fill_requests);
+    Host.drain(fx);
+    try std.testing.expectEqual(@as(usize, 16), fx.pendingHostCount());
+    try std.testing.expectEqual(@as(i64, 0), Host.model().errs);
+
+    Host.dispatch(fx, .watch_stream);
+    Host.drain(fx);
+    try std.testing.expectEqual(@as(i64, 1), Host.model().errs);
+    try std.testing.expectEqualStrings("rejected", Host.model().last_err);
+    try std.testing.expectEqual(@as(usize, 16), fx.pendingHostCount());
+    try std.testing.expect(fx.channelHandle(41) == null);
 }
 
 // ------------------------------------------------------ spawn streams
@@ -3751,6 +3844,25 @@ test "named effect admission consumes native file stream occupancy and keeps can
     try std.testing.expectEqual(@as(usize, 1), effect_policy_probe_core.calls[0]);
 }
 
+test "a compiled named-effect admission without a free slot rejects through the policy's err route" {
+    const Probe = ts_core_host.TsCoreHost(effect_policy_probe_core);
+    const fx = freshChannel();
+    defer fx.deinit();
+    effect_policy_probe_core.lookup_enabled = true;
+    effect_policy_probe_core.calls = @splat(0);
+    Probe.init(fx);
+    try fx.feedHostResult(boot_request_key, true, "ready");
+    Probe.drain(fx);
+
+    // The policy admits the seventeenth write but names no free slot.
+    Probe.dispatch(fx, .fill_files);
+    Probe.drain(fx);
+    try std.testing.expectEqual(@as(usize, 16), fx.pendingFileCount());
+    // The policy redirects the refusal's error route to loaded.
+    try std.testing.expectEqualStrings("rejected", Probe.model().status);
+    try std.testing.expectEqual(@as(usize, 17), effect_policy_probe_core.calls[0]);
+}
+
 const stream_policy_probe_core = struct {
     pub const rt = mini_core.rt;
     pub const Model = mini_core.Model;
@@ -4688,6 +4800,7 @@ const request_policy_probe_core = struct {
     var retire = true;
     var cancel = true;
     var credential_suffix = false;
+    var redirect_first_host_slot = true;
     var calls: [17]usize = @splat(0);
     pub fn initialModel() *const Model {
         model = .{};
@@ -4717,7 +4830,7 @@ const request_policy_probe_core = struct {
         @memset(rt.frameAlloc(u8, 23), 173);
         const size = referenceCoordinationPolicy(request, output);
         if (request[0] == 11 and request[1] == 0) {
-            if (!admit) output[0] = 255 else if (request[2] == 0 and output[0] == 0) output[0] = 15;
+            if (!admit) output[0] = 255 else if (redirect_first_host_slot and request[2] == 0 and output[0] == 0) output[0] = 15;
         } else if (request[0] == 11 and request[1] == 2) {
             if (route_error) output[2] = 2;
             output[4] = @intFromBool(retire);
@@ -4746,6 +4859,7 @@ fn freshRequestProbe(fx: *RequestProbe.Fx) void {
     request_policy_probe_core.retire = true;
     request_policy_probe_core.cancel = true;
     request_policy_probe_core.credential_suffix = false;
+    request_policy_probe_core.redirect_first_host_slot = true;
     request_policy_probe_core.calls = @splat(0);
     fx.* = RequestProbe.Fx.init(std.testing.allocator);
     fx.executor = .fake;
@@ -4813,6 +4927,28 @@ test "request host consumes compiled credential offsets without retaining borrow
     try std.testing.expectEqualStrings("rejected", RequestProbe.model().error_bytes);
     try std.testing.expectEqual(@as(usize, 0), fx.pendingHostCount());
     try std.testing.expect(request_policy_probe_core.calls[13] == 2);
+}
+
+test "a compiled streaming service admission past the request table rejects before its channel opens" {
+    var fx: RequestProbe.Fx = undefined;
+    freshRequestProbe(&fx);
+    defer fx.deinit();
+    // Fill the host pool in slot order; the probe's slot-15 redirect would
+    // otherwise aim every unkeyed request at one owner.
+    request_policy_probe_core.redirect_first_host_slot = false;
+    const one = mini_core.cmdRequest("fill.read", "", 1, 2, "");
+    const fill = mini_core.rt.frameAlloc(u8, one.len * 16);
+    for (0..16) |index| @memcpy(fill[index * one.len ..][0..one.len], one);
+    RequestProbe.dispatch(&fx, .{ .commands = fill });
+    try std.testing.expectEqual(@as(usize, 16), fx.pendingHostCount());
+
+    var channel_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &channel_bytes, @bitCast(@as(f64, 41)), .little);
+    RequestProbe.dispatch(&fx, .{ .commands = mini_core.cmdServiceStreamRequest(41, 3, 4, "svc.watch", "watch", 1, 2, &channel_bytes) });
+    RequestProbe.drain(&fx);
+    try std.testing.expectEqualStrings("rejected", RequestProbe.model().error_bytes);
+    try std.testing.expectEqual(@as(usize, 16), fx.pendingHostCount());
+    try std.testing.expect(fx.channelHandle(41) == null);
 }
 
 test "request host consumes compiled database admission complete routing and retirement" {
