@@ -284,6 +284,47 @@ pub fn takeActivationToken() ?ActivationToken {
     return pending;
 }
 
+/// How long after receipt a forwarded token may still raise a window.
+/// The compositor ends a launch's startup sequence on its own a while
+/// after the launcher made the token (mutter: about 15 s, measured on
+/// GNOME 46), and an ended token raises nothing. The launcher's own
+/// budget bounds the useful window too.
+pub const activation_token_max_age_ms: u64 = notify_timeout_ms;
+
+/// Takes the pending token if it is at most `activation_token_max_age_ms`
+/// old at `now_ms` (the runtime monotonic clock). An older token is
+/// consumed and released, so a later present never revives it.
+pub fn takeFreshActivationToken(now_ms: u64) ?ActivationToken {
+    const token = takeActivationToken() orelse return null;
+    if (now_ms -| token.received_ms > activation_token_max_age_ms) {
+        token.deinit();
+        return null;
+    }
+    return token;
+}
+
+/// The GTK host's source of the pending token, called on the GTK thread
+/// right before a window is presented; the owner mutex makes the take
+/// safe against the IPC listener storing a newer token. Copies a fresh
+/// token into `out` with a terminating NUL and returns its length, or
+/// returns 0 when there is none. Taking consumes the token either way:
+/// one launch raises one window once.
+pub fn takeHostActivationToken(out: [*]u8, capacity: usize) callconv(.c) usize {
+    return copyFreshActivationToken(out[0..capacity], clock.monotonicMs());
+}
+
+fn copyFreshActivationToken(out: []u8, now_ms: u64) usize {
+    const token = takeFreshActivationToken(now_ms) orelse return 0;
+    defer token.deinit();
+    // A token the buffer cannot hold whole, or one with an embedded NUL,
+    // is no token a compositor issued; drop it rather than truncate.
+    if (token.bytes.len == 0 or token.bytes.len >= out.len) return 0;
+    if (std.mem.indexOfScalar(u8, token.bytes, 0) != null) return 0;
+    @memcpy(out[0..token.bytes.len], token.bytes);
+    out[token.bytes.len] = 0;
+    return token.bytes.len;
+}
+
 /// The primary's answer to one launch, as it crosses the endpoint.
 const Reply = enum(u8) {
     accepted = 0,
@@ -2739,6 +2780,73 @@ test "NSL4 keeps only the latest received activation token for one host take" {
         try testing.expectEqualStrings("/cwd", fx.takeMsg().?.event.bytes);
     }
     try testing.expect(takeActivationToken() == null);
+}
+
+fn storeTestActivationToken(bytes: []const u8, received_ms: u64) !void {
+    owner.lock();
+    defer owner.unlock();
+    if (owner.activation_token) |previous| previous.deinit();
+    owner.activation_token = .{ .bytes = try std.heap.page_allocator.dupe(u8, bytes), .received_ms = received_ms };
+}
+
+test "the host takes an activation token once, and only while it is fresh" {
+    const saved = owner;
+    defer owner = saved;
+    owner = .{};
+    defer if (owner.activation_token) |token| token.deinit();
+    var out: [64]u8 = undefined;
+    const received: u64 = 1_000_000;
+
+    // At exactly the age limit the token is still usable, once.
+    try storeTestActivationToken("uuid_TIME0", received);
+    try testing.expectEqual(@as(usize, 10), copyFreshActivationToken(&out, received + activation_token_max_age_ms));
+    try testing.expectEqualStrings("uuid_TIME0", std.mem.sliceTo(&out, 0));
+    try testing.expectEqual(@as(usize, 0), copyFreshActivationToken(&out, received + activation_token_max_age_ms));
+
+    // One millisecond older is dropped, and the drop consumes it.
+    try storeTestActivationToken("stale", received);
+    try testing.expectEqual(@as(usize, 0), copyFreshActivationToken(&out, received + activation_token_max_age_ms + 1));
+    try testing.expect(owner.activation_token == null);
+
+    // The newest launch wins over one the host never presented for.
+    try storeTestActivationToken("first", received);
+    try storeTestActivationToken("second", received + 5);
+    try testing.expectEqual(@as(usize, 6), copyFreshActivationToken(&out, received + 6));
+    try testing.expectEqualStrings("second", std.mem.sliceTo(&out, 0));
+
+    // A clock that reads earlier than the receipt (it never should) keeps it usable.
+    try storeTestActivationToken("early", received);
+    try testing.expectEqual(@as(usize, 5), copyFreshActivationToken(&out, received - 1));
+
+    // Nothing to take.
+    try testing.expectEqual(@as(usize, 0), copyFreshActivationToken(&out, received));
+}
+
+test "the host never gets a truncated or NUL-split activation token" {
+    const saved = owner;
+    defer owner = saved;
+    owner = .{};
+    defer if (owner.activation_token) |token| token.deinit();
+    var out: [8]u8 = undefined;
+
+    // Seven bytes plus the terminator fill the buffer exactly.
+    try storeTestActivationToken("1234567", 0);
+    try testing.expectEqual(@as(usize, 7), copyFreshActivationToken(&out, 0));
+    try testing.expectEqualStrings("1234567", std.mem.sliceTo(&out, 0));
+
+    // Eight bytes leave no room for the terminator: dropped, not cut.
+    try storeTestActivationToken("12345678", 0);
+    try testing.expectEqual(@as(usize, 0), copyFreshActivationToken(&out, 0));
+    try testing.expect(owner.activation_token == null);
+
+    try storeTestActivationToken("ab\x00cd", 0);
+    try testing.expectEqual(@as(usize, 0), copyFreshActivationToken(&out, 0));
+    try testing.expect(owner.activation_token == null);
+
+    // The C entry point reads the real clock: a token received just now is fresh.
+    try storeTestActivationToken("now", clock.monotonicMs());
+    try testing.expectEqual(@as(usize, 3), takeHostActivationToken(&out, out.len));
+    try testing.expectEqualStrings("now", std.mem.sliceTo(&out, 0));
 }
 
 test "macOS uses the Darwin user temp directory when TMPDIR is unusable" {

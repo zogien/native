@@ -317,6 +317,21 @@ pub fn build(b: *std.Build) void {
         placement_run.has_side_effects = true;
         b.step("test-linux-window-placement", "Verify the GTK host's window placement: size round trips, settle points, maximized opens (needs an X11 display)").dependOn(&placement_run.step);
 
+        // A later launch's activation token against the same production
+        // host (see src/platform/linux/activation_token_test.c): only
+        // presenting paths take it, and GDK names the window with it and
+        // ends the launch. It needs GTK and an X11 display.
+        const activation_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+        activation_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/activation_token_test.c"), .flags = &.{"-DNATIVE_SDK_ALLOW_WEBKITGTK_STUB"} });
+        activation_mod.linkSystemLibrary("gtk4", .{});
+        activation_mod.linkSystemLibrary("X11", .{});
+        activation_mod.linkSystemLibrary("dl", .{});
+        const activation_test = b.addExecutable(.{ .name = "linux-activation-token-test", .root_module = activation_mod });
+        const activation_run = b.addRunArtifact(activation_test);
+        activation_run.expectExitCode(0);
+        activation_run.has_side_effects = true;
+        b.step("test-linux-activation-token", "Verify the GTK host hands a later launch's activation token only to presenting paths (needs an X11 display)").dependOn(&activation_run.step);
+
         // Opening paths with other apps against the same production host
         // (see src/platform/linux/open_path_test.c): default-app queries,
         // missing paths and unknown app ids, without launching an app or

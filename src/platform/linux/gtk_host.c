@@ -543,6 +543,8 @@ struct native_sdk_gtk_host {
     void *callback_context;
     native_sdk_gtk_bridge_callback_t bridge_callback;
     void *bridge_context;
+    /* Read on the GTK thread only; see native_sdk_apply_activation_token. */
+    native_sdk_gtk_take_activation_token_t take_activation_token;
 
     native_sdk_gtk_window_t windows[NATIVE_SDK_MAX_WINDOWS];
     int window_count;
@@ -4913,6 +4915,35 @@ static void native_sdk_apply_overlay_surface_options(native_sdk_gtk_window_t *wi
     }
 }
 
+/* A later launch handed to this process (manifest single_instance) may
+ * carry the launcher's activation token: the xdg-activation token on
+ * Wayland, the startup-notification id on X11. Handing it to the window
+ * right before a present lets the compositor raise the window for the
+ * launch the user just made. Without it, GNOME on Wayland only shows
+ * "App is ready". An X11 window manager refuses the raise once the user
+ * has worked in another window since their last input to this app. In
+ * both cases the launcher's busy feedback lasts until the compositor
+ * times the launch out. The compositor still decides: mutter raises the
+ * window only for a launch made from user input. Only presenting paths
+ * call this, since a passive show must not activate, and each call
+ * consumes the token whether or not it is used.
+ *
+ * GTK applies the id to a mapped window at once (xdg_activation_v1_activate
+ * on Wayland; the id's user time, _NET_STARTUP_ID and the startup "remove"
+ * on X11) and to an unmapped window when it maps. The present that
+ * follows hands the id to GDK once more and clears it, so it never
+ * outlives this present; the repeat names an ended launch, which mutter
+ * ignores. */
+static void native_sdk_apply_activation_token(native_sdk_gtk_window_t *win) {
+    native_sdk_gtk_host_t *host = win->host;
+    if (!host || !host->take_activation_token) return;
+    uint8_t token[NATIVE_SDK_GTK_ACTIVATION_TOKEN_CAPACITY];
+    const size_t len = host->take_activation_token(token, sizeof(token));
+    if (len == 0 || len >= sizeof(token)) return;
+    token[len] = 0;
+    gtk_window_set_startup_id(win->gtk_window, (const char *)token);
+}
+
 static void native_sdk_show_window_implicit(native_sdk_gtk_window_t *win) {
     if (!win || !win->gtk_window) return;
     if (win->activate_on_show) {
@@ -5631,6 +5662,10 @@ void native_sdk_gtk_set_bridge_callback(native_sdk_gtk_host_t *host, native_sdk_
     host->bridge_context = context;
 }
 
+void native_sdk_gtk_set_activation_token_source(native_sdk_gtk_host_t *host, native_sdk_gtk_take_activation_token_t take) {
+    if (host) host->take_activation_token = take;
+}
+
 void native_sdk_gtk_bridge_respond(native_sdk_gtk_host_t *host, const char *response, size_t response_len) {
     native_sdk_gtk_bridge_respond_window(host, 1, response, response_len);
 }
@@ -6046,6 +6081,7 @@ int native_sdk_gtk_focus_window(native_sdk_gtk_host_t *host, uint64_t window_id)
     if (!win || !win->gtk_window) return 0;
     native_sdk_cancel_deferred_show(win);
     win->policy_hidden = 0;
+    native_sdk_apply_activation_token(win);
     gtk_window_present(win->gtk_window);
     win->shown = 1;
     win->shown_once = 1;
@@ -6059,6 +6095,7 @@ int native_sdk_gtk_show_window(native_sdk_gtk_host_t *host, uint64_t window_id) 
     native_sdk_cancel_deferred_show(win);
     win->policy_hidden = 0;
     if (!win->activate_on_show) gtk_window_unminimize(win->gtk_window);
+    if (win->activate_on_show) native_sdk_apply_activation_token(win);
     native_sdk_show_window_implicit(win);
     native_sdk_emit_window_frame(host, win, 1);
     return 1;

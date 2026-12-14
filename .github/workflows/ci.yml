@@ -585,6 +585,12 @@ jobs:
         run: |
           export GTK_A11Y=none NATIVE_SDK_TEST_REQUIRE_WM=1
           xvfb-run -a --server-args="-screen 0 1280x800x24" sh -c 'openbox --sm-disable & sleep 2; zig build test-linux-window-placement'
+      # A later launch's activation token against the same host (see
+      # src/platform/linux/activation_token_test.c): passive shows leave
+      # it, presents take it once, and GDK names the window with it and
+      # broadcasts the startup "remove".
+      - name: Linux activation token harness
+        run: GTK_A11Y=none GDK_BACKEND=x11 xvfb-run -a zig build test-linux-activation-token
       # Opening paths with other apps against the same host (see
       # src/platform/linux/open_path_test.c): default-app queries, missing
       # paths and unknown app ids, with nothing launched.
