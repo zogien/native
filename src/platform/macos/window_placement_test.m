@@ -84,6 +84,7 @@ static int shutdown_seen;
 
 @interface NativeSdkPlacementTestHost : NativeSdkAppKitHost <NSApplicationDelegate>
 @property(nonatomic, assign) BOOL pointerHeld;
+@property(nonatomic, assign) BOOL usedKnownNormal;
 @end
 
 @interface NativeSdkPlacementTestHost (Cases)
@@ -93,6 +94,11 @@ static int shutdown_seen;
 static NativeSdkPlacementTestHost *host;
 
 @implementation NativeSdkPlacementTestHost
+- (void)emitWindowFrameForWindowId:(uint64_t)windowId open:(BOOL)open knownNormal:(BOOL)knownNormal {
+    self.usedKnownNormal = knownNormal;
+    [super emitWindowFrameForWindowId:windowId open:open knownNormal:knownNormal];
+}
+
 - (void)emitEvent:(native_sdk_appkit_event_t)event {
     if (event.kind == NATIVE_SDK_APPKIT_EVENT_START) {
         [self performSelector:@selector(runCases) withObject:nil afterDelay:0.2];
@@ -765,6 +771,44 @@ static void caseQuitDuringDrag(void) {
 static NSRect startupNormal;
 static BOOL startupVisibleBeforeRun;
 
+static NativeSdkPlacementTestHost *startupHost(int show, uint32_t flags) {
+    // Each main window has its own event stream. Closing the previous
+    // host's last window emitted its shutdown.
+    record_count = 0;
+    shutdown_seen = 0;
+    return [[NativeSdkPlacementTestHost alloc] initWithAppName:@"placement-test" displayName:@"Placement Test" version:@"" aboutDescription:@""
+        hasWebContent:NO webViewInspection:NO dockVisible:YES windowTitle:@"Placement Test" bundleIdentifier:@"dev.native_sdk.placement_test"
+        iconPath:@"" windowLabel:@"main" x:startupNormal.origin.x y:startupNormal.origin.y width:startupNormal.size.width height:startupNormal.size.height
+        restoreFrame:YES initialPlacement:0 restorePolicy:0 resizable:YES titlebarStyle:0 showPolicy:show windowFlags:flags];
+}
+
+static void caseDeferredStartup(void) {
+    host = startupHost(1, 0);
+    int mark = recordMark();
+    [host emitWindowFrame:YES];
+    const frame_record_t *record = lastRecord(1, mark);
+    CHECK(host.usedKnownNormal && record && !record->maximized && NSEqualRects(record->frame, startupNormal),
+        "unchanged deferred startup reports its normal frame without probing zoom");
+    [windowOf(1) zoom:nil];
+    mark = recordMark();
+    [host emitWindowFrame:YES];
+    record = lastRecord(1, mark);
+    CHECK(!host.usedKnownNormal && record && record->maximized, "a zoom before first present uses live state");
+    [windowOf(1) zoom:nil];
+    mark = recordMark();
+    [host showDeferredWindowIfPending:1 reason:"test"];
+    record = lastRecord(1, mark);
+    CHECK(!host.usedKnownNormal && record && !record->maximized, "showing the normal window uses live state");
+    [windowOf(1) close];
+
+    host = startupHost(1, 1u << 6);
+    mark = recordMark();
+    [host emitWindowFrame:YES];
+    record = lastRecord(1, mark);
+    CHECK(!host.usedKnownNormal && record && record->maximized, "deferred zoomed open uses live state");
+    [windowOf(1) close];
+}
+
 @implementation NativeSdkPlacementTestHost (Cases)
 - (void)runCases {
     printf("screens=%lu, app active=%d\n", (unsigned long)NSScreen.screens.count, NSApp.isActive);
@@ -795,10 +839,8 @@ int main(void) {
         [NSApplication sharedApplication];
         normalFrame = fittedFrame(40, 720, 480);
         startupNormal = fittedFrame(20, 640, 400);
-        host = [[NativeSdkPlacementTestHost alloc] initWithAppName:@"placement-test" displayName:@"Placement Test" version:@"" aboutDescription:@""
-            hasWebContent:NO webViewInspection:NO dockVisible:YES windowTitle:@"Placement Test" bundleIdentifier:@"dev.native_sdk.placement_test"
-            iconPath:@"" windowLabel:@"main" x:startupNormal.origin.x y:startupNormal.origin.y width:startupNormal.size.width height:startupNormal.size.height
-            restoreFrame:YES initialPlacement:0 restorePolicy:0 resizable:YES titlebarStyle:0 showPolicy:0 windowFlags:(1u << 6)];
+        caseDeferredStartup();
+        host = startupHost(0, 1u << 6);
         startupVisibleBeforeRun = windowOf(1).isVisible;
         NSApp.delegate = host;
         [host runWithCallback:NULL context:NULL];

@@ -2967,7 +2967,8 @@ test "macos frame events carry the live zoomed state at an unchanged layout" {
     try std.testing.expect(std.mem.indexOf(u8, header, "    int hidden;\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "    int maximized;\n    const char *label;") != null);
     const host_source = @embedFile("appkit_host.m");
-    try std.testing.expect(std.mem.indexOf(u8, host_source, ".maximized = NativeSdkWindowIsZoomed(window) ? 1 : 0,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, host_source, "[self emitWindowFrameForWindowId:windowId open:open knownNormal:NO];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, host_source, ".maximized = !knownNormal && NativeSdkWindowIsZoomed(window) ? 1 : 0,") != null);
 }
 
 test "macos placement cache settles only at settle points and outlives the window" {
@@ -3488,6 +3489,8 @@ test "mac unrestored secondary windows cascade within the active screen" {
 }
 
 test "both mac hosts distinguish restored explicit and default placement" {
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("appkit_host.m"), "[window setFrame:NativeSdkPlaceWindowFrame(window.frame, primaryScreen, &visibleFrame) display:NO]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("cef_host.mm"), "[window setFrame:NativeSdkCenterFrameOnScreen(window.frame, primaryScreen) display:NO]") != null);
     for ([_][]const u8{ @embedFile("appkit_host.m"), @embedFile("cef_host.mm") }) |host_source| {
         try std.testing.expect(std.mem.indexOf(u8, host_source, "const BOOL restoredPlacement = initialPlacement == 0") != null);
         try std.testing.expect(std.mem.indexOf(u8, host_source, "initialPlacement == 2 || (restoredPlacement && restorePolicy == 1)") != null);
@@ -3496,7 +3499,6 @@ test "both mac hosts distinguish restored explicit and default placement" {
         try std.testing.expect(std.mem.indexOf(u8, host_source, "return [NSScreen screens].firstObject ?: [NSScreen mainScreen]") != null);
         try std.testing.expect(std.mem.indexOf(u8, host_source, "[window frameRectForContentRect:restoredContentFrame]") != null);
         try std.testing.expect(std.mem.indexOf(u8, host_source, "[window setFrame:restoredWindowFrame display:NO]") != null);
-        try std.testing.expect(std.mem.indexOf(u8, host_source, "[window setFrame:NativeSdkCenterFrameOnScreen(window.frame, primaryScreen) display:NO]") != null);
         try std.testing.expect(std.mem.indexOf(u8, host_source, "initialPlacement == 2 && restorePolicy == 0 && !makeMain && referenceWindow") != null);
     }
 }
