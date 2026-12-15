@@ -127,7 +127,7 @@ zig build notarize \
 
 ## Chromium apps
 
-Chromium packages include `Chromium Embedded Framework.framework` inside the `.app`. Sign and notarize the final package after CEF has been bundled so the app binary, helper executables, and embedded framework are covered by the same distribution identity.
+The SDK uses the main executable for all Chromium child processes and bundles `Chromium Embedded Framework.framework` in `Contents/Frameworks`. With `--signing identity`, `native package` signs the dylibs in the framework's `Libraries` directory, then the framework, then the app, all with the same distribution identity. Notarize the signed app before distribution.
 
 ```bash
 native cef install --version <pinned-version>
@@ -137,7 +137,7 @@ native package --target macos --signing identity --identity "Developer ID Applic
 
 Use `.web_engine = "chromium"` and `.cef = .{ .dir = "third_party/cef/macos", .auto_install = false }` in `app.zon` for the normal signing path. `-Dweb-engine`, `--web-engine`, `-Dcef-dir`, and `--cef-dir` remain available for temporary overrides.
 
-If Gatekeeper rejects the app, check that the CEF framework is present in `Contents/Frameworks`, that every nested helper is signed, and that the package was rebuilt after any CEF version change.
+If Gatekeeper rejects the app, verify the signatures on the main executable, the CEF framework, and each dylib in its `Libraries` directory. Rebuild the package after changing CEF versions.
 
 ## DMG creation
 
@@ -157,6 +157,8 @@ For identity signing, `native package` adds `com.apple.security.device.camera` w
 
 For Chromium apps signed with a Developer ID, `native package` also adds `com.apple.security.cs.allow-jit` to the outer application. Chromium runs its renderer using the main executable, so V8 needs this entitlement to allocate executable memory under the hardened runtime. This applies even when both capture policies are `deny`. Ad-hoc signing leaves the hardened runtime off for the outer app and skips this entitlement.
 
-To customize entitlements, pass a property-list dictionary with `--entitlements <path>`. For identity signing, the packager uses `plutil` to read the file and writes a temporary XML copy when it needs to add capture or JIT entitlements. It adds only missing keys and preserves explicit values, including `<false/>`. For a system WebView with both capture policies set to `deny`, it passes your file directly to `codesign`, which requires unique dictionary keys.
+To customize entitlements, pass a property-list dictionary with `--entitlements <path>`. For identity signing, the packager reads the file with `plutil` and writes a temporary XML copy if the engine is Chromium or either capture policy is `ask` or `allow`. This happens even when your file already contains every applicable key. The packager adds only missing keys and preserves explicit values, including `<false/>`.
+
+For a system WebView with both capture policies set to `deny`, identity signing passes your file directly to `codesign`, which requires unique dictionary keys.
 
 If you omit the file, the packager generates the applicable entitlements. The repository includes `assets/native-sdk.entitlements` as a starting point for additional permissions.
