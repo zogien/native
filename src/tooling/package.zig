@@ -1356,33 +1356,10 @@ fn artifactReadme(target: PackageTarget) []const u8 {
 // the legacy .icns unless the app has provided its own.
 // ---------------------------------------------------------------------------
 
-/// How `.icons` resolves for packaging: at most one prebuilt container
-/// per platform plus at most one generatable source (first of each wins).
-const IconPlan = struct {
-    composer: ?[]const u8 = null,
-    prebuilt_icns: ?[]const u8 = null,
-    prebuilt_ico: ?[]const u8 = null,
-    source_path: ?[]const u8 = null,
-    source_kind: app_icon_tool.SourceKind = .png,
-};
+const IconPlan = app_icon_tool.IconPlan;
 
 fn resolveIconPlan(metadata: manifest_tool.Metadata) IconPlan {
-    var plan: IconPlan = .{};
-    for (metadata.icons) |path| {
-        if (app_icon_tool.pathHasExtension(path, ".icon")) {
-            if (plan.composer == null) plan.composer = path;
-        } else if (app_icon_tool.pathHasExtension(path, ".icns")) {
-            if (plan.prebuilt_icns == null) plan.prebuilt_icns = path;
-        } else if (app_icon_tool.pathHasExtension(path, ".ico")) {
-            if (plan.prebuilt_ico == null) plan.prebuilt_ico = path;
-        } else if (app_icon_tool.sourceKindForPath(path)) |kind| {
-            if (plan.source_path == null) {
-                plan.source_path = path;
-                plan.source_kind = kind;
-            }
-        }
-    }
-    return plan;
+    return app_icon_tool.resolveIconPlan(metadata.icons);
 }
 
 /// Read and validate the icon source, printing the same teaching

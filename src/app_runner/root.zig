@@ -46,18 +46,80 @@ pub const FilteredTraceSink = struct {
     }
 };
 
+/// Shared desktop defaults. Mutate the returned options to override any
+/// value, including an empty list, an empty icon path or a disabled policy.
+/// The runner never re-applies these defaults after the caller's edits.
+pub fn manifestDefaults() RunOptions {
+    return comptime defaults: {
+        @setEvalBranchQuota(100_000);
+        const security = if (@hasField(@TypeOf(app_manifest), "security")) app_manifest.security else .{};
+        const navigation = if (@hasField(@TypeOf(security), "navigation")) security.navigation else .{};
+        const external = if (@hasField(@TypeOf(navigation), "external_links")) navigation.external_links else .{};
+        const frontend = if (@hasField(@TypeOf(app_manifest), "frontend")) app_manifest.frontend else .{};
+        const display_name = manifestStringField("display_name");
+        var options: RunOptions = .{
+            .bundle_id = app_manifest.id,
+            .app_name = app_manifest.name,
+            .window_title = if (display_name.len > 0) display_name else app_manifest.name,
+            .builtin_bridge = manifestBridgePolicy(),
+            .security = .{ .permissions = manifestStringList(app_manifest, "permissions") },
+        };
+        // Grants come from security.permissions, including a caller's
+        // explicit empty list. Do not retain a second fallback grant.
+        options.builtin_bridge.permissions = &.{};
+        if (@hasField(@TypeOf(navigation), "allowed_origins"))
+            options.security.navigation.allowed_origins = manifestStringList(navigation, "allowed_origins");
+        options.security.navigation.external_links = .{
+            .action = if (@hasField(@TypeOf(external), "action"))
+                std.meta.stringToEnum(native_sdk.security.ExternalLinkAction, external.action) orelse
+                    @compileError("unknown external_links.action")
+            else
+                .deny,
+            .allowed_urls = manifestStringList(external, "allowed_urls"),
+        };
+        if (@hasField(@TypeOf(frontend), "dist")) options.frontend.dist = frontend.dist;
+        if (@hasField(@TypeOf(frontend), "entry")) options.frontend.entry = frontend.entry;
+        if (@hasField(@TypeOf(frontend), "spa_fallback")) options.frontend.spa_fallback = frontend.spa_fallback;
+        break :defaults options;
+    };
+}
+
+/// Only a managed development launch may add the actual server origin.
+/// Release binaries ignore the environment even for source selection.
+pub fn manifestOptions(init: std.process.Init) !RunOptions {
+    const options = manifestDefaults();
+    if (@import("builtin").mode != .Debug or !@hasField(@TypeOf(app_manifest), "frontend")) return options;
+    return withDevServer(options, init.arena.allocator(), init.environ_map.get(options.frontend.dev_url_env));
+}
+
+fn withDevServer(defaults: RunOptions, arena: std.mem.Allocator, server: ?[]const u8) !RunOptions {
+    const url = server orelse return defaults;
+    if (url.len == 0) return defaults;
+    const uri = try std.Uri.parse(url);
+    if (uri.host == null or uri.user != null or uri.password != null or
+        !(std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.ascii.eqlIgnoreCase(uri.scheme, "https")))
+        return error.InvalidDevServerUrl;
+    const origin = try std.fmt.allocPrint(arena, "{f}", .{uri.fmt(.{ .scheme = true, .authority = true, .port = true })});
+    var options = defaults;
+    options.frontend_url = url;
+    const origins = defaults.security.navigation.allowed_origins;
+    if (!native_sdk.security.allowsOrigin(origins, origin)) {
+        const extended = try arena.alloc([]const u8, origins.len + 1);
+        @memcpy(extended[0..origins.len], origins);
+        extended[origins.len] = origin;
+        options.security.navigation.allowed_origins = extended;
+    }
+    return options;
+}
+
 pub const RunOptions = struct {
     app_name: []const u8,
     window_title: []const u8 = "",
     bundle_id: []const u8,
-    // Dev-run Dock icon file. The scaffold's one-image contract puts a
-    // square PNG here; a prebuilt .icns path works too. When no file
-    // exists at this path, unbundled macOS runs render the toolkit's
-    // embedded default icon — the same fallback `native package` ships —
-    // so apps without a custom icon carry no committed copy to go stale.
-    // On Windows the same file becomes every window's icon (Alt+Tab, the
-    // taskbar preview, the caption); a PNG or an .ico works there.
-    icon_path: []const u8 = "assets/icon.png",
+    /// Empty uses the host default (the embedded resource on Windows).
+    icon_path: []const u8 = native_sdk.canvas.app_icon.windowIcon(manifestStringList(app_manifest, "icons"), @import("builtin").os.tag),
+    frontend: native_sdk.frontend.Config = .{},
+    frontend_url: ?[]const u8 = null,
     default_frame: native_sdk.geometry.RectF = native_sdk.geometry.RectF.init(0, 0, 1100, 760),
     restore_state: bool = true,
     restore_policy: native_sdk.WindowRestorePolicy = .clamp_to_visible_screen,
@@ -74,7 +136,7 @@ pub const RunOptions = struct {
     /// binding uniformly into each platform's runtime options.
     record_store: ?native_sdk.RecordStoreBinding = null,
     relational_store: ?native_sdk.RelationalStoreBinding = null,
-    credentials_enabled: bool = false,
+    credentials_enabled: bool = manifestDeclaresCredentials(),
     file_access: ?native_sdk.FileAccessBinding = null,
     /// Migration/testing switch. Shipping defaults to the final enforced
     /// posture; set false for the preceding warn-only behavior.
@@ -86,6 +148,11 @@ pub const RunOptions = struct {
     /// calling `runWithOptions` (`resolveAppData`); null resolves them
     /// there. Every path the runner uses comes from this one value.
     app_data: ?*const native_sdk.app_dirs.AppData = null,
+
+    pub fn frontendSource(self: RunOptions) native_sdk.WebViewSource {
+        if (self.frontend_url) |url| return native_sdk.WebViewSource.url(url);
+        return native_sdk.frontend.productionSource(self.frontend);
+    }
 
     fn appInfo(self: RunOptions, buffers: *StateBuffers) native_sdk.AppInfo {
         var info: native_sdk.AppInfo = .{
@@ -883,7 +950,6 @@ pub fn runWithOptions(app: native_sdk.App, options: RunOptions, init: std.proces
     var record_store_open = false;
     var resolved_options = options;
     resolved_options.app_data = data;
-    resolved_options.credentials_enabled = manifestDeclaresCredentials();
     var file_roots: [7][]const u8 = undefined;
     var file_root_count: usize = 0;
     if (data.all()) |dirs| {
@@ -1609,4 +1675,70 @@ test "a launch claims its data directory, and session replay never claims" {
     try env.put("NATIVE_SDK_SESSION_REPLAY", "journal.jsonl");
     try std.testing.expect(instanceScope(&env, "dev.example.app", &default_data) == null);
     try std.testing.expect(instanceScope(&env, "dev.example.app", &override_data) == null);
+}
+
+test "shared desktop defaults reach AppInfo, runtime authorization and the web source" {
+    const options = manifestDefaults();
+    var buffers: StateBuffers = .{};
+    const info = options.appInfo(&buffers);
+    try std.testing.expectEqualStrings("runner-fixture", info.app_name);
+    try std.testing.expectEqualStrings("Runner Fixture", info.window_title);
+    try std.testing.expectEqualStrings("dev.native_sdk.runner_fixture", info.bundle_id);
+    const icon = native_sdk.canvas.app_icon.windowIcon;
+    try std.testing.expectEqualStrings("", icon(&.{ "x.png", "x.ico" }, .windows));
+    try std.testing.expectEqualStrings("mac.icns", icon(&.{ "x.ico", "one.png", "mac.icns" }, .macos));
+    try std.testing.expectEqualStrings("one.png", icon(&.{ "mac.icns", "x.ico", "one.png", "two.png" }, .linux));
+    try std.testing.expectEqualStrings(switch (@import("builtin").os.tag) {
+        .windows => "",
+        .macos => "only-mac.icns",
+        else => "source.SVG",
+    }, info.icon_path);
+    try std.testing.expect(options.credentials_enabled);
+    try std.testing.expectEqualStrings("credentials", options.security.permissions[1]);
+    const source = options.frontendSource().asset_options.?;
+    try std.testing.expectEqualStrings("web/prod", source.root_path);
+    try std.testing.expectEqualStrings("start.html", source.entry);
+    try std.testing.expect(!source.spa_fallback);
+    try std.testing.expectEqualStrings("https://ui.example.org", options.security.navigation.allowed_origins[1]);
+    try std.testing.expectEqual(2, options.security.navigation.allowed_origins.len);
+    const harness = try native_sdk.runtime.TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    harness.runtime.options.security = options.security;
+    harness.runtime.options.builtin_bridge = options.builtin_bridge;
+    var state: u8 = 0;
+    const app: native_sdk.App = .{ .context = &state, .name = info.app_name, .source = options.frontendSource() };
+    const request =
+        \\{"id":"test","command":"native-sdk.window.focus","payload":{}}
+    ;
+    try harness.runtime.dispatchPlatformEvent(app, .{ .bridge_message = .{ .bytes = request, .origin = "zero://app", .window_id = 1 } });
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "permission_denied") == null);
+    try harness.runtime.dispatchPlatformEvent(app, .{ .bridge_message = .{ .bytes = request, .origin = "https://ui.example.org", .window_id = 1 } });
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "permission_denied") != null);
+    try harness.runtime.openExternalUrl("https://example.org/docs/start");
+    try std.testing.expectError(error.NavigationDenied, harness.runtime.openExternalUrl("https://example.org/private"));
+    try std.testing.expectEqualStrings("https://example.org/docs/start", harness.null_platform.lastExternalUrl());
+    harness.runtime.options.security.permissions = &.{};
+    try harness.runtime.dispatchPlatformEvent(app, .{ .bridge_message = .{ .bytes = request, .origin = "zero://app", .window_id = 1 } });
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "permission_denied") != null);
+}
+
+test "development uses the managed URL and explicit options remain authoritative" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const options = manifestDefaults();
+    const dev_url = "http://127.0.0.1:7921/start?x=1";
+    var dev = try withDevServer(options, arena.allocator(), dev_url);
+    try std.testing.expectEqualStrings(dev_url, dev.frontendSource().bytes);
+    try std.testing.expectEqualStrings("http://127.0.0.1:7921", dev.security.navigation.allowed_origins[2]);
+    try std.testing.expectEqual(2, (try withDevServer(options, arena.allocator(), null)).security.navigation.allowed_origins.len);
+    try std.testing.expectEqual(2, (try withDevServer(options, arena.allocator(), "https://ui.example.org/")).security.navigation.allowed_origins.len);
+    dev.security.navigation.allowed_origins = &.{};
+    dev.icon_path = "override.ico";
+    dev.credentials_enabled = false;
+    var buffers: StateBuffers = .{};
+    try std.testing.expectEqualStrings("override.ico", dev.appInfo(&buffers).icon_path);
+    dev.icon_path = "";
+    try std.testing.expectEqualStrings("", dev.appInfo(&buffers).icon_path);
+    try std.testing.expect(!dev.credentials_enabled);
+    try std.testing.expectEqual(0, dev.security.navigation.allowed_origins.len);
 }

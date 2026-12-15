@@ -153,6 +153,47 @@ pub fn pathHasExtension(path: []const u8, extension: []const u8) bool {
     return std.ascii.eqlIgnoreCase(path[path.len - extension.len ..], extension);
 }
 
+/// How `.icons` resolves for packaging: at most one prebuilt container
+/// per platform plus at most one generatable source (first of each wins).
+pub const IconPlan = struct {
+    composer: ?[]const u8 = null,
+    prebuilt_icns: ?[]const u8 = null,
+    prebuilt_ico: ?[]const u8 = null,
+    source_path: ?[]const u8 = null,
+    source_kind: SourceKind = .png,
+};
+
+pub fn resolveIconPlan(icons: []const []const u8) IconPlan {
+    var plan: IconPlan = .{};
+    for (icons) |path| {
+        if (pathHasExtension(path, ".icon")) {
+            if (plan.composer == null) plan.composer = path;
+        } else if (pathHasExtension(path, ".icns")) {
+            if (plan.prebuilt_icns == null) plan.prebuilt_icns = path;
+        } else if (pathHasExtension(path, ".ico")) {
+            if (plan.prebuilt_ico == null) plan.prebuilt_ico = path;
+        } else if (sourceKindForPath(path)) |kind| {
+            if (plan.source_path == null) {
+                plan.source_path = path;
+                plan.source_kind = kind;
+            }
+        }
+    }
+    return plan;
+}
+
+/// Bundled macOS apps use their compiled catalog. An unbundled app
+/// needs an actual image file. Windows hosts load the embedded EXE
+/// resource unless the caller explicitly supplies a window icon.
+pub fn windowIcon(icons: []const []const u8, os: std.Target.Os.Tag) []const u8 {
+    if (os == .windows) return "";
+    const plan = resolveIconPlan(icons);
+    if (os == .macos) {
+        if (plan.prebuilt_icns) |path| return path;
+    }
+    return plan.source_path orelse "";
+}
+
 /// Straight-alpha 8-bit RGBA pixels.
 pub const Rgba8Image = struct {
     width: usize,
@@ -1328,7 +1369,7 @@ test "png decoder undoes sub, average, and paeth filters" {
 test "png decoder expands palette entries with transparency" {
     const gpa = testing.allocator;
     const palette = [_]u8{ 255, 0, 0, 0, 255, 0 };
-    const transparency = [_]u8{ 128 }; // entry 0 half-transparent, entry 1 opaque
+    const transparency = [_]u8{128}; // entry 0 half-transparent, entry 1 opaque
     const raw = [_]u8{ 0, 0, 1 }; // one row: filter 0, indexes 0 and 1
     const encoded = try testBuildPng(gpa, 2, 1, 8, 3, &palette, &transparency, &raw);
     defer gpa.free(encoded);

@@ -69,7 +69,7 @@ const HostMsg = union(enum) {
     query_launch_at_login,
     enable_launch_at_login,
     credential_prefixed_request,
-    open_external_url,
+    open_external_url: []const u8,
     reveal_path,
     open_path,
     default_app,
@@ -154,7 +154,7 @@ fn hostUpdate(model: *HostModel, msg: HostMsg, fx: *HostEffects) void {
             .payload = &.{1},
             .on_result = HostEffects.hostMsg(.host_result),
         }),
-        .open_external_url => fx.hostSend("native-sdk.os.openUrl", "https://example.com/docs"),
+        .open_external_url => |url| fx.hostSend("native-sdk.os.openUrl", url),
         .reveal_path => fx.hostSend("native-sdk.os.revealPath", "/tmp/native-sdk.log"),
         .open_path => fx.hostRequest(.{
             .key = ask_key,
@@ -381,7 +381,11 @@ test "native system commands use runtime validation and platform services" {
         .action = .open_system_browser,
         .allowed_urls = &allowed_urls,
     };
-    try h.app_state.dispatch(&h.harness.runtime, 1, .open_external_url);
+    // Cmd.openExternalUrl emits this host_bytes record. Only an admitted
+    // request reaches the platform, including on the fire-and-forget path.
+    try h.app_state.dispatch(&h.harness.runtime, 1, .{ .open_external_url = "https://other.example/denied" });
+    try std.testing.expectEqualStrings("", h.harness.null_platform.lastExternalUrl());
+    try h.app_state.dispatch(&h.harness.runtime, 1, .{ .open_external_url = "https://example.com/docs" });
     try h.app_state.dispatch(&h.harness.runtime, 1, .reveal_path);
     try std.testing.expectEqualStrings("https://example.com/docs", h.harness.null_platform.lastExternalUrl());
     try std.testing.expectEqualStrings("/tmp/native-sdk.log", h.harness.null_platform.lastRevealedPath());

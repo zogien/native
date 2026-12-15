@@ -5,7 +5,7 @@
     .version = "0.1.0",
     .platforms = .{ "macos", "linux" },
     .permissions = .{},
-    .capabilities = .{ "webview" },
+    .capabilities = .{"webview"},
     .frontend = .{
         .dist = "frontend/out",
         .entry = "index.html",
@@ -19,7 +19,7 @@
     },
     .security = .{
         .navigation = .{
-            .allowed_origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:3000" },
+            .allowed_origins = .{ "zero://app", "zero://inline" },
             .external_links = .{ .action = "deny" },
         },
     },

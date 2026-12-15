@@ -473,6 +473,7 @@ pub fn build(b: *std.Build) void {
         else
             sqliteCompileFlags(),
     });
+    addTestStep(b, "test-external-url-runtime", "Run the Cmd.openExternalUrl runtime and platform service tests", filteredTestArtifact(b, desktop_mod, "external-url-runtime-tests", &.{"native system commands use runtime validation"}));
     const app_runner_window_placement_mod = module(b, target, optimize, "src/app_runner/window_placement.zig");
     app_runner_window_placement_mod.addImport("native_sdk", desktop_mod);
     const app_runner_window_placement_tests = testArtifact(b, app_runner_window_placement_mod);
@@ -482,7 +483,7 @@ pub fn build(b: *std.Build) void {
     app_runner_options.addOption([]const u8, "web_engine", "system");
     app_runner_options.addOption(bool, "debug_overlay", false);
     app_runner_options.addOption(bool, "automation", false);
-    app_runner_options.addOption(bool, "web_layer", false);
+    app_runner_options.addOption(bool, "web_layer", true);
     // Omit an unspecified setting to also exercise older custom build options.
     if (webview_inspection) |enabled| {
         app_runner_options.addOption(?bool, "webview_inspection", enabled);
@@ -2606,10 +2607,10 @@ pub fn build(b: *std.Build) void {
         // link can execute.
         .{ .path = "src/platform/linux/root.zig", .pattern = "try refuseUnsupportedMainWindowClosePolicy(window_options);" },
         // One message, all seams: the platform-init refusal and the
-        // generated runner's comptime refusal teach with the same text.
+        // shared runner's comptime refusal teach with the same text.
         .{ .path = "src/platform/linux/root.zig", .pattern = "close_policy \\\"hide\\\" is not supported on linux: the GTK host has no status item (tray), so nothing could bring the hidden window back - declare \\\"quit\\\" (the default), or scope the .hide declaration to macos/windows builds" },
         .{ .path = "src/app_runner/root.zig", .pattern = "close_policy \\\"hide\\\" is not supported on linux: the GTK host has no status item (tray), so nothing could bring the hidden window back - declare \\\"quit\\\" (the default), or scope the .hide declaration to macos/windows builds" },
-        .{ .path = "src/tooling/templates.zig", .pattern = "close_policy \\\\\\\"hide\\\\\\\" is not supported on linux" },
+        .{ .path = "src/tooling/templates.zig", .pattern = "native_sdk_path, \"src/app_runner/root.zig\"" },
     });
     addFileContainsCheckStep(b, file_contains_checker, test_step, "test-macos-close-clears-policy-hidden", "Verify every macOS close exit leaves the policy-hidden set before its open=false emit (both hosts derive the frame event's hidden flag from set membership, and the Dock reopen re-shows every member — a close exit that skips the cleanup emits {open=false, hidden=true} and lets the reopen resurrect an app-closed window)", &.{
         // AppKit: every close routes through NSWindow close/performClose,
