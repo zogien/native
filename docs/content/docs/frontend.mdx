@@ -8,9 +8,55 @@ The same machinery also carries an entire existing web frontend — a React, Vue
 
 For frontends with a build step, the Native SDK provides helpers to switch between a dev server during development and bundled assets in production.
 
+## Desktop runner
+
+New web frontends load the SDK runner directly. The same manifest defaults drive TypeScript cores, Zig cores and frontend shells. Edit `app.json` and rebuild to change the identity, icon, permissions, navigation rules, bridge commands or frontend assets. The package step takes its input directory from `frontend.dist`. Configure your bundler to write to that directory too.
+
+`zig build dev` sets `NATIVE_SDK_FRONTEND_URL`. Debug builds load that URL and add just its origin to the navigation policy for that run. Release builds ignore the variable and use only declared origins. Keep development hosts out of `security.navigation.allowed_origins` unless you want to trust them in production.
+
+### Migrating an existing frontend
+
+1. In a clean working tree, generate a sibling app with the same framework, for example `native init ../fresh --frontend react`. Compare its `build.zig`, `src/main.zig`, manifest and frontend entry point with yours. Keep your app identity, assets, frontend code and custom build steps.
+2. Port both runner imports in `build.zig` to `externalModule(b, target, optimize, native_sdk_path, "src/app_runner/root.zig")`. Use `package_optimize` for the package runner. Copy the imports for `native_sdk`, `build_options`, `app_manifest_zon` and `relational_migrations` and the manifest-derived name and asset directory. Keep `build.zig.zon` free of SDK path dependencies. Set `-Dnative-sdk-path` to the SDK checkout, including when it lives on a different drive.
+3. Adopt the new `src/main.zig`. Customize options after `var options = try runner.manifestOptions(init);` and **before** calling `runner.Frontend.init(init, options)`. The frontend copies the security policy at initialization. Later changes to permissions or allowed origins will not reach the page launch handlers. Assigning `options.icon_path = ""` selects the host default. Assigning `options.security.permissions = &.{};` clears grants. Remove old hard-coded origins, including the dev server in the manifest. Keep `zero://app` for bundled assets.
+4. Copy the `window` permission, the three bridge rules below and the page subscription from the new template. Keep any existing commands you still need. Use `runner.Frontend` for the app lifecycle and the launch handlers. If you supply your own dispatcher, include those handlers in its registry.
+5. Move local changes out of `src/runner.zig` before removing it. Check `zig build dev` and `zig build package` with your SDK path, then launch the packaged app with the dev server stopped.
+
+## Launches in a web frontend
+
+The main page can read the process launch and subscribe to later opens. Each record contains `cwd` and `args`. Arguments exclude the executable and the SDK data-directory option. Empty arguments keep their positions. Finder and LaunchServices opens have an empty `cwd` and carry paths or URLs in `args`.
+
+Both APIs decode `cwd` and each argument independently. Valid UTF-8 arrives as a string, including a literal replacement character (U+FFFD). If a field contains invalid UTF-8, the page receives the entire field as a `Uint8Array`. To recover the original bytes, use `typeof field === "string" ? new TextEncoder().encode(field) : field`.
+
+```js
+const initial = await window.zero.app.currentLaunch();
+const unsubscribe = window.zero.app.onLaunch(({ cwd, args }) => {
+  // This is the scaffold's default action. Replace it with your own.
+  window.zero.windows.focus("main");
+});
+// Call unsubscribe() when the component unmounts.
+```
+
+With `single_instance` enabled, the owner acknowledges a later process as soon as it queues its record. The page receives pending records in order on subscription. It can have up to 64 unacknowledged records totaling at most 4 MiB. If either limit prevents admission, the owner retries every 25 ms until the [handoff deadline](/docs/app-zon#single-instance). A later process exits with code 5 if the queue stays full. The bridge pulls each complete record (up to 256 KiB) and acknowledges it after dispatch to the listeners. A reload before acknowledgment can redeliver the pending record. Treat arguments as untrusted input. macOS system opens also work with single instance disabled.
+
+Launch access requires the main WebView of the first window, an exact origin in `security.navigation.allowed_origins`, the `window` permission and the corresponding bridge command. A wildcard alone cannot grant access to launch paths. The generated manifest includes the following grants. Keep the focus command only if your page uses it.
+
+```json
+{
+  "permissions": ["window"],
+  "bridge": {
+    "commands": [
+      { "name": "native-sdk.app.currentLaunch", "permissions": ["window"] },
+      { "name": "native-sdk.app.nextLaunch", "permissions": ["window"] },
+      { "name": "native-sdk.window.focus", "permissions": ["window"] }
+    ]
+  }
+}
+```
+
 ## Dynamic source function
 
-Use `source_fn` on your `App` so development uses a localhost server and production uses bundled assets:
+For a custom shell that chooses its own source, `source_fn` can inspect the environment directly. This low-level helper reads the variable in every build mode. Guard the call in release builds if you only trust the development server in Debug.
 
 ```zig
 fn source(context: *anyopaque) anyerror!native_sdk.WebViewSource {

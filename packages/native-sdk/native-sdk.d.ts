@@ -651,7 +651,23 @@ export interface NativeSdkUpdateStatus {
   lastUpdated?: string;
 }
 
+/** Valid UTF-8 is a string. Any other field retains all its original bytes. */
+export type NativeSdkLaunchField = string | Uint8Array;
+
+export interface NativeSdkLaunch {
+  /** Working directory, or an empty string for a macOS system open. */
+  cwd: NativeSdkLaunchField;
+  /** Arguments after the executable, excluding SDK data-directory switches. */
+  args: NativeSdkLaunchField[];
+}
+
 export interface NativeSdkApi {
+  /** Frontend shells only. Requires the window permission and a trusted origin. */
+  app: {
+    currentLaunch(): Promise<NativeSdkLaunch>;
+    /** Delivers queued launches first. Returns a function that unsubscribes. */
+    onLaunch(callback: (launch: NativeSdkLaunch) => void): () => void;
+  };
   invoke<T = NativeSdkJson>(command: string, payload?: NativeSdkJson): Promise<T>;
   on(name: "shortcut", callback: (detail: NativeSdkShortcutDetail) => void): () => void;
   on(name: "app:activate" | "app:deactivate", callback: (detail: NativeSdkAppLifecycleDetail) => void): () => void;

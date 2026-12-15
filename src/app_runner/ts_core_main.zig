@@ -149,8 +149,6 @@ const CompiledAppView = if (dev or ts_view.enabled)
 else
     native_sdk.canvas.CompiledMarkupImports(core.Model, core.Msg, "app.native", &app_markup_sources);
 
-const app_permissions = runner.manifestStringList(manifest, "permissions");
-const allowed_origins = manifestAllowedOrigins();
 /// A migration may explicitly request its former short-name data directory.
 /// The launcher supplies and grants that directory through the same owned
 /// environment capability, rather than trusting an ambient path override.
@@ -206,17 +204,15 @@ pub fn testMain(init: std.process.Init) !void {
     options.fonts = boot_fonts.entries[0..boot_fonts.len];
     try native_sdk.native_testing.runWithSecurity(Adapter, init, options, .{
         .service_results = if (comptime services.enabled) .{ .index_fn = services.indexOf, .streaming_fn = services.isStreaming, .decode_fn = services.resultDecoder(core) } else null,
-    }, .{
-        .permissions = app_permissions,
-        .navigation = .{ .allowed_origins = allowed_origins },
-    });
+    }, (try runner.manifestOptions(init)).security);
 }
 
 pub fn main(init: std.process.Init) !void {
     // The app's directories, resolved once for the whole process: the
     // platform conventions, or a `--native-data-dir` / NATIVE_SDK_DATA_DIR
     // root. Everything below and the runner take their paths from it.
-    const app_data = runner.resolveAppData(init, manifest.id, manifest.name);
+    var run_options = try runner.manifestOptions(init);
+    const app_data = runner.resolveAppData(init, run_options.bundle_id, run_options.app_name);
     // Before persistence, services, or any window: a later launch of a
     // `single_instance` app exits here once the owner of its data
     // directory has its arguments.
@@ -435,23 +431,15 @@ pub fn main(init: std.process.Init) !void {
     }, options);
     defer app_state.destroy();
 
-    try runner.runWithOptions(app_state.app(), .{
-        .app_name = manifest.name,
-        .window_title = comptime windowTitle(),
-        .bundle_id = manifest.id,
-        .legacy_data_directory = comptime requestsLegacyDataDirectory(),
-        .icon_path = "assets/icon.png",
-        .default_frame = comptime defaultFrame(),
-        .restore_state = comptime startupRestoreState(),
-        .builtin_bridge = runner.manifestBridgePolicy(),
-        .js_window_api = false,
-        .security = .{
-            .permissions = app_permissions,
-            .navigation = .{ .allowed_origins = allowed_origins },
-        },
-        .relational_migrations = &relational_migrations.migrations,
-        .app_data = &app_data,
-    }, init);
+    if (shell_scene.windows.len > 0) {
+        if (shell_scene.windows[0].title) |title| run_options.window_title = title;
+    }
+    run_options.legacy_data_directory = comptime requestsLegacyDataDirectory();
+    run_options.default_frame = comptime defaultFrame();
+    run_options.restore_state = comptime startupRestoreState();
+    run_options.relational_migrations = &relational_migrations.migrations;
+    run_options.app_data = &app_data;
+    try runner.runWithOptions(app_state.app(), run_options, init);
 }
 
 fn siblingServiceHostPath(io: std.Io, buffer: []u8) []const u8 {
@@ -504,16 +492,6 @@ const PersistHost = struct {
         _ = payload;
     }
 };
-
-/// The startup window title: the scene's first window title, else the
-/// manifest display name, else the app name.
-fn windowTitle() []const u8 {
-    if (shell_scene.windows.len > 0) {
-        if (shell_scene.windows[0].title) |title| return title;
-    }
-    if (@hasField(@TypeOf(manifest), "display_name")) return manifest.display_name;
-    return manifest.name;
-}
 
 fn defaultFrame() native_sdk.geometry.RectF {
     if (shell_scene.windows.len > 0) {
@@ -668,12 +646,4 @@ fn persistRouteMatches(comptime name: []const u8, comptime Payload: type) bool {
         if (std.mem.eql(u8, field.name, name)) return field.type == Payload;
     }
     return false;
-}
-
-fn manifestAllowedOrigins() []const []const u8 {
-    comptime {
-        if (!@hasField(@TypeOf(manifest), "security")) return &.{};
-        if (!@hasField(@TypeOf(manifest.security), "navigation")) return &.{};
-        return runner.manifestStringList(manifest.security.navigation, "allowed_origins");
-    }
 }

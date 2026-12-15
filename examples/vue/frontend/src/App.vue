@@ -1,11 +1,14 @@
 <script setup>
-import { ref, onMounted } from "vue";
+import { ref, onMounted, onUnmounted } from "vue";
 
 const bridge = ref("checking...");
 
+let unsubscribe;
 onMounted(() => {
   bridge.value = window.zero ? "available" : "not enabled";
+  unsubscribe = window.zero?.app.onLaunch(() => window.zero.windows.focus("main"));
 });
+onUnmounted(() => unsubscribe?.());
 </script>
 
 <template>

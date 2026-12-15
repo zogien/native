@@ -163,7 +163,7 @@ window.zero.on("drop:files", (event) => {
 
 ## The runner pattern
 
-The generated `src/runner.zig` wires the runtime with platform services:
+The shared SDK runner in `src/app_runner/root.zig` wires the runtime with platform services.
 
 1. Selects the platform (macOS, Linux, Windows, or null for headless tests)
 2. Sets up trace sinks (stdout + file) via `FanoutTraceSink`

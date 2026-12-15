@@ -7,6 +7,7 @@
 #import "open_urls.h"
 #import "user_notifications.h"
 #include "../webview_window_drag.h"
+#include "../webview_launches.h"
 #include "../external_url_policy.h"
 #include "../asset_range.h"
 
@@ -122,7 +123,7 @@ static NSScreen *NativeSdkPrimaryScreen(void);
 static NSScreen *NativeSdkScreenForFrame(NSRect frame);
 static NSRect NativeSdkConstrainFrameToScreen(NSRect frame, NSScreen *screen);
 static NSRect NativeSdkConstrainFrame(NSRect frame);
-static NSRect NativeSdkCenterFrameOnScreen(NSRect frame, NSScreen *screen);
+static NSRect NativeSdkPlaceWindowFrame(NSRect frame, NSScreen *centerOn, NSRect *visibleFrame);
 /* What "maximized" means on macOS right now: a resizable window AppKit
  * reports zoomed (its frame is the screen's standard zoom frame; AppKit
  * calls every non-resizable window zoomed). A window in native
@@ -993,6 +994,9 @@ API_AVAILABLE(macos(11.3))
 /// lands (or the fallback deadline fires). Values are the creation
 /// timestamps (ns) so the show can report create→first-present timing.
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *deferredShowWindows;
+/// The deferred main window's original outer frame, only when it was
+/// placed smaller than the screen's zoom frame on both axes.
+@property(nonatomic, assign) NSRect deferredNormalFrame;
 /// Last NSWindow.backgroundColor applied from a canvas packet's clear
 /// color, packed RGBA8 per window — so residual gaps (resize slack,
 /// titlebar bands) show the app's background, never a blank default.
@@ -8721,6 +8725,7 @@ static id g_native_sdk_web_data_store = nil;
         window.toolbarStyle = NSWindowToolbarStyleUnified;
         window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
     }
+    NSRect visibleFrame = NSZeroRect;
     if (restoredPlacement) {
         // Window-state events persist content geometry. Convert that saved
         // rect through the window's FINAL chrome, then constrain/center the
@@ -8728,17 +8733,15 @@ static id g_native_sdk_web_data_store = nil;
         // titlebar growth while the whole window stays visible.
         NSRect restoredContentFrame = NSMakeRect(x, y, width, height);
         NSRect restoredWindowFrame = [window frameRectForContentRect:restoredContentFrame];
-        restoredWindowFrame = restorePolicy == 1
-            ? NativeSdkCenterFrameOnScreen(restoredWindowFrame, primaryScreen)
-            : NativeSdkConstrainFrame(restoredWindowFrame);
+        restoredWindowFrame = NativeSdkPlaceWindowFrame(restoredWindowFrame, centerOnPrimary ? primaryScreen : nil, &visibleFrame);
         [window setFrame:restoredWindowFrame display:NO];
     } else if (initialPlacement == 1) {
         // Fresh authored dimensions are content size, but visibility is an
         // OUTER-frame guarantee. AppKit adds titlebar chrome during
         // construction, so constrain the completed frame as the final step.
-        [window setFrame:NativeSdkConstrainFrame(window.frame) display:NO];
+        [window setFrame:NativeSdkPlaceWindowFrame(window.frame, nil, &visibleFrame) display:NO];
     } else if (centerOnPrimary) {
-        [window setFrame:NativeSdkCenterFrameOnScreen(window.frame, primaryScreen) display:NO];
+        [window setFrame:NativeSdkPlaceWindowFrame(window.frame, primaryScreen, &visibleFrame) display:NO];
         // AppKit centers every new window by default, which leaves a
         // model-declared secondary window exactly covering the editor that
         // opened it. Cascade from the active window like Win32's default
@@ -8809,6 +8812,11 @@ static id g_native_sdk_web_data_store = nil;
     // never as an invisible app.
     if (showPolicy == 1) {
         self.deferredShowWindows[key] = @(NativeSdkTimestampNanoseconds());
+        if (makeMain && !(windowFlags & (1u << 6)) &&
+            NSWidth(placement.windowFrame) < NSWidth(visibleFrame) &&
+            NSHeight(placement.windowFrame) < NSHeight(visibleFrame)) {
+            self.deferredNormalFrame = placement.windowFrame;
+        }
         NativeSdkLaunchLap("window_created");
         __weak NativeSdkAppKitHost *weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -10243,9 +10251,7 @@ static NSScreen *NativeSdkScreenForFrame(NSRect frame) {
     return bestScreen ?: [NSScreen mainScreen];
 }
 
-static NSRect NativeSdkConstrainFrameToScreen(NSRect frame, NSScreen *screen) {
-    if (!screen) return frame;
-    NSRect visible = screen.visibleFrame;
+static NSRect NativeSdkConstrainFrameToRect(NSRect frame, NSRect visible) {
     if (frame.size.width > visible.size.width) frame.size.width = visible.size.width;
     if (frame.size.height > visible.size.height) frame.size.height = visible.size.height;
     if (NSMinX(frame) < NSMinX(visible)) frame.origin.x = NSMinX(visible);
@@ -10255,17 +10261,26 @@ static NSRect NativeSdkConstrainFrameToScreen(NSRect frame, NSScreen *screen) {
     return frame;
 }
 
+static NSRect NativeSdkConstrainFrameToScreen(NSRect frame, NSScreen *screen) {
+    return screen ? NativeSdkConstrainFrameToRect(frame, screen.visibleFrame) : frame;
+}
+
 static NSRect NativeSdkConstrainFrame(NSRect frame) {
     return NativeSdkConstrainFrameToScreen(frame, NativeSdkScreenForFrame(frame));
 }
 
-static NSRect NativeSdkCenterFrameOnScreen(NSRect frame, NSScreen *screen) {
-    frame = NativeSdkConstrainFrameToScreen(frame, screen);
+// Use a single visible-frame snapshot to size and center the outer
+// frame and to identify an ordinary deferred startup window.
+static NSRect NativeSdkPlaceWindowFrame(NSRect frame, NSScreen *centerOn, NSRect *visibleFrame) {
+    NSScreen *screen = centerOn ?: NativeSdkScreenForFrame(frame);
     if (!screen) return frame;
-    NSRect visible = screen.visibleFrame;
-    frame.origin.x = NSMidX(visible) - NSWidth(frame) / 2.0;
-    frame.origin.y = NSMidY(visible) - NSHeight(frame) / 2.0;
-    return NativeSdkConstrainFrameToScreen(frame, screen);
+    *visibleFrame = screen.visibleFrame;
+    frame = NativeSdkConstrainFrameToRect(frame, *visibleFrame);
+    if (centerOn) {
+        frame.origin.x = NSMidX(*visibleFrame) - NSWidth(frame) / 2.0;
+        frame.origin.y = NSMidY(*visibleFrame) - NSHeight(frame) / 2.0;
+    }
+    return frame;
 }
 
 static NSString *NativeSdkAppKitBridgeScript(void) {
@@ -10409,7 +10424,8 @@ static NSString *NativeSdkAppKitBridgeScript(void) {
         "focusPrevious:function(options){options=options||{};return invoke('native-sdk.view.focusPrevious',{windowId:options.windowId}).then(viewHandle);},"
         "close:function(options){return invoke('native-sdk.view.close',viewSelectorPayload(options));}"
         "});"
-        "Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});"
+        NATIVE_SDK_LAUNCHES_SOURCE
+        "Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,app:app,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});"
         "})();";
 }
 
@@ -11114,10 +11130,20 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
 }
 
 - (void)emitWindowFrame:(BOOL)open {
-    [self emitWindowFrameForWindowId:1 open:open];
+    // This synthetic startup event precedes the synchronous first canvas
+    // frame. isZoomed can block on a screen query. An unchanged normal
+    // window still waiting for its first present cannot have zoomed.
+    // Showing it emits a fresh, live frame through the normal path.
+    BOOL knownNormal = self.deferredShowWindows[@1] && !self.window.isVisible &&
+        !NSIsEmptyRect(self.deferredNormalFrame) && NSEqualRects(self.window.frame, self.deferredNormalFrame);
+    [self emitWindowFrameForWindowId:1 open:open knownNormal:knownNormal];
 }
 
 - (void)emitWindowFrameForWindowId:(uint64_t)windowId open:(BOOL)open {
+    [self emitWindowFrameForWindowId:windowId open:open knownNormal:NO];
+}
+
+- (void)emitWindowFrameForWindowId:(uint64_t)windowId open:(BOOL)open knownNormal:(BOOL)knownNormal {
     NSWindow *window = self.windows[@(windowId)] ?: self.window;
     NSString *label = self.windowLabels[@(windowId)] ?: (windowId == 1 ? self.windowLabel : @"");
     // The frame event's rect is the CONTENT rect in screen coordinates,
@@ -11144,7 +11170,7 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
         // frame emit while a window sits in the policy-hidden set
         // carries it, and hide/show flip the set before they emit.
         .hidden = [self.policyHiddenWindows containsObject:@(windowId)] ? 1 : 0,
-        .maximized = NativeSdkWindowIsZoomed(window) ? 1 : 0,
+        .maximized = !knownNormal && NativeSdkWindowIsZoomed(window) ? 1 : 0,
         .label = label.UTF8String,
         .label_len = [label lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
     }];

@@ -446,3 +446,84 @@ pub const RawInstaller = struct {
     /// The earlier spelling of `signing.windows.command`, still accepted.
     sign_command: ?[]const u8 = null,
 };
+
+/// Each block lists exactly the fields in one manifest object. Check nested
+/// objects too, so adding e.g. another navigation option demands a decision.
+const Consumer = enum { shared, app_specific, tooling };
+
+fn classify(comptime T: type, comptime groups: anytype) void {
+    comptime {
+        var count = 0;
+        for (std.meta.fields(@TypeOf(groups))) |group| {
+            _ = @field(Consumer, group.name);
+            const names: []const u8 = @field(groups, group.name);
+            var tokens = std.mem.tokenizeScalar(u8, names, ' ');
+            while (tokens.next()) |name| {
+                if (!@hasField(T, name)) @compileError("unknown manifest field " ++ @typeName(T) ++ "." ++ name);
+                count += 1;
+            }
+        }
+        for (std.meta.fields(T)) |field| {
+            var found = false;
+            for (std.meta.fields(@TypeOf(groups))) |group| {
+                var tokens = std.mem.tokenizeScalar(u8, @field(groups, group.name), ' ');
+                while (tokens.next()) |name| {
+                    if (std.mem.eql(u8, name, field.name)) found = true;
+                }
+            }
+            if (!found) @compileError("classify manifest field " ++ @typeName(T) ++ "." ++ field.name);
+        }
+        if (count != std.meta.fields(T).len) @compileError("duplicate field in " ++ @typeName(T));
+    }
+}
+
+test "every manifest field has an entry point or tooling owner" {
+    @setEvalBranchQuota(500_000);
+    classify(RawManifest, .{
+        .shared = "id name display_name description version icons permissions capabilities dock_visible single_instance images bridge web_engine webview_layer security windows shell commands menus shortcuts updates webview",
+        .app_specific = "persist service_packages service_carrier service_pool_size theme theme_accent frontend assets",
+        .tooling = "$schema publisher info_plist minimum_os_version platforms core_compiler cef file_associations url_schemes external_bin resources dmg installer signing",
+    });
+    classify(RawWebView, .{ .shared = "browser_shortcuts context_menu zoom swipe_navigation downloads permissions" });
+    classify(RawWebViewPermissions, .{ .shared = "camera microphone geolocation notifications clipboard_read" });
+    classify(RawBridge, .{ .shared = "commands" });
+    classify(RawBridgeCommand, .{ .shared = "name permissions origins" });
+    classify(RawSecurity, .{ .shared = "navigation" });
+    classify(RawNavigation, .{ .shared = "allowed_origins external_links" });
+    classify(RawExternalLinks, .{ .shared = "action allowed_urls" });
+    classify(RawImages, .{ .shared = "max_image_pixel_bytes" });
+    classify(RawUpdates, .{ .shared = "feed_url public_key public_keys channels check_on_start mode" });
+    classify(RawShortcut, .{ .shared = "id key modifiers" });
+    classify(RawCommand, .{ .shared = "id title enabled checked" });
+    classify(RawMenu, .{ .shared = "title items" });
+    classify(RawMenuItem, .{ .shared = "label command key modifiers separator enabled checked" });
+    const window = "window_drag_regions label title width height x y resizable restore_state titlebar transparent always_on_top click_through activate_on_show initially_hidden allows_fullscreen min_width min_height close_policy";
+    classify(RawWindow, .{ .shared = window });
+    classify(RawShell, .{ .shared = "windows", .app_specific = "chrome" });
+    classify(RawShellWindow, .{ .shared = window ++ " restore_policy", .app_specific = "views" });
+    classify(RawShellView, .{ .app_specific = "window_drag_regions label kind parent edge axis x y width height min_width min_height max_width max_height fill layer visible enabled role accessibility_label url text command gpu_backend gpu_pixel_format gpu_present_mode gpu_alpha_mode gpu_color_space gpu_vsync" });
+    classify(RawShellChrome, .{ .app_specific = "tabs primary_action" });
+    classify(RawShellTab, .{ .app_specific = "id label icon" });
+    classify(RawShellPrimaryAction, .{ .app_specific = "id label icon" });
+    classify(RawServicePackage, .{ .app_specific = "name version content_hash" });
+    classify(RawPersist, .{ .app_specific = "version debounce_ms restore" });
+    classify(RawPersistRestore, .{ .app_specific = "ok none err" });
+    classify(RawFrontend, .{ .app_specific = "dist entry spa_fallback", .tooling = "dev" });
+    classify(RawFrontendDev, .{ .tooling = "url command ready_path timeout_ms" });
+    classify(RawAssets, .{ .app_specific = "images fonts" });
+    classify(RawImageAsset, .{ .app_specific = "id path" });
+    classify(RawFontAsset, .{ .app_specific = "id path" });
+    classify(@FieldType(RawManifest, "info_plist"), .{ .tooling = "macos" });
+    classify(@FieldType(RawManifest, "minimum_os_version"), .{ .tooling = "macos windows linux ios android" });
+    classify(RawCef, .{ .tooling = "dir auto_install" });
+    classify(RawSigning, .{ .tooling = "windows" });
+    classify(RawWindowsSigning, .{ .tooling = "command" });
+    classify(ExternalBin, .{ .tooling = "platforms path name entitlements" });
+    classify(Resource, .{ .tooling = "platforms path target" });
+    classify(RawFileAssociation, .{ .tooling = "name role extensions mime_types icon" });
+    classify(RawUrlScheme, .{ .tooling = "scheme role" });
+    classify(RawDmgPosition, .{ .tooling = "x y" });
+    classify(RawDmgItem, .{ .tooling = "kind path name position" });
+    classify(RawDmg, .{ .tooling = "volume_name background window_width window_height icon_size app_position applications_position applications_link items" });
+    classify(RawInstaller, .{ .tooling = "install_mode allow_change_directory license languages desktop_shortcut run_after_finish hooks webview2 webview2_min_version sign_command" });
+}

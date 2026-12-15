@@ -127,12 +127,12 @@ pub fn writeDefaultApp(allocator: std.mem.Allocator, io: std.Io, destination: []
         return writeNativeApp(allocator, io, app_dir, names, dependency_path);
     }
 
-    const build_zig = try buildZig(allocator, names, framework_path, options.frontend);
+    const build_zig = try buildZig(allocator, framework_path);
     defer allocator.free(build_zig);
     const build_zon = try buildZon(allocator, names);
     defer allocator.free(build_zon);
-    const main_zig = try mainZig(allocator, names, options.frontend);
-    defer allocator.free(main_zig);
+    const main_zig = mainZig();
+
     const app_json = try appJson(allocator, names, options.frontend);
     defer allocator.free(app_json);
     const readme_md = try readme(allocator, names, framework_path, options.frontend);
@@ -144,7 +144,7 @@ pub fn writeDefaultApp(allocator: std.mem.Allocator, io: std.Io, destination: []
     try writeFile(app_dir, io, "build.zig", build_zig);
     try writeFile(app_dir, io, "build.zig.zon", build_zon);
     try writeFile(app_dir, io, "src/main.zig", main_zig);
-    try writeFile(app_dir, io, "src/runner.zig", runnerZig());
+
     try writeFile(app_dir, io, "app.json", app_json);
     try writeFile(app_dir, io, "assets/icon.png", default_icon_png);
     try writeFile(app_dir, io, ".github/workflows/ci.yml", ci_yaml);
@@ -156,7 +156,7 @@ pub fn writeDefaultApp(allocator: std.mem.Allocator, io: std.Io, destination: []
 /// The zero-config scaffold: no build files, no editor config, no CI — the
 /// README teaches the `native` verbs and everything else is app source.
 fn writeNativeAppSlim(allocator: std.mem.Allocator, io: std.Io, app_dir: std.Io.Dir, names: TemplateNames) !void {
-    const main_zig = try nativeMainZig(allocator, names);
+    const main_zig = try nativeMainZig(allocator);
     defer allocator.free(main_zig);
     const tests_zig = try nativeTestsZig(allocator, names);
     defer allocator.free(tests_zig);
@@ -558,7 +558,7 @@ fn writeNativeApp(allocator: std.mem.Allocator, io: std.Io, app_dir: std.Io.Dir,
     defer allocator.free(build_zig);
     const build_zon = try nativeBuildZon(allocator, names, framework_path);
     defer allocator.free(build_zon);
-    const main_zig = try nativeMainZig(allocator, names);
+    const main_zig = try nativeMainZig(allocator);
     defer allocator.free(main_zig);
     const tests_zig = try nativeTestsZig(allocator, names);
     defer allocator.free(tests_zig);
@@ -634,7 +634,7 @@ fn nativeBuildZon(allocator: std.mem.Allocator, names: TemplateNames, framework_
     return out.toOwnedSlice(allocator);
 }
 
-fn nativeMainZig(allocator: std.mem.Allocator, names: TemplateNames) ![]const u8 {
+fn nativeMainZig(allocator: std.mem.Allocator) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator,
@@ -657,18 +657,12 @@ fn nativeMainZig(allocator: std.mem.Allocator, names: TemplateNames) ![]const u8
         \\const window_width: f32 = 480;
         \\const window_height: f32 = 320;
         \\
-        \\const app_permissions = [_][]const u8{ native_sdk.security.permission_command, native_sdk.security.permission_view };
         \\const shell_views = [_]native_sdk.ShellView{
         \\    .{ .label = canvas_label, .kind = .gpu_surface, .fill = true, .role = "Counter canvas", .accessibility_label = "Counter", .gpu_backend = .metal, .gpu_pixel_format = .bgra8_unorm, .gpu_present_mode = .timer, .gpu_alpha_mode = .@"opaque", .gpu_color_space = .srgb, .gpu_vsync = true },
         \\};
         \\const shell_windows = [_]native_sdk.ShellWindow{.{
         \\    .label = "main",
-        \\    .title =
-    );
-    try out.appendSlice(allocator, " ");
-    try appendZigString(&out, allocator, names.display_name);
-    try out.appendSlice(allocator,
-        \\,
+        \\    .title = runner.manifestDefaults().window_title,
         \\    .width = window_width,
         \\    .height = window_height,
         \\    .views = &shell_views,
@@ -762,13 +756,9 @@ fn nativeMainZig(allocator: std.mem.Allocator, names: TemplateNames) ![]const u8
         \\    // heap-allocates and constructs everything in place, so neither
         \\    // ever rides the stack. Mutate `app_state.model` through the
         \\    // pointer before running if boot state is not the default.
+        \\    var run_options = try runner.manifestOptions(init);
         \\    const app_state = try CounterApp.create(std.heap.page_allocator, .{
-        \\        .name =
-    );
-    try out.appendSlice(allocator, " ");
-    try appendZigString(&out, allocator, names.package_name);
-    try out.appendSlice(allocator,
-        \\,
+        \\        .name = run_options.app_name,
         \\        .scene = shell_scene,
         \\        .canvas_label = canvas_label,
         \\        .update_fx = update,
@@ -777,33 +767,8 @@ fn nativeMainZig(allocator: std.mem.Allocator, names: TemplateNames) ![]const u8
         \\    defer app_state.destroy();
         \\    app_state.model = initialModel();
         \\
-        \\    try runner.runWithOptions(app_state.app(), .{
-        \\        .app_name =
-    );
-    try out.appendSlice(allocator, " ");
-    try appendZigString(&out, allocator, names.package_name);
-    try out.appendSlice(allocator,
-        \\,
-        \\        .window_title =
-    );
-    try out.appendSlice(allocator, " ");
-    try appendZigString(&out, allocator, names.display_name);
-    try out.appendSlice(allocator,
-        \\,
-        \\        .bundle_id =
-    );
-    try out.appendSlice(allocator, " ");
-    try appendZigString(&out, allocator, names.app_id);
-    try out.appendSlice(allocator,
-        \\,
-        \\        .icon_path = "assets/icon.png",
-        \\        .default_frame = geometry.RectF.init(0, 0, window_width, window_height),
-        \\        .js_window_api = false,
-        \\        .security = .{
-        \\            .permissions = &app_permissions,
-        \\            .navigation = .{ .allowed_origins = &.{ "zero://inline", "zero://app" } },
-        \\        },
-        \\    }, init);
+        \\    run_options.default_frame = geometry.RectF.init(0, 0, window_width, window_height);
+        \\    try runner.runWithOptions(app_state.app(), run_options, init);
         \\}
         \\
         \\test {
@@ -1350,7 +1315,7 @@ const TemplateNames = struct {
     }
 };
 
-fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: []const u8, frontend: Frontend) ![]const u8 {
+fn buildZig(allocator: std.mem.Allocator, framework_path: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
@@ -1392,8 +1357,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\const default_native_sdk_path =
     );
     try appendZigString(&out, allocator, framework_path);
-    try out.appendSlice(allocator, ";\nconst app_exe_name = ");
-    try appendZigString(&out, allocator, names.package_name);
+
     try out.appendSlice(allocator,
         \\;
         \\
@@ -1467,7 +1431,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    options.addOption(bool, "web_layer", web_layer);
         \\    const options_mod = options.createModule();
         \\
-        \\    const runner_mod = localModule(b, target, optimize, "src/runner.zig");
+        \\    const runner_mod = externalModule(b, target, optimize, native_sdk_path, "src/app_runner/root.zig");
         \\    runner_mod.addImport("native_sdk", native_sdk_mod);
         \\    runner_mod.addImport("build_options", options_mod);
         \\    runner_mod.addImport("app_manifest_zon", appManifestModule(b));
@@ -1481,7 +1445,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    if (app_config.sqlite_capability) addSqliteEngine(b, app_mod, native_sdk_path);
         \\    addMacosInfoPlist(b, app_mod, target, app_config);
         \\    const exe = b.addExecutable(.{
-        \\        .name = app_exe_name,
+        \\        .name = app_config.name,
         \\        .root_module = app_mod,
         \\        // Zig 0.16.0's self-hosted x86_64 backend (the Debug default)
         \\        // miscompiles the SysV C calling convention for the long
@@ -1538,7 +1502,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    // everything, the roles agree and the dev exe is reused as-is.
         \\    const package_exe = if (package_optimize == optimize) exe else pkg: {
         \\        const package_sdk_mod = nativeSdkModule(b, target, package_optimize, native_sdk_path);
-        \\        const package_runner_mod = localModule(b, target, package_optimize, "src/runner.zig");
+        \\        const package_runner_mod = externalModule(b, target, package_optimize, native_sdk_path, "src/app_runner/root.zig");
         \\        package_runner_mod.addImport("native_sdk", package_sdk_mod);
         \\        package_runner_mod.addImport("build_options", options_mod);
         \\        package_runner_mod.addImport("app_manifest_zon", appManifestModule(b));
@@ -1551,7 +1515,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\        if (app_config.sqlite_capability) addSqliteEngine(b, package_app_mod, native_sdk_path);
         \\        addMacosInfoPlist(b, package_app_mod, target, app_config);
         \\        const built = b.addExecutable(.{
-        \\            .name = app_exe_name,
+        \\            .name = app_config.name,
         \\            .root_module = package_app_mod,
         \\            // Same self-hosted x86_64 workaround as the dev exe above
         \\            // (only reachable when -Doptimize pins Debug for both roles).
@@ -1576,14 +1540,11 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\        "--manifest",
         \\        "app.json",
         \\        "--assets",
-    );
-    try appendZigString(&out, allocator, frontend.distDir());
-    try out.appendSlice(allocator,
-        \\,
+        \\        app_config.frontend_dist,
         \\        "--optimize",
         \\        package_optimize_name,
         \\        "--output",
-        \\        b.fmt("zig-out/package/{s}-0.1.0-{s}-{s}{s}", .{ app_exe_name, @tagName(package_target), package_optimize_name, packageSuffix(package_target) }),
+        \\        b.fmt("zig-out/package/{s}-{s}-{s}-{s}{s}", .{ app_config.name, app_config.version, @tagName(package_target), package_optimize_name, packageSuffix(package_target) }),
         \\        "--binary",
         \\    });
         \\    // The CLI resolves SDK-owned package inputs (the vendored WebView2
@@ -1665,7 +1626,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    const out = run.addOutputDirectoryArg("windows-resources");
         \\    run.addFileArg(windowsIconSource(b, native_sdk_path, config.icons));
         \\    run.addFileArg(nativeSdkPath(b, native_sdk_path, "assets/icon.ico"));
-        \\    run.addArgs(&.{ app_exe_name, config.display_name, config.version });
+        \\    run.addArgs(&.{ config.name, config.display_name, config.version });
         \\    if (config.publisher) |publisher| {
         \\        if (publisher.len > 0) run.addArg(publisher);
         \\    }
@@ -2131,6 +2092,8 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\/// layer kept — over-inclusion is a size cost, wrong exclusion is a
         \\/// broken app.
         \\const AppManifestBuildConfig = struct {
+        \\    name: []const u8 = "app",
+        \\    frontend_dist: []const u8 = "dist",
         \\    minimum_os_version: MinimumOsVersion = .{},
         \\    web_engine: WebEngineOption = .system,
         \\    cef_dir: []const u8 = "third_party/cef/macos",
@@ -2179,7 +2142,7 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\        dir: []const u8 = "third_party/cef/macos",
         \\        auto_install: bool = false,
         \\    } = .{},
-        \\    frontend: ?struct {} = null,
+        \\    frontend: ?struct { dist: []const u8 = "dist" } = null,
         \\    updates: ?struct {} = null,
         \\    shell: struct {
         \\        windows: []const struct {
@@ -2208,6 +2171,8 @@ fn buildZig(allocator: std.mem.Allocator, names: TemplateNames, framework_path: 
         \\    @setEvalBranchQuota(4000);
         \\    const raw = std.json.parseFromSliceLeaky(InferenceManifest, b.allocator, source, .{ .ignore_unknown_fields = true }) catch return fallback;
         \\    var config: AppManifestBuildConfig = .{
+        \\        .name = raw.name,
+        \\        .frontend_dist = if (raw.frontend) |frontend| frontend.dist else "dist",
         \\        .minimum_os_version = raw.minimum_os_version,
         \\        .web_engine = parseWebEngine(raw.web_engine) orelse .system,
         \\        .cef_dir = raw.cef.dir,
@@ -2374,1096 +2339,28 @@ fn buildZon(allocator: std.mem.Allocator, names: TemplateNames) ![]const u8 {
     return out.toOwnedSlice(allocator);
 }
 
-fn mainZig(allocator: std.mem.Allocator, names: TemplateNames, frontend: Frontend) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator,
-        \\const std = @import("std");
-        \\const runner = @import("runner");
-        \\const native_sdk = @import("native_sdk");
-        \\
-        \\pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
-        \\
-        \\const App = struct {
-        \\    env_map: *std.process.Environ.Map,
-        \\
-        \\    fn app(self: *@This()) native_sdk.App {
-        \\        return .{
-        \\            .context = self,
-        \\            .name =
-    );
-    try appendZigString(&out, allocator, names.package_name);
-    try out.appendSlice(allocator,
-        \\,
-        \\            .source = native_sdk.frontend.productionSource(.{ .dist =
-    );
-    try appendZigString(&out, allocator, frontend.distDir());
-    try out.appendSlice(allocator,
-        \\ }),
-        \\            .source_fn = source,
-        \\        };
-        \\    }
-        \\
-        \\    fn source(context: *anyopaque) anyerror!native_sdk.WebViewSource {
-        \\        const self: *@This() = @ptrCast(@alignCast(context));
-        \\        return native_sdk.frontend.sourceFromEnv(self.env_map, .{
-        \\            .dist =
-    );
-    try appendZigString(&out, allocator, frontend.distDir());
-    try out.appendSlice(allocator,
-        \\,
-        \\            .entry = "index.html",
-        \\        });
-        \\    }
-        \\};
-        \\
-        \\const dev_origins = [_][]const u8{ "zero://app", "zero://inline",
-    );
-    const dev_origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{s}", .{frontend.devPort()});
-    defer allocator.free(dev_origin);
-    try out.appendSlice(allocator, " ");
-    try appendZigString(&out, allocator, dev_origin);
-    try out.appendSlice(allocator,
-        \\ };
-        \\
-        \\pub fn main(init: std.process.Init) !void {
-        \\    var app = App{ .env_map = init.environ_map };
-        \\    try runner.runWithOptions(app.app(), .{
-        \\        .app_name =
-    );
-    try appendZigString(&out, allocator, names.display_name);
-    try out.appendSlice(allocator,
-        \\,
-        \\        .window_title =
-    );
-    try appendZigString(&out, allocator, names.display_name);
-    try out.appendSlice(allocator,
-        \\,
-        \\        .bundle_id =
-    );
-    try appendZigString(&out, allocator, names.app_id);
-    try out.appendSlice(allocator,
-        \\,
-        \\        .icon_path = "assets/icon.png",
-        \\        .security = .{
-        \\            .navigation = .{ .allowed_origins = &dev_origins },
-        \\        },
-        \\    }, init);
-        \\}
-        \\
-        \\test "app name is configured" {
-        \\    try std.testing.expectEqualStrings(
-    );
-    try appendZigString(&out, allocator, names.package_name);
-    try out.appendSlice(allocator,
-        \\,
-    );
-    try appendZigString(&out, allocator, names.package_name);
-    try out.appendSlice(allocator,
-        \\);
-        \\}
-        \\
-    );
-    return out.toOwnedSlice(allocator);
-}
-
-fn runnerZig() []const u8 {
+fn mainZig() []const u8 {
     return
     \\const std = @import("std");
-    \\const build_options = @import("build_options");
+    \\const runner = @import("runner");
     \\const native_sdk = @import("native_sdk");
-    \\const app_manifest = @import("app_manifest_zon");
-    \\const built_relational_migrations = @import("relational_migrations");
-    \\const manifest_commands = if (@hasField(@TypeOf(app_manifest), "commands")) app_manifest.commands else .{};
-    \\const manifest_shortcuts = if (@hasField(@TypeOf(app_manifest), "shortcuts")) app_manifest.shortcuts else .{};
-    \\const manifest_menus = if (@hasField(@TypeOf(app_manifest), "menus")) app_manifest.menus else .{};
-    \\const manifest_windows = if (@hasField(@TypeOf(app_manifest), "windows")) app_manifest.windows else .{};
     \\
-    \\fn manifestImagePixelBudget() usize {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "images")) return native_sdk.max_registered_canvas_image_pixel_bytes;
-    \\    if (comptime !@hasField(@TypeOf(app_manifest.images), "max_image_pixel_bytes")) return native_sdk.max_registered_canvas_image_pixel_bytes;
-    \\    return app_manifest.images.max_image_pixel_bytes;
+    \\pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
+    \\
+    \\pub fn main(init: std.process.Init) !void {
+    \\    var options = try runner.manifestOptions(init);
+    \\    // Customize options here before Frontend.init copies the security policy.
+    \\    var frontend = try runner.Frontend.init(init, options);
+    \\    defer frontend.deinit();
+    \\    options.bridge = frontend.bridge(options.builtin_bridge);
+    \\    try runner.runWithOptions(frontend.app(options), options, init);
     \\}
     \\
-    \\pub const StdoutTraceSink = struct {
-    \\    pub fn sink(self: *StdoutTraceSink) native_sdk.trace.Sink {
-    \\        return .{ .context = self, .write_fn = write };
-    \\    }
-    \\
-    \\    fn write(context: *anyopaque, record: native_sdk.trace.Record) native_sdk.trace.WriteError!void {
-    \\        _ = context;
-    \\        if (!shouldTrace(record)) return;
-    \\        // Never fail on an oversized record: logging failures must
-    \\        // degrade (truncated output), not fail dispatch upstream.
-    \\        var buffer: [4096]u8 = undefined;
-    \\        std.debug.print("{s}\n", .{native_sdk.trace.formatTextBounded(record, &buffer)});
-    \\    }
-    \\};
-    \\
-    \\pub const RunOptions = struct {
-    \\    app_name: []const u8,
-    \\    window_title: []const u8 = "",
-    \\    bundle_id: []const u8,
-    \\    icon_path: []const u8 = "assets/icon.png",
-    \\    bridge: ?native_sdk.BridgeDispatcher = null,
-    \\    builtin_bridge: native_sdk.BridgePolicy = .{},
-    \\    security: native_sdk.SecurityPolicy = .{},
-    \\    js_window_api: bool = false,
-    \\    commands: ?[]const native_sdk.Command = null,
-    \\    menus: ?[]const native_sdk.Menu = null,
-    \\    shortcuts: ?[]const native_sdk.Shortcut = null,
-    \\    record_store: ?native_sdk.RecordStoreBinding = null,
-    \\    relational_store: ?native_sdk.RelationalStoreBinding = null,
-    \\    file_access: ?native_sdk.FileAccessBinding = null,
-    \\    file_access_enforce: bool = true,
-    \\    /// Explicit compatibility capability for an app's former data identity.
-    \\    legacy_data_directory: bool = false,
-    \\    relational_migrations: []const native_sdk.relational_store.Migration = &built_relational_migrations.migrations,
-    \\    /// The app's directories, resolved once by `runWithOptions`
-    \\    /// (`--native-data-dir` / NATIVE_SDK_DATA_DIR, else the platform
-    \\    /// conventions). Every path the runner uses comes from it.
-    \\    app_data: ?*const native_sdk.app_dirs.AppData = null,
-    \\
-    \\    fn appInfo(self: RunOptions, buffers: *StateBuffers) native_sdk.AppInfo {
-    \\        var info: native_sdk.AppInfo = .{
-    \\            .app_name = self.app_name,
-    \\            .display_name = manifestStringField("display_name"),
-    \\            .version = manifestStringField("version"),
-    \\            .description = manifestStringField("description"),
-    \\            .has_web_content = manifestHasWebContent(),
-    \\            .webview_inspection = if (@hasDecl(build_options, "webview_inspection"))
-    \\                build_options.webview_inspection orelse (@import("builtin").mode == .Debug)
-    \\            else
-    \\                @import("builtin").mode == .Debug,
-    \\            .webview_browser_shortcuts = manifestWebViewSetting("browser_shortcuts", true),
-    \\            .webview_context_menu = manifestWebViewContextMenu(),
-    \\            .webview_zoom = manifestWebViewSetting("zoom", false),
-    \\            .webview_swipe_navigation = manifestWebViewSetting("swipe_navigation", false),
-    \\            .webview_downloads = manifestWebViewDownloads(),
-    \\            .webview_permissions = manifestWebViewPermissions(),
-    \\            .declares_tray = manifestDeclaresTrayCapability(),
-    \\            .dock_visible = manifestDockVisible(),
-    \\            .window_title = self.window_title,
-    \\            .bundle_id = self.bundle_id,
-    \\            .icon_path = self.icon_path,
-    \\            .update_feed_url = manifestUpdateString("feed_url"),
-    \\            .update_channels = manifestUpdateChannels(),
-    \\            .update_state_dir = if (self.app_data) |data| data.state else null,
-    \\            .update_public_key = manifestUpdatePublicKeys(),
-    \\            .update_check_on_start = manifestUpdateCheckOnStart(),
-    \\            .update_mode = manifestUpdateMode(),
-    \\            .web_profile = if (self.app_data) |data| .resolved(data.isOverride(), data.web_profile) else .unresolved,
-    \\        };
-    \\        const windows = manifestWindowOptions(buffers);
-    \\        if (windows.len > 0) {
-    \\            info.main_window = windows[0];
-    \\            info.windows = windows;
-    \\        } else {
-    \\            // Scene-first apps declare their one window under
-    \\            // `.shell.windows` — the startup window the host creates
-    \\            // adopts that declaration when the scene loads, but its
-    \\            // CHROME is fixed at create time, so the manifest's
-    \\            // titlebar style threads through here. Same for visibility:
-    \\            // a canvas-first startup window is created ordered-out and
-    \\            // shown after its first canvas frame presents, so launch
-    \\            // never flashes a blank window.
-    \\            info.main_window.default_frame = manifestShellStartupFrame(info.main_window.default_frame);
-    \\            info.main_window.restore_state = manifestShellStartupRestoreState(info.main_window.restore_state);
-    \\            info.main_window.titlebar = manifestShellStartupTitlebar();
-    \\            info.main_window.resizable = manifestShellStartupResizable();
-    \\            info.main_window.restore_policy = manifestShellStartupRestorePolicy(info.main_window.restore_policy);
-    \\            info.main_window.initial_placement = manifestShellStartupInitialPlacement(info.main_window.initial_placement);
-    \\            info.main_window.show = manifestShellStartupShowMode();
-    \\            info.main_window.transparent = manifestShellStartupBool("transparent", false);
-    \\            info.main_window.always_on_top = manifestShellStartupBool("always_on_top", false);
-    \\            info.main_window.click_through = manifestShellStartupBool("click_through", false);
-    \\            info.main_window.activate_on_show = manifestShellStartupBool("activate_on_show", true);
-    \\            info.main_window.allows_fullscreen = manifestShellStartupBool("allows_fullscreen", true);
-    \\            info.main_window.window_drag_regions = manifestShellStartupBool("window_drag_regions", false);
-    \\            // Min-size floors ride the create call like the titlebar:
-    \\            // the scene re-applies size/title later, but the window's
-    \\            // enforced floor is host state from the first frame on.
-    \\            info.main_window.min_width = manifestShellStartupMinSize("min_width");
-    \\            info.main_window.min_height = manifestShellStartupMinSize("min_height");
-    \\            // Close handling is host window state like the titlebar:
-    \\            // the manifest's declaration rides the host create.
-    \\            info.main_window.close_policy = manifestShellStartupClosePolicy();
-    \\        }
-    \\        return info;
-    \\    }
-    \\
-    \\    fn resolvedShortcuts(self: RunOptions, storage: *ShortcutStorage) []const native_sdk.Shortcut {
-    \\        return self.shortcuts orelse storage.fromManifest();
-    \\    }
-    \\
-    \\    fn resolvedCommands(self: RunOptions, storage: *CommandStorage) []const native_sdk.Command {
-    \\        return self.commands orelse storage.fromManifest();
-    \\    }
-    \\
-    \\    fn resolvedMenus(self: RunOptions, storage: *MenuStorage) []const native_sdk.Menu {
-    \\        return self.menus orelse storage.fromManifest();
-    \\    }
-    \\};
-    \\
-    \\fn manifestStringField(comptime field: []const u8) []const u8 {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), field)) return "";
-    \\    const value = @field(app_manifest, field);
-    \\    if (comptime @TypeOf(value) == @TypeOf(null)) return "";
-    \\    return value;
+    \\test "production source uses the manifest entry" {
+    \\    const options = runner.manifestDefaults();
+    \\    const assets = options.frontendSource().asset_options.?;
+    \\    try std.testing.expectEqualStrings(options.frontend.entry, assets.entry);
     \\}
-    \\
-    \\fn manifestUpdateString(comptime field: []const u8) []const u8 {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "updates")) return "";
-    \\    const updates = app_manifest.updates;
-    \\    if (comptime !@hasField(@TypeOf(updates), field)) return "";
-    \\    const value = @field(updates, field);
-    \\    return switch (@typeInfo(@TypeOf(value))) {
-    \\        .optional => value orelse "",
-    \\        else => value,
-    \\    };
-    \\}
-    \\
-    \\fn manifestUpdateChannels() []const []const u8 {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "updates")) return &.{};
-    \\    if (comptime !@hasField(@TypeOf(app_manifest.updates), "channels")) return &.{};
-    \\    const names = comptime blk: {
-    \\        var list: [app_manifest.updates.channels.len][]const u8 = undefined;
-    \\        for (app_manifest.updates.channels, 0..) |name, i| list[i] = name;
-    \\        break :blk list;
-    \\    };
-    \\    return &names;
-    \\}
-    \\
-    \\fn manifestUpdateCheckOnStart() bool {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "updates")) return false;
-    \\    if (comptime !@hasField(@TypeOf(app_manifest.updates), "check_on_start")) return false;
-    \\    return app_manifest.updates.check_on_start;
-    \\}
-    \\
-    \\/// The trusted update keys the updater verifies feeds against:
-    \\/// `public_key` followed by any `public_keys`, comma-joined.
-    \\fn manifestUpdatePublicKeys() []const u8 {
-    \\    const primary = comptime manifestUpdateString("public_key");
-    \\    if (comptime primary.len == 0) return "";
-    \\    if (comptime !@hasField(@TypeOf(app_manifest.updates), "public_keys")) return primary;
-    \\    comptime var keys: []const u8 = primary;
-    \\    inline for (app_manifest.updates.public_keys) |key| keys = keys ++ "," ++ key;
-    \\    return keys;
-    \\}
-    \\
-    \\fn manifestUpdateMode() native_sdk.platform.UpdateMode {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "updates")) return .host;
-    \\    if (comptime !@hasField(@TypeOf(app_manifest.updates), "mode")) return .host;
-    \\    return comptime std.meta.stringToEnum(native_sdk.platform.UpdateMode, app_manifest.updates.mode) orelse
-    \\        @compileError("app manifest updates.mode must be \"host\" or \"app\"");
-    \\}
-    \\
-    \\/// Points the app-driven updater at this installation (see
-    \\/// `updater.configureApp`).
-    \\fn configureUpdates(app_info: *native_sdk.platform.AppInfo, environ_map: *std.process.Environ.Map) void {
-    \\    const host: native_sdk.updater.Host = comptime if (std.mem.eql(u8, build_options.platform, "windows"))
-    \\        .windows
-    \\    else if (std.mem.eql(u8, build_options.platform, "macos"))
-    \\        .macos_appkit
-    \\    else
-    \\        .other;
-    \\    native_sdk.updater.configureApp(host, app_info, environ_map);
-    \\}
-    \\
-    \\const CommandStorage = struct {
-    \\    commands: [native_sdk.app_manifest.max_commands]native_sdk.Command = undefined,
-    \\
-    \\    fn fromManifest(self: *CommandStorage) []const native_sdk.Command {
-    \\        comptime {
-    \\            if (manifest_commands.len > native_sdk.app_manifest.max_commands) {
-    \\                @compileError("app.zon defines too many commands");
-    \\            }
-    \\        }
-    \\
-    \\        inline for (manifest_commands, 0..) |command, index| {
-    \\            self.commands[index] = .{
-    \\                .id = command.id,
-    \\                .title = if (@hasField(@TypeOf(command), "title")) command.title else "",
-    \\                .enabled = if (@hasField(@TypeOf(command), "enabled")) command.enabled else true,
-    \\                .checked = if (@hasField(@TypeOf(command), "checked")) command.checked else false,
-    \\            };
-    \\        }
-    \\        return self.commands[0..manifest_commands.len];
-    \\    }
-    \\};
-    \\
-    \\const MenuStorage = struct {
-    \\    menus: [native_sdk.platform.max_menus]native_sdk.Menu = undefined,
-    \\    items: [native_sdk.platform.max_menu_items]native_sdk.MenuItem = undefined,
-    \\
-    \\    fn fromManifest(self: *MenuStorage) []const native_sdk.Menu {
-    \\        comptime {
-    \\            if (manifest_menus.len > native_sdk.platform.max_menus) {
-    \\                @compileError("app.zon defines too many menus");
-    \\            }
-    \\            var item_count: usize = 0;
-    \\            for (manifest_menus) |menu| {
-    \\                const items = if (@hasField(@TypeOf(menu), "items")) menu.items else .{};
-    \\                item_count += items.len;
-    \\            }
-    \\            if (item_count > native_sdk.platform.max_menu_items) {
-    \\                @compileError("app.zon defines too many menu items");
-    \\            }
-    \\        }
-    \\
-    \\        var item_index: usize = 0;
-    \\        inline for (manifest_menus, 0..) |menu, menu_index| {
-    \\            const items = if (@hasField(@TypeOf(menu), "items")) menu.items else .{};
-    \\            const first_item = item_index;
-    \\            inline for (items) |item| {
-    \\                self.items[item_index] = menuItem(item);
-    \\                item_index += 1;
-    \\            }
-    \\            self.menus[menu_index] = .{
-    \\                .title = menu.title,
-    \\                .items = self.items[first_item..item_index],
-    \\            };
-    \\        }
-    \\        return self.menus[0..manifest_menus.len];
-    \\    }
-    \\};
-    \\
-    \\const ShortcutStorage = struct {
-    \\    shortcuts: [native_sdk.platform.max_shortcuts]native_sdk.Shortcut = undefined,
-    \\
-    \\    fn fromManifest(self: *ShortcutStorage) []const native_sdk.Shortcut {
-    \\        comptime {
-    \\            if (manifest_shortcuts.len > native_sdk.platform.max_shortcuts) {
-    \\                @compileError("app.zon defines too many shortcuts");
-    \\            }
-    \\        }
-    \\
-    \\        inline for (manifest_shortcuts, 0..) |shortcut, index| {
-    \\            self.shortcuts[index] = .{
-    \\                .id = shortcut.id,
-    \\                .key = shortcut.key,
-    \\                .modifiers = shortcutModifiers(shortcut),
-    \\            };
-    \\        }
-    \\        return self.shortcuts[0..manifest_shortcuts.len];
-    \\    }
-    \\};
-    \\
-    \\fn manifestWindowOptions(buffers: *StateBuffers) []const native_sdk.WindowOptions {
-    \\    comptime {
-    \\        if (manifest_windows.len > native_sdk.platform.max_windows) {
-    \\            @compileError("app.zon defines too many windows");
-    \\        }
-    \\    }
-    \\
-    \\    inline for (manifest_windows, 0..) |window, index| {
-    \\        buffers.restored_windows[index] = manifestWindow(window, index);
-    \\    }
-    \\    return buffers.restored_windows[0..manifest_windows.len];
-    \\}
-    \\
-    \\fn manifestWindow(comptime window: anytype, comptime index: usize) native_sdk.WindowOptions {
-    \\    return .{
-    \\        .id = index + 1,
-    \\        .label = windowLabel(window, index),
-    \\        .title = windowTitle(window),
-    \\        .default_frame = native_sdk.geometry.RectF.init(
-    \\            windowFloat(window, "x", 0),
-    \\            windowFloat(window, "y", 0),
-    \\            windowFloat(window, "width", 720),
-    \\            windowFloat(window, "height", 480),
-    \\        ),
-    \\        .resizable = windowBool(window, "resizable", true),
-    \\        .restore_state = windowBool(window, "restore_state", true),
-    \\        .restore_policy = windowRestorePolicy(window),
-    \\        .initial_placement = if (windowHasExplicitOrigin(window)) .explicit else .default,
-    \\        .titlebar = windowTitlebarStyle(window),
-    \\        .show = if (windowBool(window, "initially_hidden", false)) .hidden else .immediate,
-    \\        .transparent = windowBool(window, "transparent", false),
-    \\        .always_on_top = windowBool(window, "always_on_top", false),
-    \\        .click_through = windowBool(window, "click_through", false),
-    \\        .activate_on_show = windowBool(window, "activate_on_show", true),
-    \\        .allows_fullscreen = windowBool(window, "allows_fullscreen", true),
-    \\        .window_drag_regions = windowBool(window, "window_drag_regions", false),
-    \\        .min_width = windowMinSize(window, "min_width"),
-    \\        .min_height = windowMinSize(window, "min_height"),
-    \\        .close_policy = windowClosePolicy(window),
-    \\    };
-    \\}
-    \\
-    \\fn windowLabel(comptime window: anytype, comptime index: usize) []const u8 {
-    \\    if (comptime @hasField(@TypeOf(window), "label")) return window.label;
-    \\    return if (index == 0) "main" else "window";
-    \\}
-    \\
-    \\fn windowTitle(comptime window: anytype) []const u8 {
-    \\    if (comptime !@hasField(@TypeOf(window), "title")) return "";
-    \\    const title = window.title;
-    \\    if (comptime @TypeOf(title) == @TypeOf(null)) return "";
-    \\    return title;
-    \\}
-    \\
-    \\fn windowFloat(comptime window: anytype, comptime field: []const u8, comptime default_value: f32) f32 {
-    \\    if (comptime @hasField(@TypeOf(window), field)) return @field(window, field);
-    \\    return default_value;
-    \\}
-    \\
-    \\fn windowBool(comptime window: anytype, comptime field: []const u8, comptime default_value: bool) bool {
-    \\    if (comptime @hasField(@TypeOf(window), field)) return @field(window, field);
-    \\    return default_value;
-    \\}
-    \\
-    \\fn windowRestorePolicy(comptime window: anytype) native_sdk.WindowRestorePolicy {
-    \\    if (comptime !@hasField(@TypeOf(window), "restore_policy")) return .clamp_to_visible_screen;
-    \\    const value = window.restore_policy;
-    \\    if (comptime std.mem.eql(u8, value, "clamp_to_visible_screen")) return .clamp_to_visible_screen;
-    \\    if (comptime std.mem.eql(u8, value, "center_on_primary")) return .center_on_primary;
-    \\    @compileError("unknown app.zon window restore_policy");
-    \\}
-    \\
-    \\fn windowHasExplicitOrigin(comptime window: anytype) bool {
-    \\    return @hasField(@TypeOf(window), "x") or @hasField(@TypeOf(window), "y");
-    \\}
-    \\
-    \\/// The host creates the first scene window before the scene loads, so its
-    \\/// authored frame must ride AppInfo with the other creation-time options.
-    \\/// Omitted fields preserve the direct runner fallback independently.
-    \\fn manifestShellStartupFrame(fallback: native_sdk.geometry.RectF) native_sdk.geometry.RectF {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "shell")) return fallback;
-    \\    const shell = app_manifest.shell;
-    \\    if (comptime !@hasField(@TypeOf(shell), "windows")) return fallback;
-    \\    if (comptime shell.windows.len == 0) return fallback;
-    \\    const window = shell.windows[0];
-    \\    return native_sdk.geometry.RectF.init(
-    \\        windowFloatFallback(window, "x", fallback.x),
-    \\        windowFloatFallback(window, "y", fallback.y),
-    \\        windowFloatFallback(window, "width", fallback.width),
-    \\        windowFloatFallback(window, "height", fallback.height),
-    \\    );
-    \\}
-    \\
-    \\fn windowFloatFallback(comptime window: anytype, comptime field: []const u8, fallback: f32) f32 {
-    \\    if (comptime @hasField(@TypeOf(window), field)) return @field(window, field);
-    \\    return fallback;
-    \\}
-    \\
-    \\fn manifestShellStartupRestoreState(fallback: bool) bool {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "shell")) return fallback;
-    \\    const shell = app_manifest.shell;
-    \\    if (comptime !@hasField(@TypeOf(shell), "windows")) return fallback;
-    \\    if (comptime shell.windows.len == 0) return fallback;
-    \\    const window = shell.windows[0];
-    \\    if (comptime @hasField(@TypeOf(window), "restore_state")) return window.restore_state;
-    \\    return fallback;
-    \\}
-    \\
-    \\fn manifestShellStartupRestorePolicy(fallback: native_sdk.WindowRestorePolicy) native_sdk.WindowRestorePolicy {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "shell")) return fallback;
-    \\    const shell = app_manifest.shell;
-    \\    if (comptime !@hasField(@TypeOf(shell), "windows")) return fallback;
-    \\    if (comptime shell.windows.len == 0) return fallback;
-    \\    const window = shell.windows[0];
-    \\    if (comptime !@hasField(@TypeOf(window), "restore_policy")) return fallback;
-    \\    return windowRestorePolicy(window);
-    \\}
-    \\
-    \\fn manifestShellStartupInitialPlacement(fallback: native_sdk.WindowInitialPlacement) native_sdk.WindowInitialPlacement {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "shell")) return fallback;
-    \\    const shell = app_manifest.shell;
-    \\    if (comptime !@hasField(@TypeOf(shell), "windows")) return fallback;
-    \\    if (comptime shell.windows.len == 0) return fallback;
-    \\    return if (windowHasExplicitOrigin(shell.windows[0])) .explicit else fallback;
-    \\}
-    \\
-    \\/// Window-enforced content min-size floor from app.zon. Validated at
-    \\/// comptime like the titlebar style: a negative floor is an authoring
-    \\/// error, not a silent clamp.
-    \\fn windowMinSize(comptime window: anytype, comptime field: []const u8) f32 {
-    \\    const value: f32 = comptime windowFloat(window, field, 0);
-    \\    comptime {
-    \\        if (!(value >= 0)) @compileError("app.zon window " ++ field ++ " must be non-negative");
-    \\    }
-    \\    return value;
-    \\}
-    \\
-    \\fn windowTitlebarStyle(comptime window: anytype) native_sdk.WindowTitlebarStyle {
-    \\    if (comptime !@hasField(@TypeOf(window), "titlebar")) return .standard;
-    \\    const value = window.titlebar;
-    \\    if (comptime std.mem.eql(u8, value, "standard")) return .standard;
-    \\    if (comptime std.mem.eql(u8, value, "hidden_inset")) return .hidden_inset;
-    \\    if (comptime std.mem.eql(u8, value, "hidden_inset_tall")) return .hidden_inset_tall;
-    \\    if (comptime std.mem.eql(u8, value, "chromeless")) return .chromeless;
-    \\    @compileError("unknown app.zon window titlebar style");
-    \\}
-    \\
-    \\/// The startup window's titlebar style for scene-first apps: app.zon's
-    \\/// `.shell.windows[0].titlebar`. Chrome cannot change after the host
-    \\/// creates the window, so it must ride the create call — unlike
-    \\/// size/title, which the loading scene re-applies.
-    \\fn manifestShellStartupTitlebar() native_sdk.WindowTitlebarStyle {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "shell")) return .standard;
-    \\    const shell = app_manifest.shell;
-    \\    if (comptime !@hasField(@TypeOf(shell), "windows")) return .standard;
-    \\    if (comptime shell.windows.len == 0) return .standard;
-    \\    return windowTitlebarStyle(shell.windows[0]);
-    \\}
-    \\
-    \\/// The startup window's resizability for scene-first apps: like the
-    \\/// titlebar style, resizable is window chrome fixed at create time.
-    \\fn manifestShellStartupResizable() bool {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "shell")) return true;
-    \\    const shell = app_manifest.shell;
-    \\    if (comptime !@hasField(@TypeOf(shell), "windows")) return true;
-    \\    if (comptime shell.windows.len == 0) return true;
-    \\    return windowBool(shell.windows[0], "resizable", true);
-    \\}
-    \\
-    \\/// One creation-time boolean from app.zon's first shell window.
-    \\fn manifestShellStartupBool(comptime field: []const u8, comptime default_value: bool) bool {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "shell")) return default_value;
-    \\    const shell = app_manifest.shell;
-    \\    if (comptime !@hasField(@TypeOf(shell), "windows")) return default_value;
-    \\    if (comptime shell.windows.len == 0) return default_value;
-    \\    return windowBool(shell.windows[0], field, default_value);
-    \\}
-    \\
-    \\/// The startup window's close policy for scene-first apps: app.zon's
-    \\/// `.shell.windows[0].close_policy`. Like the titlebar, close handling
-    \\/// is host window state fixed at create time.
-    \\fn manifestShellStartupClosePolicy() native_sdk.WindowClosePolicy {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "shell")) return .quit;
-    \\    const shell = app_manifest.shell;
-    \\    if (comptime !@hasField(@TypeOf(shell), "windows")) return .quit;
-    \\    if (comptime shell.windows.len == 0) return .quit;
-    \\    return windowClosePolicy(shell.windows[0]);
-    \\}
-    \\
-    \\/// The startup window's content min-size floor for scene-first apps:
-    \\/// app.zon's `.shell.windows[0].min_width`/`.min_height` (0 = none).
-    \\fn manifestShellStartupMinSize(comptime field: []const u8) f32 {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "shell")) return 0;
-    \\    const shell = app_manifest.shell;
-    \\    if (comptime !@hasField(@TypeOf(shell), "windows")) return 0;
-    \\    if (comptime shell.windows.len == 0) return 0;
-    \\    return windowMinSize(shell.windows[0], field);
-    \\}
-    \\
-    \\/// Present-before-show for the STARTUP window: when app.zon's first
-    \\/// shell window hosts a canvas (`gpu_surface` view), the host creates
-    \\/// it ordered-out and it becomes visible after the first canvas frame
-    \\/// presents. Webview-first startup windows keep immediate visibility.
-    \\fn manifestShellStartupShowMode() native_sdk.WindowShowMode {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "shell")) return .immediate;
-    \\    const shell = app_manifest.shell;
-    \\    if (comptime !@hasField(@TypeOf(shell), "windows")) return .immediate;
-    \\    if (comptime shell.windows.len == 0) return .immediate;
-    \\    const window = shell.windows[0];
-    \\    if (comptime windowBool(window, "initially_hidden", false)) return .hidden;
-    \\    if (comptime !@hasField(@TypeOf(window), "views")) return .immediate;
-    \\    inline for (window.views) |view| {
-    \\        if (comptime @hasField(@TypeOf(view), "kind")) {
-    \\            if (comptime std.mem.eql(u8, view.kind, "gpu_surface")) return .on_first_present;
-    \\        }
-    \\    }
-    \\    return .immediate;
-    \\}
-    \\
-    \\/// What the window's close affordance does, from app.zon. `.hide` is
-    \\/// validated against the TARGET platform at comptime: a host with no
-    \\/// affordance to bring a hidden window back (GTK has no status item;
-    \\/// windows without a declared tray, since hiding removes the taskbar
-    \\/// entry and windows has no dock) refuses the declaration here, at
-    \\/// build time, instead of stranding a hidden window at runtime.
-    \\fn windowClosePolicy(comptime window: anytype) native_sdk.WindowClosePolicy {
-    \\    if (comptime !@hasField(@TypeOf(window), "close_policy")) return .quit;
-    \\    const value = window.close_policy;
-    \\    if (comptime std.mem.eql(u8, value, "quit")) return .quit;
-    \\    if (comptime std.mem.eql(u8, value, "hide")) {
-    \\        if (comptime std.mem.eql(u8, build_options.platform, "linux")) {
-    \\            @compileError("app.zon window close_policy \"hide\" is not supported on linux: the GTK host has no status item (tray), so nothing could bring the hidden window back - declare \"quit\" (the default), or scope the .hide declaration to macos/windows builds");
-    \\        }
-    \\        if (comptime std.mem.eql(u8, build_options.platform, "windows")) {
-    \\            if (comptime !manifestDeclaresTrayCapability()) {
-    \\                @compileError("app.zon window close_policy \"hide\" on windows requires the \"tray\" capability: hiding removes the taskbar entry and windows has no dock-reopen path, so only a status item (tray) could bring the hidden window back - add \"tray\" to .capabilities and install a status item, or declare \"quit\" (the default); macos needs no capability because the dock reopen path always exists");
-    \\            }
-    \\        }
-    \\        return .hide;
-    \\    }
-    \\    @compileError("unknown app.zon window close_policy - supported values: \"quit\" (close really closes; the default) and \"hide\" (the menu-bar-app shape: close hides the window and the app keeps running)");
-    \\}
-    \\
-    \\/// Whether app.zon declares the "tray" capability — the status item
-    \\/// `.hide` leans on where the OS has no built-in re-show affordance.
-    \\/// Evaluated at comptime over the manifest import, like the web scan.
-    \\fn manifestDeclaresTrayCapability() bool {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "capabilities")) return false;
-    \\    inline for (app_manifest.capabilities) |capability| {
-    \\        const name: []const u8 = capability;
-    \\        if (comptime std.mem.eql(u8, name, "tray")) return true;
-    \\    }
-    \\    return false;
-    \\}
-    \\
-    \\fn manifestDockVisible() bool {
-    \\    const visible = if (comptime @hasField(@TypeOf(app_manifest), "dock_visible")) app_manifest.dock_visible else true;
-    \\    if (comptime !visible and !manifestDeclaresTrayCapability()) {
-    \\        @compileError("app.zon dock_visible = false requires the \"tray\" capability: an accessory app has no Dock/app-switcher route back to hidden windows - add \"tray\" to .capabilities and install a status item, or keep dock_visible = true (the default)");
-    \\    }
-    \\    return visible;
-    \\}
-    \\
-    \\fn manifestWebViewSetting(comptime name: []const u8, comptime default_value: bool) bool {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "webview")) return default_value;
-    \\    if (comptime !@hasField(@TypeOf(app_manifest.webview), name)) return default_value;
-    \\    return @field(app_manifest.webview, name);
-    \\}
-    \\
-    \\fn manifestWebViewContextMenu() native_sdk.platform.WebViewContextMenu {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "webview")) return .browser;
-    \\    if (comptime !@hasField(@TypeOf(app_manifest.webview), "context_menu")) return .browser;
-    \\    return comptime std.meta.stringToEnum(native_sdk.platform.WebViewContextMenu, app_manifest.webview.context_menu) orelse
-    \\        @compileError("app manifest webview.context_menu must be \"browser\", \"edit\" or \"none\"");
-    \\}
-    \\
-    \\fn manifestWebViewDownloads() native_sdk.platform.WebViewDownloads {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "webview")) return .ask;
-    \\    if (comptime !@hasField(@TypeOf(app_manifest.webview), "downloads")) return .ask;
-    \\    return comptime std.meta.stringToEnum(native_sdk.platform.WebViewDownloads, app_manifest.webview.downloads) orelse
-    \\        @compileError("app manifest webview.downloads must be \"ask\", \"downloads_folder\" or \"deny\"");
-    \\}
-    \\
-    \\fn manifestWebViewPermissions() native_sdk.platform.WebViewPermissions {
-    \\    comptime var permissions: native_sdk.platform.WebViewPermissions = .{};
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "webview")) return permissions;
-    \\    if (comptime !@hasField(@TypeOf(app_manifest.webview), "permissions")) return permissions;
-    \\    inline for (comptime std.meta.fields(native_sdk.platform.WebViewPermissions)) |field| {
-    \\        if (comptime @hasField(@TypeOf(app_manifest.webview.permissions), field.name)) {
-    \\            @field(permissions, field.name) = comptime std.meta.stringToEnum(native_sdk.platform.WebViewPermissionPolicy, @field(app_manifest.webview.permissions, field.name)) orelse
-    \\                @compileError("app manifest webview.permissions." ++ field.name ++ " must be \"ask\", \"allow\" or \"deny\"");
-    \\        }
-    \\    }
-    \\    return permissions;
-    \\}
-    \\
-    \\fn manifestDeclaresStore() bool {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "capabilities")) return false;
-    \\    inline for (app_manifest.capabilities) |capability| {
-    \\        const name: []const u8 = capability;
-    \\        if (comptime std.mem.eql(u8, name, "store")) return true;
-    \\    }
-    \\    return false;
-    \\}
-    \\
-    \\fn manifestDeclaresSqlite() bool {
-    \\    if (comptime !@hasField(@TypeOf(app_manifest), "capabilities")) return false;
-    \\    inline for (app_manifest.capabilities) |capability| {
-    \\        const name: []const u8 = capability;
-    \\        if (comptime std.mem.eql(u8, name, "sqlite")) return true;
-    \\    }
-    \\    return false;
-    \\}
-    \\
-    \\fn menuItem(comptime item: anytype) native_sdk.MenuItem {
-    \\    return .{
-    \\        .label = if (@hasField(@TypeOf(item), "label")) item.label else "",
-    \\        .command = if (@hasField(@TypeOf(item), "command")) item.command else "",
-    \\        .key = if (@hasField(@TypeOf(item), "key")) item.key else "",
-    \\        .modifiers = shortcutModifiers(item),
-    \\        .separator = if (@hasField(@TypeOf(item), "separator")) item.separator else false,
-    \\        .enabled = if (@hasField(@TypeOf(item), "enabled")) item.enabled else true,
-    \\        .checked = if (@hasField(@TypeOf(item), "checked")) item.checked else false,
-    \\    };
-    \\}
-    \\
-    \\fn shortcutModifiers(comptime shortcut: anytype) native_sdk.ShortcutModifiers {
-    \\    const values = if (@hasField(@TypeOf(shortcut), "modifiers")) shortcut.modifiers else .{};
-    \\    var modifiers: native_sdk.ShortcutModifiers = .{};
-    \\    inline for (values) |value| {
-    \\        const modifier: []const u8 = value;
-    \\        if (comptime std.mem.eql(u8, modifier, "primary")) {
-    \\            modifiers.primary = true;
-    \\        } else if (comptime std.mem.eql(u8, modifier, "command")) {
-    \\            modifiers.command = true;
-    \\        } else if (comptime std.mem.eql(u8, modifier, "control")) {
-    \\            modifiers.control = true;
-    \\        } else if (comptime std.mem.eql(u8, modifier, "option") or std.mem.eql(u8, modifier, "alt")) {
-    \\            modifiers.option = true;
-    \\        } else if (comptime std.mem.eql(u8, modifier, "shift")) {
-    \\            modifiers.shift = true;
-    \\        } else {
-    \\            @compileError("unknown app.zon shortcut modifier");
-    \\        }
-    \\    }
-    \\    return modifiers;
-    \\}
-    \\
-    \\pub fn runWithOptions(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    \\    if (build_options.debug_overlay) {
-    \\        std.debug.print("debug-overlay=true backend={s} web-engine={s} trace={s}\n", .{ build_options.platform, build_options.web_engine, build_options.trace });
-    \\    }
-    \\    // The one resolution of the app's directories: the platform
-    \\    // conventions, or a `--native-data-dir` / NATIVE_SDK_DATA_DIR root
-    \\    // (an unusable one ends the launch here with exit code 2).
-    \\    const data = native_sdk.app_dirs.app_data.forLaunch(init, .{
-    \\        .bundle_id = options.bundle_id,
-    \\        .app_name = options.app_name,
-    \\        .web_engine = if (comptime std.mem.eql(u8, build_options.web_engine, "chromium")) .chromium else .system,
-    \\    });
-    \\    const RecordStoreType = if (comptime manifestDeclaresStore()) native_sdk.RecordStore else void;
-    \\    var record_store_value: RecordStoreType = undefined;
-    \\    var record_store_open = false;
-    \\    var resolved_options = options;
-    \\    resolved_options.app_data = &data;
-    \\    var file_roots: [7][]const u8 = undefined;
-    \\    var file_root_count: usize = 0;
-    \\    if (data.all()) |dirs| {
-    \\        file_roots[0..6].* = .{ dirs.config, dirs.cache, dirs.data, dirs.state, dirs.logs, dirs.temp };
-    \\        file_root_count = 6;
-    \\    }
-    \\    if (options.legacy_data_directory) {
-    \\        if (data.legacy_data) |directory| {
-    \\            file_roots[file_root_count] = directory;
-    \\            file_root_count += 1;
-    \\        }
-    \\    }
-    \\    resolved_options.file_access = .{
-    \\        .roots = file_roots[0..file_root_count],
-    \\        .permitted = native_sdk.security.hasPermission(options.security.permissions, native_sdk.security.permission_filesystem),
-    \\        .enforce = options.file_access_enforce,
-    \\    };
-    \\    if (comptime manifestDeclaresStore()) {
-    \\        const app_data_dir = data.data orelse return error.StoreDataDirUnavailable;
-    \\        try std.Io.Dir.cwd().createDirPath(init.io, app_data_dir);
-    \\        record_store_value = try native_sdk.RecordStore.open(std.heap.page_allocator, app_data_dir);
-    \\        record_store_open = true;
-    \\        resolved_options.record_store = record_store_value.binding();
-    \\    }
-    \\    defer if (comptime manifestDeclaresStore()) {
-    \\        if (record_store_open) record_store_value.deinit();
-    \\    };
-    \\    const RelationalStoreType = if (comptime manifestDeclaresSqlite()) native_sdk.RelationalStore else void;
-    \\    var relational_store_value: RelationalStoreType = undefined;
-    \\    var relational_store_open = false;
-    \\    if (comptime manifestDeclaresSqlite()) {
-    \\        const app_data_dir = data.data orelse return error.SqliteDataDirUnavailable;
-    \\        try std.Io.Dir.cwd().createDirPath(init.io, app_data_dir);
-    \\        const open_result = try native_sdk.RelationalStore.openMigrated(std.heap.page_allocator, app_data_dir, options.relational_migrations);
-    \\        relational_store_value = switch (open_result.outcome) {
-    \\            .ok => open_result.database.?,
-    \\            .migrate_failed => return error.SqliteMigrationFailed,
-    \\            .version_unknown => return error.SqliteVersionUnknown,
-    \\        };
-    \\        relational_store_open = true;
-    \\        resolved_options.relational_store = relational_store_value.binding();
-    \\    }
-    \\    defer if (comptime manifestDeclaresSqlite()) {
-    \\        if (relational_store_open) relational_store_value.deinit();
-    \\    };
-    \\    if (comptime std.mem.eql(u8, build_options.platform, "macos")) {
-    \\        try runMacos(app, resolved_options, init);
-    \\    } else if (comptime std.mem.eql(u8, build_options.platform, "linux")) {
-    \\        try runLinux(app, resolved_options, init);
-    \\    } else if (comptime std.mem.eql(u8, build_options.platform, "windows")) {
-    \\        try runWindows(app, resolved_options, init);
-    \\    } else {
-    \\        try runNull(app, resolved_options, init);
-    \\    }
-    \\}
-    \\
-    \\fn runNull(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    \\    var buffers: StateBuffers = .{};
-    \\    var app_info = options.appInfo(&buffers);
-    \\    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
-    \\    // Heap wrapper, latch-gated free: worker threads hold this address
-    \\    // as the channel wake context and an abandoned wake call may
-    \\    // dereference it after this frame unwinds (see
-    \\    // `NullPlatform.createWithOptions`/`destroy`).
-    \\    const null_platform = try native_sdk.NullPlatform.createWithOptions(.{}, webEngine(), app_info);
-    \\    defer null_platform.destroy();
-    \\    var trace_sink = StdoutTraceSink{};
-    \\    var log_buffers: native_sdk.debug.LogPathBuffers = .{};
-    \\    const log_setup = native_sdk.debug.setupLoggingIn(init.io, init.environ_map, options.app_data.?.logs, &log_buffers) catch null;
-    \\    if (log_setup) |setup| native_sdk.debug.installPanicCapture(init.io, setup.paths);
-    \\    var file_trace_sink: native_sdk.debug.FileTraceSink = undefined;
-    \\    var fanout_sinks: [2]native_sdk.trace.Sink = undefined;
-    \\    var fanout_sink: native_sdk.debug.FanoutTraceSink = undefined;
-    \\    var runtime_trace_sink = trace_sink.sink();
-    \\    if (log_setup) |setup| {
-    \\        file_trace_sink = native_sdk.debug.FileTraceSink.init(init.io, setup.paths.log_dir, setup.paths.log_file, setup.format);
-    \\        fanout_sinks = .{ trace_sink.sink(), file_trace_sink.sink() };
-    \\        fanout_sink = .{ .sinks = &fanout_sinks };
-    \\        runtime_trace_sink = fanout_sink.sink();
-    \\    }
-    \\    var shortcut_storage: ShortcutStorage = .{};
-    \\    const shortcuts = options.resolvedShortcuts(&shortcut_storage);
-    \\    var menu_storage: MenuStorage = .{};
-    \\    const menus = options.resolvedMenus(&menu_storage);
-    \\    var command_storage: CommandStorage = .{};
-    \\    const commands = options.resolvedCommands(&command_storage);
-    \\    // The Runtime is over a megabyte, too large to keep on the main
-    \\    // thread's stack, so construct it on the heap.
-    \\    const runtime = try std.heap.page_allocator.create(native_sdk.Runtime);
-    \\    defer std.heap.page_allocator.destroy(runtime);
-    \\    native_sdk.Runtime.initAt(runtime, .{
-    \\        .platform = null_platform.platform(),
-    \\        .max_image_pixel_bytes = manifestImagePixelBudget(),
-    \\        .trace_sink = runtime_trace_sink,
-    \\        .log_path = if (log_setup) |setup| setup.paths.log_file else null,
-    \\        .bridge = options.bridge,
-    \\        .builtin_bridge = options.builtin_bridge,
-    \\        .security = options.security,
-    \\        .js_window_api = options.js_window_api,
-    \\        .web_layer = webLayerEnabled(),
-    \\        .commands = commands,
-    \\        .menus = menus,
-    \\        .shortcuts = shortcuts,
-    \\        .automation = if (build_options.automation) native_sdk.automation.Server.init(init.io, ".zig-cache/native-sdk-automation", app_info.resolvedWindowTitle()) else null,
-    \\        .window_state_store = store,
-    \\        .record_store = options.record_store,
-    \\        .relational_store = options.relational_store,
-    \\        .file_access = options.file_access,
-    \\        .environ = init.minimal.environ,
-    \\    });
-    \\
-    \\    buffers.traceFailures(runtime);
-    \\    try runtime.run(app);
-    \\}
-    \\
-    \\fn runMacos(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    \\    var buffers: StateBuffers = .{};
-    \\    var app_info = options.appInfo(&buffers);
-    \\    configureUpdates(&app_info, init.environ_map);
-    \\    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
-    \\    // Heap wrapper, latch-gated free: worker threads hold this address
-    \\    // as the channel wake context and an abandoned wake call may
-    \\    // dereference it after this frame unwinds (see
-    \\    // `MacPlatform.createWithOptions`/`destroy`).
-    \\    const mac_platform = try native_sdk.platform.macos.MacPlatform.createWithOptions(native_sdk.geometry.SizeF.init(720, 480), webEngine(), app_info);
-    \\    defer mac_platform.destroy();
-    \\    var trace_sink = StdoutTraceSink{};
-    \\    var log_buffers: native_sdk.debug.LogPathBuffers = .{};
-    \\    const log_setup = native_sdk.debug.setupLoggingIn(init.io, init.environ_map, options.app_data.?.logs, &log_buffers) catch null;
-    \\    if (log_setup) |setup| native_sdk.debug.installPanicCapture(init.io, setup.paths);
-    \\    var file_trace_sink: native_sdk.debug.FileTraceSink = undefined;
-    \\    var fanout_sinks: [2]native_sdk.trace.Sink = undefined;
-    \\    var fanout_sink: native_sdk.debug.FanoutTraceSink = undefined;
-    \\    var runtime_trace_sink = trace_sink.sink();
-    \\    if (log_setup) |setup| {
-    \\        file_trace_sink = native_sdk.debug.FileTraceSink.init(init.io, setup.paths.log_dir, setup.paths.log_file, setup.format);
-    \\        fanout_sinks = .{ trace_sink.sink(), file_trace_sink.sink() };
-    \\        fanout_sink = .{ .sinks = &fanout_sinks };
-    \\        runtime_trace_sink = fanout_sink.sink();
-    \\    }
-    \\    var shortcut_storage: ShortcutStorage = .{};
-    \\    const shortcuts = options.resolvedShortcuts(&shortcut_storage);
-    \\    var menu_storage: MenuStorage = .{};
-    \\    const menus = options.resolvedMenus(&menu_storage);
-    \\    var command_storage: CommandStorage = .{};
-    \\    const commands = options.resolvedCommands(&command_storage);
-    \\    // The Runtime is over a megabyte, too large to keep on the main
-    \\    // thread's stack, so construct it on the heap.
-    \\    const runtime = try std.heap.page_allocator.create(native_sdk.Runtime);
-    \\    defer std.heap.page_allocator.destroy(runtime);
-    \\    native_sdk.Runtime.initAt(runtime, .{
-    \\        .platform = mac_platform.platform(),
-    \\        .max_image_pixel_bytes = manifestImagePixelBudget(),
-    \\        .trace_sink = runtime_trace_sink,
-    \\        .log_path = if (log_setup) |setup| setup.paths.log_file else null,
-    \\        .bridge = options.bridge,
-    \\        .builtin_bridge = options.builtin_bridge,
-    \\        .security = options.security,
-    \\        .js_window_api = options.js_window_api,
-    \\        .web_layer = webLayerEnabled(),
-    \\        .commands = commands,
-    \\        .menus = menus,
-    \\        .shortcuts = shortcuts,
-    \\        .automation = if (build_options.automation) native_sdk.automation.Server.init(init.io, ".zig-cache/native-sdk-automation", app_info.resolvedWindowTitle()) else null,
-    \\        .window_state_store = store,
-    \\        .record_store = options.record_store,
-    \\        .relational_store = options.relational_store,
-    \\        .file_access = options.file_access,
-    \\        .environ = init.minimal.environ,
-    \\    });
-    \\
-    \\    buffers.traceFailures(runtime);
-    \\    try runtime.run(app);
-    \\}
-    \\
-    \\fn runLinux(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    \\    var buffers: StateBuffers = .{};
-    \\    var app_info = options.appInfo(&buffers);
-    \\    configureUpdates(&app_info, init.environ_map);
-    \\    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
-    \\    // Heap wrapper, latch-gated free: worker threads hold this address
-    \\    // as the channel wake context and an abandoned wake call may
-    \\    // dereference it after this frame unwinds (see
-    \\    // `LinuxPlatform.createWithOptions`/`destroy`).
-    \\    const linux_platform = try native_sdk.platform.linux.LinuxPlatform.createWithOptions(native_sdk.geometry.SizeF.init(720, 480), webEngine(), app_info);
-    \\    defer linux_platform.destroy();
-    \\    var trace_sink = StdoutTraceSink{};
-    \\    var log_buffers: native_sdk.debug.LogPathBuffers = .{};
-    \\    const log_setup = native_sdk.debug.setupLoggingIn(init.io, init.environ_map, options.app_data.?.logs, &log_buffers) catch null;
-    \\    if (log_setup) |setup| native_sdk.debug.installPanicCapture(init.io, setup.paths);
-    \\    var file_trace_sink: native_sdk.debug.FileTraceSink = undefined;
-    \\    var fanout_sinks: [2]native_sdk.trace.Sink = undefined;
-    \\    var fanout_sink: native_sdk.debug.FanoutTraceSink = undefined;
-    \\    var runtime_trace_sink = trace_sink.sink();
-    \\    if (log_setup) |setup| {
-    \\        file_trace_sink = native_sdk.debug.FileTraceSink.init(init.io, setup.paths.log_dir, setup.paths.log_file, setup.format);
-    \\        fanout_sinks = .{ trace_sink.sink(), file_trace_sink.sink() };
-    \\        fanout_sink = .{ .sinks = &fanout_sinks };
-    \\        runtime_trace_sink = fanout_sink.sink();
-    \\    }
-    \\    var shortcut_storage: ShortcutStorage = .{};
-    \\    const shortcuts = options.resolvedShortcuts(&shortcut_storage);
-    \\    var menu_storage: MenuStorage = .{};
-    \\    const menus = options.resolvedMenus(&menu_storage);
-    \\    var command_storage: CommandStorage = .{};
-    \\    const commands = options.resolvedCommands(&command_storage);
-    \\    // The Runtime is over a megabyte, too large to keep on the main
-    \\    // thread's stack, so construct it on the heap.
-    \\    const runtime = try std.heap.page_allocator.create(native_sdk.Runtime);
-    \\    defer std.heap.page_allocator.destroy(runtime);
-    \\    native_sdk.Runtime.initAt(runtime, .{
-    \\        .platform = linux_platform.platform(),
-    \\        .max_image_pixel_bytes = manifestImagePixelBudget(),
-    \\        .trace_sink = runtime_trace_sink,
-    \\        .log_path = if (log_setup) |setup| setup.paths.log_file else null,
-    \\        .bridge = options.bridge,
-    \\        .builtin_bridge = options.builtin_bridge,
-    \\        .security = options.security,
-    \\        .js_window_api = options.js_window_api,
-    \\        .web_layer = webLayerEnabled(),
-    \\        .commands = commands,
-    \\        .menus = menus,
-    \\        .shortcuts = shortcuts,
-    \\        .automation = if (build_options.automation) native_sdk.automation.Server.init(init.io, ".zig-cache/native-sdk-automation", app_info.resolvedWindowTitle()) else null,
-    \\        .window_state_store = store,
-    \\        .record_store = options.record_store,
-    \\        .relational_store = options.relational_store,
-    \\        .file_access = options.file_access,
-    \\        .environ = init.minimal.environ,
-    \\    });
-    \\
-    \\    buffers.traceFailures(runtime);
-    \\    try runtime.run(app);
-    \\}
-    \\
-    \\fn runWindows(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
-    \\    var buffers: StateBuffers = .{};
-    \\    var app_info = options.appInfo(&buffers);
-    \\    configureUpdates(&app_info, init.environ_map);
-    \\    const store = buffers.prepare(init.io, options.app_data.?.state, &app_info);
-    \\    // Heap wrapper, latch-gated free: worker threads hold this address
-    \\    // as the channel wake context and an abandoned wake call may
-    \\    // dereference it after this frame unwinds (see
-    \\    // `WindowsPlatform.createWithOptions`/`destroy`).
-    \\    const windows_platform = try native_sdk.platform.windows.WindowsPlatform.createWithOptions(native_sdk.geometry.SizeF.init(720, 480), webEngine(), app_info);
-    \\    defer windows_platform.destroy();
-    \\    var trace_sink = StdoutTraceSink{};
-    \\    var log_buffers: native_sdk.debug.LogPathBuffers = .{};
-    \\    const log_setup = native_sdk.debug.setupLoggingIn(init.io, init.environ_map, options.app_data.?.logs, &log_buffers) catch null;
-    \\    if (log_setup) |setup| native_sdk.debug.installPanicCapture(init.io, setup.paths);
-    \\    var file_trace_sink: native_sdk.debug.FileTraceSink = undefined;
-    \\    var fanout_sinks: [2]native_sdk.trace.Sink = undefined;
-    \\    var fanout_sink: native_sdk.debug.FanoutTraceSink = undefined;
-    \\    var runtime_trace_sink = trace_sink.sink();
-    \\    if (log_setup) |setup| {
-    \\        file_trace_sink = native_sdk.debug.FileTraceSink.init(init.io, setup.paths.log_dir, setup.paths.log_file, setup.format);
-    \\        fanout_sinks = .{ trace_sink.sink(), file_trace_sink.sink() };
-    \\        fanout_sink = .{ .sinks = &fanout_sinks };
-    \\        runtime_trace_sink = fanout_sink.sink();
-    \\    }
-    \\    var shortcut_storage: ShortcutStorage = .{};
-    \\    const shortcuts = options.resolvedShortcuts(&shortcut_storage);
-    \\    var menu_storage: MenuStorage = .{};
-    \\    const menus = options.resolvedMenus(&menu_storage);
-    \\    var command_storage: CommandStorage = .{};
-    \\    const commands = options.resolvedCommands(&command_storage);
-    \\    // The Runtime is over a megabyte, too large to keep on the main
-    \\    // thread's stack, so construct it on the heap.
-    \\    const runtime = try std.heap.page_allocator.create(native_sdk.Runtime);
-    \\    defer std.heap.page_allocator.destroy(runtime);
-    \\    native_sdk.Runtime.initAt(runtime, .{
-    \\        .platform = windows_platform.platform(),
-    \\        .max_image_pixel_bytes = manifestImagePixelBudget(),
-    \\        .trace_sink = runtime_trace_sink,
-    \\        .log_path = if (log_setup) |setup| setup.paths.log_file else null,
-    \\        .bridge = options.bridge,
-    \\        .builtin_bridge = options.builtin_bridge,
-    \\        .security = options.security,
-    \\        .js_window_api = options.js_window_api,
-    \\        .web_layer = webLayerEnabled(),
-    \\        .commands = commands,
-    \\        .menus = menus,
-    \\        .shortcuts = shortcuts,
-    \\        .automation = if (build_options.automation) native_sdk.automation.Server.init(init.io, ".zig-cache/native-sdk-automation", app_info.resolvedWindowTitle()) else null,
-    \\        .window_state_store = store,
-    \\        .record_store = options.record_store,
-    \\        .relational_store = options.relational_store,
-    \\        .file_access = options.file_access,
-    \\        .environ = init.minimal.environ,
-    \\    });
-    \\
-    \\    buffers.traceFailures(runtime);
-    \\    try runtime.run(app);
-    \\}
-    \\
-    \\fn shouldTrace(record: native_sdk.trace.Record) bool {
-    \\    if (comptime std.mem.eql(u8, build_options.trace, "off")) return false;
-    \\    if (comptime std.mem.eql(u8, build_options.trace, "all")) return true;
-    \\    if (comptime std.mem.eql(u8, build_options.trace, "events")) return true;
-    \\    return std.mem.indexOf(u8, record.name, build_options.trace) != null;
-    \\}
-    \\
-    \\fn webEngine() native_sdk.WebEngine {
-    \\    if (comptime std.mem.eql(u8, build_options.web_engine, "chromium")) return .chromium;
-    \\    return .system;
-    \\}
-    \\
-    \\/// Whether app.zon declares web content — the shared declare-to-use
-    \\/// contract (native_sdk.app_manifest.web_layer) over the comptime
-    \\/// manifest import: a .frontend block, the "webview" capability, a
-    \\/// .shell webview view, or .web_engine = "chromium". Hosts build
-    \\/// honest default menus from this — web items like Reload only exist
-    \\/// when a webview can answer them.
-    \\fn manifestHasWebContent() bool {
-    \\    return manifestWebDeclaration() != null;
-    \\}
-    \\
-    \\/// The first web declaration visible in app.zon, evaluated at
-    \\/// comptime. The engine input is the MANIFEST engine: the runner
-    \\/// never sees the -Dweb-engine flag, so an engine resolved to
-    \\/// Chromium by flag alone stays a configure-time error in build.zig,
-    \\/// which does see the flag.
-    \\fn manifestWebDeclaration() ?native_sdk.app_manifest.web_layer.Declaration {
-    \\    const engine: native_sdk.app_manifest.WebEngine = comptime blk: {
-    \\        if (!@hasField(@TypeOf(app_manifest), "web_engine")) break :blk .system;
-    \\        break :blk native_sdk.app_manifest.web_layer.parseWebEngine(app_manifest.web_engine) orelse .system;
-    \\    };
-    \\    return comptime native_sdk.app_manifest.web_layer.webDeclaration(app_manifest, engine);
-    \\}
-    \\
-    \\/// Whether this build ships the embedded web layer (build.zig's
-    \\/// -Dweb-layer inference); a build_options module that predates the
-    \\/// option keeps the layer — over-inclusion is safe.
-    \\fn webLayerEnabled() bool {
-    \\    if (comptime !@hasDecl(build_options, "web_layer")) return true;
-    \\    return build_options.web_layer;
-    \\}
-    \\
-    \\// A build that excludes the web layer while app.zon declares web use
-    \\// must fail at compile time: the declared webviews of a layerless
-    \\// host would otherwise only fail later, at runtime.
-    \\comptime {
-    \\    if (!webLayerEnabled()) {
-    \\        if (manifestWebDeclaration()) |declaration| {
-    \\            @compileError("this build excludes the web layer (-Dweb-layer=exclude) but app.zon declares web use (" ++ declaration.text() ++ "); remove the exclude or drop the web declaration");
-    \\        }
-    \\    }
-    \\}
-    \\
-    \\const StateBuffers = native_sdk.window_state.Startup;
     \\
     ;
 }
@@ -3492,8 +2389,15 @@ fn appJson(allocator: std.mem.Allocator, names: TemplateNames, frontend: Fronten
         \\    "version": "0.1.0",
         \\    "icons": ["assets/icon.png"],
         \\    "platforms": ["macos", "linux"],
-        \\    "permissions": [],
+        \\    "permissions": ["window"],
         \\    "capabilities": ["webview"],
+        \\    "bridge": {
+        \\        "commands": [
+        \\            { "name": "native-sdk.app.currentLaunch", "permissions": ["window"] },
+        \\            { "name": "native-sdk.app.nextLaunch", "permissions": ["window"] },
+        \\            { "name": "native-sdk.window.focus", "permissions": ["window"] }
+        \\        ]
+        \\    },
         \\    "frontend": {
         \\        "dist":
     );
@@ -3523,14 +2427,7 @@ fn appJson(allocator: std.mem.Allocator, names: TemplateNames, frontend: Fronten
         \\    },
         \\    "security": {
         \\        "navigation": {
-        \\            "allowed_origins": ["zero://app", "zero://inline",
-    );
-    try out.appendSlice(allocator, " ");
-    const dev_origin = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{s}", .{frontend.devPort()});
-    defer allocator.free(dev_origin);
-    try appendJsonString(&out, allocator, dev_origin);
-    try out.appendSlice(allocator,
-        \\],
+        \\            "allowed_origins": ["zero://app", "zero://inline"],
         \\            "external_links": { "action": "deny" }
         \\        }
         \\    },
@@ -3743,7 +2640,9 @@ fn nextPage(allocator: std.mem.Allocator, names: TemplateNames) ![]const u8 {
         \\  const [bridge, setBridge] = useState("checking...");
         \\
         \\  useEffect(() => {
-        \\    setBridge((window as any).zero ? "available" : "not enabled");
+        \\    const zero = (window as any).zero;
+        \\    setBridge(zero ? "available" : "not enabled");
+        \\    return zero?.app.onLaunch(() => zero.windows.focus("main"));
         \\  }, []);
         \\
         \\  return (
@@ -3838,6 +2737,9 @@ fn viteMainJs() []const u8 {
     \\
     \\bridgeStatus.textContent = hasBridge ? "available" : "not enabled";
     \\bridgeStatus.dataset.ready = "true";
+    \\
+    \\const unsubscribe = window.zero?.app.onLaunch(() => window.zero.windows.focus("main"));
+    \\if (import.meta.hot) import.meta.hot.dispose(() => unsubscribe?.());
     \\
     ;
 }
@@ -3994,7 +2896,9 @@ fn reactAppTsx(allocator: std.mem.Allocator, names: TemplateNames) ![]const u8 {
         \\  const [bridge, setBridge] = useState("checking...");
         \\
         \\  useEffect(() => {
-        \\    setBridge((window as any).zero ? "available" : "not enabled");
+        \\    const zero = (window as any).zero;
+        \\    setBridge(zero ? "available" : "not enabled");
+        \\    return zero?.app.onLaunch(() => zero.windows.focus("main"));
         \\  }, []);
         \\
         \\  return (
@@ -4112,6 +3016,7 @@ fn svelteAppComponent(names: TemplateNames) []const u8 {
     \\
     \\  onMount(() => {
     \\    bridge = window.zero ? "available" : "not enabled";
+    \\    return window.zero?.app.onLaunch(() => window.zero.windows.focus("main"));
     \\  });
     \\</script>
     \\
@@ -4208,13 +3113,16 @@ fn vueAppComponent(names: TemplateNames) []const u8 {
     _ = names;
     return
     \\<script setup>
-    \\import { ref, onMounted } from "vue";
+    \\import { ref, onMounted, onUnmounted } from "vue";
     \\
     \\const bridge = ref("checking...");
     \\
+    \\let unsubscribe;
     \\onMounted(() => {
     \\  bridge.value = window.zero ? "available" : "not enabled";
+    \\  unsubscribe = window.zero?.app.onLaunch(() => window.zero.windows.focus("main"));
     \\});
+    \\onUnmounted(() => unsubscribe?.());
     \\</script>
     \\
     \\<template>
@@ -4326,21 +3234,16 @@ fn readme(allocator: std.mem.Allocator, names: TemplateNames, framework_path: []
 }
 
 test "template strings are non-empty" {
-    const names = try TemplateNames.init(std.testing.allocator, "app");
-    defer names.deinit(std.testing.allocator);
-    const build_zig = try buildZig(std.testing.allocator, names, "..", .vite);
+    const build_zig = try buildZig(std.testing.allocator, "..");
     defer std.testing.allocator.free(build_zig);
-    const main_zig = try mainZig(std.testing.allocator, names, .vite);
-    defer std.testing.allocator.free(main_zig);
     try std.testing.expect(build_zig.len > 0);
-    try std.testing.expect(main_zig.len > 0);
-    try std.testing.expect(runnerZig().len > 0);
+    try std.testing.expect(mainZig().len > 0);
 }
 
 test "frontend build.zig stays standalone and resolves the macOS minimum with the SDK's floors" {
     const names = try TemplateNames.init(std.testing.allocator, "app");
     defer names.deinit(std.testing.allocator);
-    const build_zig = try buildZig(std.testing.allocator, names, "E:/sdk", .vite);
+    const build_zig = try buildZig(std.testing.allocator, "E:/sdk");
     defer std.testing.allocator.free(build_zig);
 
     // No package dependency: the SDK is reached through -Dnative-sdk-path.
@@ -4368,9 +3271,7 @@ test "frontend build.zig stays standalone and resolves the macOS minimum with th
 }
 
 test "frontend build.zig gives its Windows exes the SDK manifest, the app icon and version information" {
-    const names = try TemplateNames.init(std.testing.allocator, "app");
-    defer names.deinit(std.testing.allocator);
-    const build_zig = try buildZig(std.testing.allocator, names, "E:/sdk", .vite);
+    const build_zig = try buildZig(std.testing.allocator, "E:/sdk");
     defer std.testing.allocator.free(build_zig);
 
     // Common-controls v6 and per-monitor-v2 DPI awareness, as addApp declares them.
@@ -4385,7 +3286,7 @@ test "frontend build.zig gives its Windows exes the SDK manifest, the app icon a
     try std.testing.expect(std.mem.indexOf(u8, build_zig,
         \\    run.addFileArg(windowsIconSource(b, native_sdk_path, config.icons));
         \\    run.addFileArg(nativeSdkPath(b, native_sdk_path, "assets/icon.ico"));
-        \\    run.addArgs(&.{ app_exe_name, config.display_name, config.version });
+        \\    run.addArgs(&.{ config.name, config.display_name, config.version });
         \\    if (config.publisher) |publisher| {
         \\        if (publisher.len > 0) run.addArg(publisher);
         \\    }
@@ -4432,8 +3333,8 @@ test "writeDefaultApp emits Vite project files" {
     defer std.testing.allocator.free(build_zig_text);
     const main_zig_text = try readTestFile(std.testing.allocator, std.testing.io, destination, "src/main.zig");
     defer std.testing.allocator.free(main_zig_text);
-    const runner_zig_text = try readTestFile(std.testing.allocator, std.testing.io, destination, "src/runner.zig");
-    defer std.testing.allocator.free(runner_zig_text);
+    try std.testing.expectError(error.FileNotFound, readTestFile(std.testing.allocator, std.testing.io, destination, "src/runner.zig"));
+
     const package_json_text = try readTestFile(std.testing.allocator, std.testing.io, destination, "frontend/package.json");
     defer std.testing.allocator.free(package_json_text);
     const main_js_text = try readTestFile(std.testing.allocator, std.testing.io, destination, "frontend/src/main.js");
@@ -4538,124 +3439,12 @@ test "writeDefaultApp emits Vite project files" {
     // or the old single-mode name.
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "package.addFileArg(exe.getEmittedBin());") == null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "standardOptimizeOption") == null);
-    try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "frontend/dist") != null);
-    try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "127.0.0.1:5173") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "@import(\"app_manifest_zon\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "@import(\"relational_migrations\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "RelationalStore.openMigrated") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "commands: ?[]const native_sdk.Command = null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "resolvedCommands") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "menus: ?[]const native_sdk.Menu = null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "resolvedMenus") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "shortcuts: ?[]const native_sdk.Shortcut = null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "record_store: ?native_sdk.RecordStoreBinding = null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "fn manifestDeclaresStore()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".record_store = options.record_store") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "relational_store: ?native_sdk.RelationalStoreBinding = null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "fn manifestDeclaresSqlite()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".relational_store = options.relational_store") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "file_access: ?native_sdk.FileAccessBinding = null") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "file_access_enforce: bool = true") != null);
-    // Every path comes from the one startup resolution, which honors
-    // `--native-data-dir` / NATIVE_SDK_DATA_DIR; the hosts receive its web
-    // profile through AppInfo.
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "const data = native_sdk.app_dirs.app_data.forLaunch(init, .{") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".web_profile = if (self.app_data) |data| .resolved(data.isOverride(), data.web_profile) else .unresolved,") != null);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, runner_zig_text, "buffers.prepare(init.io, options.app_data.?.state, &app_info);"));
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, runner_zig_text, "setupLoggingIn(init.io, init.environ_map, options.app_data.?.logs, &log_buffers)"));
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "native_sdk.app_dirs.resolve") == null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".file_access = options.file_access") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "resolvedShortcuts") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "const manifest_windows") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "fn appInfo(self: RunOptions, buffers: *StateBuffers)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".version = manifestStringField(\"version\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".update_feed_url = manifestUpdateString(\"feed_url\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".update_public_key = manifestUpdatePublicKeys()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".update_check_on_start = manifestUpdateCheckOnStart()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".update_mode = manifestUpdateMode()") != null);
-    // Ejected apps configure the app-driven updater on every desktop
-    // platform.
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, runner_zig_text, "configureUpdates(&app_info, init.environ_map);"));
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "fn manifestWindowOptions") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.windows = windows") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "const StateBuffers = native_sdk.window_state.Startup;") != null);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, runner_zig_text, "buffers.traceFailures(runtime);"));
-    // The generated manifestWindow must thread every declarable window
-    // option into WindowOptions — a dropped field is a silent no-op for
-    // every `native create` app (the manifest accepts the declaration,
-    // the window ignores it). close_policy shipped with exactly that gap
-    // once; these pins hold the field AND the Linux comptime refusal (a
-    // .hide window with no tray to bring it back must fail the build,
-    // not strand a hidden window at runtime).
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".restore_policy = windowRestorePolicy(window)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".initial_placement = if (windowHasExplicitOrigin(window)) .explicit else .default") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".titlebar = windowTitlebarStyle(window)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".min_width = windowMinSize(window, \"min_width\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".min_height = windowMinSize(window, \"min_height\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".close_policy = windowClosePolicy(window)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "close_policy \\\"hide\\\" is not supported on linux") != null);
-    // The windows-conditional twin: `.hide` hides the taskbar entry and
-    // windows has no dock-reopen path, so the declaration requires the
-    // "tray" capability (the status item IS the re-show affordance).
-    // macOS regular apps have the Dock reopen path; accessory apps are
-    // separately required to declare a tray by manifestDockVisible.
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "close_policy \\\"hide\\\" on windows requires the \\\"tray\\\" capability") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "fn manifestDeclaresTrayCapability()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".declares_tray = manifestDeclaresTrayCapability()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "fn manifestDockVisible()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".dock_visible = manifestDockVisible()") != null);
-    // The manifest's `webview` settings reach the host like the SDK
-    // runner's.
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_browser_shortcuts = manifestWebViewSetting(\"browser_shortcuts\", true)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_context_menu = manifestWebViewContextMenu()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_zoom = manifestWebViewSetting(\"zoom\", false)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_swipe_navigation = manifestWebViewSetting(\"swipe_navigation\", false)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_downloads = manifestWebViewDownloads()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".webview_permissions = manifestWebViewPermissions()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "dock_visible = false requires the \\\"tray\\\" capability") != null);
-    // The scene-first twin: an app.zon that declares its one window under
-    // `.shell.windows` (the default `native init` shape) hits the
-    // windows.len == 0 branch, and the startup window's host-create state
-    // (chrome, resizability, show mode, min-size floor, close policy)
-    // must thread from the shell declaration exactly like the SDK runner
-    // — a generated runner without this threading silently keeps
-    // quit-on-close (and standard chrome) for every scene-first
-    // manifest. The close-policy helper reuses windowClosePolicy, so the
-    // shell path carries the same Linux comptime refusal pinned above.
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.main_window.titlebar = manifestShellStartupTitlebar()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.main_window.resizable = manifestShellStartupResizable()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.main_window.default_frame = manifestShellStartupFrame(info.main_window.default_frame)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "windowFloatFallback(window, \"x\", fallback.x)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.main_window.restore_state = manifestShellStartupRestoreState(info.main_window.restore_state)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "if (comptime @hasField(@TypeOf(window), \"restore_state\")) return window.restore_state") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.main_window.restore_policy = manifestShellStartupRestorePolicy(info.main_window.restore_policy)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.main_window.initial_placement = manifestShellStartupInitialPlacement(info.main_window.initial_placement)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "if (comptime !@hasField(@TypeOf(window), \"restore_policy\")) return fallback") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "return if (windowHasExplicitOrigin(shell.windows[0])) .explicit else fallback") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.main_window.show = manifestShellStartupShowMode()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.main_window.min_width = manifestShellStartupMinSize(\"min_width\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.main_window.min_height = manifestShellStartupMinSize(\"min_height\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "info.main_window.close_policy = manifestShellStartupClosePolicy()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "return windowClosePolicy(shell.windows[0])") != null);
-    // The Runtime is over a megabyte; the generated runner must heap-allocate
-    // it and construct in place, never build it by value on the stack.
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "std.heap.page_allocator.create(native_sdk.Runtime)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "defer std.heap.page_allocator.destroy(runtime)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "native_sdk.Runtime.initAt(runtime, .{") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "Runtime.init(.{") == null);
-    // Every generated desktop runner freezes the app.zon registered-image
-    // budget into Runtime options, with a compatibility fallback for
-    // manifests generated before the images block existed.
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "fn manifestImagePixelBudget() usize") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "@hasField(@TypeOf(app_manifest), \"images\")") != null);
-    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, runner_zig_text, ".max_image_pixel_bytes = manifestImagePixelBudget(),"));
-    // The generated runner consumes the same web-layer contract: the
-    // shared inference for honest menus, the build option threaded into
-    // every runtime init, and the comptime conflict guard.
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".has_web_content = manifestHasWebContent()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "native_sdk.app_manifest.web_layer.webDeclaration(app_manifest, engine)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, ".web_layer = webLayerEnabled(),") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runner_zig_text, "@compileError(\"this build excludes the web layer") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, build_zig_text, "native_sdk_path, \"src/app_runner/root.zig\""));
+    try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "src/runner.zig") == null);
+    try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "runner.manifestOptions(init)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "127.0.0.1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, app_zon_text, "\"allowed_origins\": [\"zero://app\", \"zero://inline\"]") != null);
+
     try std.testing.expect(std.mem.indexOf(u8, package_json_text, "\"vite\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, main_js_text, "window.zero") != null);
 
@@ -4684,9 +3473,10 @@ test "writeDefaultApp emits frontend-specific Next paths" {
 
     try std.testing.expect(std.mem.indexOf(u8, app_zon_text, "frontend/out") != null);
     try std.testing.expect(std.mem.indexOf(u8, app_zon_text, "127.0.0.1:3000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "frontend/out") != null);
-    try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "frontend/out") != null);
-    try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "127.0.0.1:3000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "app_config.frontend_dist") != null);
+    try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "runner.Frontend.init(init, options)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "127.0.0.1:3000") == null);
+
     try std.testing.expect(std.mem.indexOf(u8, tsconfig_text, "\"@/*\": [\"./app/*\"]") != null);
 }
 

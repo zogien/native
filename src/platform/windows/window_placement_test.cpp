@@ -391,6 +391,17 @@ void checkShows() {
     requireMaximizedOn(appWindow(id), "a hidden window opens maximized when focused");
     closeWindow(id);
 
+    step.store("focus after minimize");
+    for (bool maximized : {false, true}) {
+        id = createWindow(0, true, 220, 160, 500, 300, kInitialPlacementRestored, 0, kShowImmediate, maximized ? kFlagInitialMaximized : 0);
+        HWND hwnd = appWindow(id);
+        require(native_sdk_windows_minimize_window(fixture, id) == 1 && IsIconic(hwnd), "minimize before focus");
+        require(native_sdk_windows_focus_window(fixture, id) == 1, "focus a minimized window");
+        require(IsWindowVisible(hwnd) && !IsIconic(hwnd), "focus restores a minimized window");
+        require((IsZoomed(hwnd) != FALSE) == maximized, "focus preserves the pre-minimize zoom state");
+        closeWindow(id);
+    }
+
     step.store("shows deferred");
     deferred_id = createWindow(0, true, 220, 160, 500, 300, kInitialPlacementRestored, 0, kShowFirstPresent, kFlagInitialMaximized | kFlagNoActivate);
     deferred_active_id = createWindow(0, true, 240, 180, 500, 300, kInitialPlacementRestored, 0, kShowFirstPresent, kFlagInitialMaximized);

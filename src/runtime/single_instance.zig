@@ -233,6 +233,89 @@ pub const LaunchWriter = struct {
     }
 };
 
+/// A frontend shell owns the launch source instead of opening a core
+/// channel. Attach before claiming the instance so even a slow WebView
+/// startup can acknowledge a handoff as soon as the bytes are owned.
+/// The listener and macOS open queue are producers. Only the main page
+/// consumes records, on the runtime thread.
+pub const PageLaunches = struct {
+    pub const Record = struct { id: u64, bytes: []const u8 };
+    // Small records each own an allocation. Bound both their number and
+    // the payload retained for a page that never subscribes or acknowledges.
+    const max_records = 64;
+    const max_pending_bytes = 4 * 1024 * 1024;
+    allocator: std.mem.Allocator,
+    records: std.Deque(Record) = .empty,
+    pending_bytes: usize = 0,
+    ready_pending: bool = false,
+    next_id: u64 = 1,
+    wake_context: ?*anyopaque = null,
+    wake_fn: ?*const fn (*anyopaque) void = null,
+
+    pub fn attachPage(self: *PageLaunches) void {
+        owner.lock();
+        defer owner.unlock();
+        std.debug.assert(owner.page == null and owner.handle == null);
+        owner.page = self;
+    }
+
+    /// The first-party host wake is enqueue-only. Register and revoke it
+    /// under the producer lock so no wake can outlive the platform.
+    pub fn setWake(self: *PageLaunches, context: ?*anyopaque, wake_fn: ?*const fn (*anyopaque) void) void {
+        owner.lock();
+        defer owner.unlock();
+        self.wake_context = context;
+        self.wake_fn = wake_fn;
+    }
+
+    pub fn deinit(self: *PageLaunches) void {
+        owner.lock();
+        if (owner.page == self) owner.page = null;
+        owner.unlock();
+        while (self.records.popFront()) |record| self.allocator.free(record.bytes);
+        self.records.deinit(self.allocator);
+    }
+
+    // Called under owner.lock(). The launcher never waits on JavaScript.
+    fn post(self: *PageLaunches, bytes: []const u8) Reply {
+        if (self.records.len >= max_records or bytes.len > max_pending_bytes - self.pending_bytes) return .queue_full;
+        const copy = self.allocator.dupe(u8, bytes) catch return .queue_full;
+        self.records.pushBack(self.allocator, .{ .id = self.next_id, .bytes = copy }) catch {
+            self.allocator.free(copy);
+            return .queue_full;
+        };
+        self.pending_bytes += bytes.len;
+        self.next_id += 1;
+        self.ready_pending = true;
+        if (self.wake_fn) |wake| wake(self.wake_context.?);
+        return .accepted;
+    }
+
+    /// Effects wakes are shared with other producers. Coalesce arrivals
+    /// until the next wake without re-announcing an unacknowledged head.
+    pub fn takeReady(self: *PageLaunches) bool {
+        owner.lock();
+        defer owner.unlock();
+        const ready = self.ready_pending;
+        self.ready_pending = false;
+        return ready;
+    }
+
+    /// The returned allocation stays valid until the consumer acknowledges
+    /// that exact record. A reload or a duplicate ack cannot skip an item.
+    pub fn next(self: *PageLaunches, acknowledged: ?u64) ?Record {
+        owner.lock();
+        defer owner.unlock();
+        const head = self.records.front() orelse return null;
+        if (acknowledged != head.id) return head;
+        const removed = self.records.popFront().?;
+        self.pending_bytes -= removed.bytes.len;
+        self.allocator.free(removed.bytes);
+        if (self.records.len == 0) self.ready_pending = false;
+        return self.records.front();
+    }
+};
+
 /// Serializes source changes, launch posts and replies. Polling sleeps
 /// take place outside the lock.
 const Owner = struct {
@@ -240,6 +323,7 @@ const Owner = struct {
     claim_started: bool = false,
     owned: bool = false,
     handle: ?effects.ChannelHandle = null,
+    page: ?*PageLaunches = null,
     closing: bool = false,
     activation_token: ?ActivationToken = null,
     confirm: bool = false,
@@ -482,7 +566,9 @@ const Sink = struct {
 /// admission early enough for the peer (and optionally the app) to reply.
 fn deliverToCore(io: std.Io, launch: Launch, hold_deadline: u64, reply_deadline: ?u64) ?Response {
     const received_ms = clock.monotonicMs();
-    var full_handle: ?effects.ChannelHandle = null;
+    // A page has no channel handle but owes the launcher the same full
+    // reply at the cutoff. Only a core channel counts timed-out posts.
+    var full: ?struct { handle: ?effects.ChannelHandle } = null;
     while (true) {
         owner.lock();
         const cutoff = if (reply_deadline) |deadline|
@@ -495,13 +581,13 @@ fn deliverToCore(io: std.Io, launch: Launch, hold_deadline: u64, reply_deadline:
             postLaunch(io, launch, reply_deadline, if (reply_deadline != null) cutoff else null);
         if (result == .not_listening) {
             defer owner.unlock();
-            if (full_handle) |handle| {
-                handle.countFullTimeout();
+            if (full) |queue| {
+                if (queue.handle) |handle| handle.countFullTimeout();
                 return .{ .code = .queue_full };
             }
             return .{ .code = .not_listening };
         }
-        full_handle = if (result == .queue_full) owner.handle else null;
+        full = if (result == .queue_full) .{ .handle = owner.handle } else null;
         if (result == .accepted and reply_deadline != null) {
             if (owner.activation_token) |previous| previous.deinit();
             owner.activation_token = null;
@@ -526,8 +612,9 @@ fn deliverToCore(io: std.Io, launch: Launch, hold_deadline: u64, reply_deadline:
 // a record with its token are ordered with respect to each other.
 fn postLaunch(io: std.Io, launch: Launch, reply_deadline: ?u64, cutoff: ?u64) ?Reply {
     if (owner.closing) return .closing;
-    const limit = if (reply_deadline == null) legacy_limit else launch.limit;
+    const limit = if (reply_deadline == null and owner.page == null) legacy_limit else launch.limit;
     if (launch.base.len > limit) return .too_large;
+    if (owner.page) |page| return page.post(launch.base);
     const handle = owner.handle orelse return null;
     var token: Token = undefined;
     const token_size: usize = if (!owner.confirm) 0 else if (reply_deadline != null) token.len + 1 else 1;
@@ -583,11 +670,12 @@ fn waitForReply(io: std.Io) ?Response {
 pub fn deliverSystemOpen(fields: [*]const u8, len: usize, received_ms: u64) callconv(.c) void {
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
+    const limit = systemOpenLimit();
     const drops = postOpenFields(threaded.io(), fields[0..len], received_ms + hold_ms);
     if (drops.not_listening != 0) std.log.warn("dropped {d} system open item(s): core was not listening on " ++ source_name ++ " at timeout", .{drops.not_listening});
     if (drops.closing != 0) std.log.warn("dropped {d} system open item(s): app is shutting down", .{drops.closing});
     if (drops.queue_full != 0) std.log.warn("dropped {d} system open item(s): launch queue full", .{drops.queue_full});
-    if (drops.too_large != 0) std.log.warn("dropped {d} system open item(s): field exceeds the {d}-byte record limit", .{ drops.too_large, legacy_limit });
+    if (drops.too_large != 0) std.log.warn("dropped {d} system open item(s): field exceeds the {d}-byte record limit", .{ drops.too_large, limit });
 }
 
 const OpenDrops = struct {
@@ -619,7 +707,14 @@ const OpenDrops = struct {
     }
 };
 
+fn systemOpenLimit() usize {
+    owner.lock();
+    defer owner.unlock();
+    return if (owner.page != null) max_launch_bytes else legacy_limit;
+}
+
 fn postOpenFields(io: std.Io, fields: []const u8, deadline: u64) OpenDrops {
+    const limit = systemOpenLimit();
     var drops: OpenDrops = .{};
     var start: usize = 0;
     var count: usize = 0;
@@ -627,12 +722,12 @@ fn postOpenFields(io: std.Io, fields: []const u8, deadline: u64) OpenDrops {
     while (pos < fields.len) {
         std.debug.assert(fields[pos] == 0);
         const end = std.mem.indexOfScalarPos(u8, fields, pos + 1, 0) orelse fields.len;
-        if (end - start > legacy_limit) {
+        if (end - start > limit) {
             drops.post(io, fields[start..pos], count, deadline);
             start = pos;
             count = 0;
         }
-        if (end - pos > legacy_limit) {
+        if (end - pos > limit) {
             drops.too_large += 1;
             start = end;
         } else {
@@ -1213,7 +1308,9 @@ fn claimWindows(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, scop
     return .{ .secondary = attempt.timeout() };
 }
 
-fn encodeCurrentLaunch(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, buffer: []u8, version: []const u8, path_buffer: []u8) ?Launch {
+/// The initial launch uses the same argument filter and byte layout as
+/// process handoff. The caller owns the backing storage.
+pub fn currentLaunch(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, buffer: []u8) ?[]const u8 {
     var cwd_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const cwd_len = std.Io.Dir.cwd().realPathFile(io, ".", &cwd_buffer) catch 0;
     var writer: LaunchWriter = .init(buffer, cwd_buffer[0..cwd_len]);
@@ -1224,7 +1321,11 @@ fn encodeCurrentLaunch(io: std.Io, gpa: std.mem.Allocator, args: std.process.Arg
     while (iterator.next()) |argument| {
         if (filter.keep(argument)) writer.addArgument(argument);
     }
-    const base = writer.bytes() orelse return null;
+    return writer.bytes();
+}
+
+fn encodeCurrentLaunch(io: std.Io, gpa: std.mem.Allocator, args: std.process.Args, buffer: []u8, version: []const u8, path_buffer: []u8) ?Launch {
+    const base = currentLaunch(io, gpa, args, buffer) orelse return null;
     var plain: Launch = .{ .base = base };
     if (version.len == 0) return plain;
     const path = executablePath(io, path_buffer) orelse return plain;
@@ -3024,4 +3125,85 @@ test "a confirmed launch retains its activation token after an application rejec
     const token = takeActivationToken().?;
     defer token.deinit();
     try testing.expectEqualStrings("present", token.bytes);
+}
+
+test "frontend accepts before subscription, retains the head until ack and queues macOS opens in order" {
+    const saved = owner;
+    defer owner = saved;
+    owner = .{};
+    var inbox: PageLaunches = .{ .allocator = testing.allocator };
+    inbox.attachPage();
+    defer inbox.deinit();
+    const deadline = clock.monotonicMs() + 1000;
+    const first = "/tmp/a\x00\x00中文\x00";
+    try testing.expectEqual(Reply.accepted, deliverToCore(testing.io, .{ .base = first }, deadline, deadline).?.code);
+    const large = try testing.allocator.alloc(u8, max_launch_bytes);
+    defer testing.allocator.free(large);
+    @memset(large, 'z');
+    @memcpy(large[0..3], "/x\x00");
+    try testing.expectEqual(Reply.accepted, deliverToCore(testing.io, .{ .base = large }, deadline, deadline).?.code);
+    large[0] = 0;
+    large[2] = 'b';
+    try testing.expectEqual(OpenDrops{}, postOpenFields(testing.io, large, deadline));
+    const one = inbox.next(null).?;
+    try testing.expectEqualStrings(first, one.bytes);
+    try testing.expectEqual(one.id, inbox.next(null).?.id);
+    const two = inbox.next(one.id).?;
+    try testing.expectEqual(max_launch_bytes, two.bytes.len);
+    try testing.expectEqualStrings("/x\x00", two.bytes[0..3]);
+    try testing.expectEqual(two.id, inbox.next(one.id).?.id);
+    const three = inbox.next(two.id).?;
+    try testing.expectEqualSlices(u8, large, three.bytes);
+    try testing.expect(inbox.next(three.id) == null);
+}
+
+test "frontend limits pending launches to 64 and only a matching ack frees a slot" {
+    const saved = owner;
+    defer owner = saved;
+    owner = .{};
+    var inbox: PageLaunches = .{ .allocator = testing.allocator };
+    inbox.attachPage();
+    defer inbox.deinit();
+    for (0..64) |_| try testing.expectEqual(Reply.accepted, deliverToCore(testing.io, .{ .base = "/first" }, 0, null).?.code);
+    const head = inbox.next(null).?;
+    _ = inbox.next(head.id + 1);
+    try testing.expectEqual(Reply.queue_full, deliverToCore(testing.io, .{ .base = "/blocked" }, 0, null).?.code);
+    try testing.expectEqual(head.id + 1, inbox.next(head.id).?.id);
+    try testing.expectEqual(Reply.accepted, deliverToCore(testing.io, .{ .base = "/last" }, 0, null).?.code);
+    for (0..63) |_| _ = inbox.next(inbox.next(null).?.id);
+    try testing.expectEqualStrings("/last", inbox.next(null).?.bytes);
+    try testing.expectEqual(@as(u64, 65), inbox.next(null).?.id);
+}
+
+test "frontend shares a 4 MiB byte budget across process and system opens until ack" {
+    const saved = owner;
+    defer owner = saved;
+    owner = .{};
+    var inbox: PageLaunches = .{ .allocator = testing.allocator };
+    inbox.attachPage();
+    defer inbox.deinit();
+    const large = try testing.allocator.alloc(u8, max_launch_bytes);
+    defer testing.allocator.free(large);
+    @memset(large, 'a');
+    for (0..16) |_| try testing.expectEqual(Reply.accepted, deliverToCore(testing.io, .{ .base = large }, 0, null).?.code);
+    try testing.expectEqual(OpenDrops{ .queue_full = 1 }, postOpenFields(testing.io, "\x00/finder", 0));
+    _ = inbox.next(inbox.next(null).?.id);
+    try testing.expectEqual(OpenDrops{}, postOpenFields(testing.io, "\x00/finder", 0));
+    try testing.expectEqual(Reply.queue_full, deliverToCore(testing.io, .{ .base = large }, 0, null).?.code);
+}
+
+test "full frontend queue retries until the IPC cutoff and returns exit code 5" {
+    const saved = owner;
+    defer owner = saved;
+    owner = .{};
+    var inbox: PageLaunches = .{ .allocator = testing.allocator };
+    inbox.attachPage();
+    defer inbox.deinit();
+    for (0..64) |_| try testing.expectEqual(Reply.accepted, deliverToCore(testing.io, .{ .base = "/queued" }, 0, null).?.code);
+    const cutoff = clock.monotonicMs() + 75;
+    const response = deliverToCore(testing.io, .{ .base = "/late" }, cutoff, cutoff + reply_grace_ms).?;
+    try testing.expectEqual(Reply.queue_full, response.code);
+    try testing.expect(clock.monotonicMs() >= cutoff);
+    var bytes: [reply_capacity]u8 = undefined;
+    try testing.expectEqual(@as(u8, 5), decodeResponse(response.encode(&bytes)).result.exitCode());
 }

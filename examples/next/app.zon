@@ -4,8 +4,13 @@
     .display_name = "Next Example",
     .version = "0.1.0",
     .platforms = .{ "macos", "linux" },
-    .permissions = .{},
-    .capabilities = .{ "webview" },
+    .permissions = .{"window"},
+    .bridge = .{ .commands = .{
+        .{ .name = "native-sdk.app.currentLaunch", .permissions = .{"window"} },
+        .{ .name = "native-sdk.app.nextLaunch", .permissions = .{"window"} },
+        .{ .name = "native-sdk.window.focus", .permissions = .{"window"} },
+    } },
+    .capabilities = .{"webview"},
     .frontend = .{
         .dist = "frontend/out",
         .entry = "index.html",
@@ -19,7 +24,7 @@
     },
     .security = .{
         .navigation = .{
-            .allowed_origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:3000" },
+            .allowed_origins = .{ "zero://app", "zero://inline" },
             .external_links = .{ .action = "deny" },
         },
     },

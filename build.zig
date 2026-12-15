@@ -473,6 +473,7 @@ pub fn build(b: *std.Build) void {
         else
             sqliteCompileFlags(),
     });
+    addTestStep(b, "test-external-url-runtime", "Run the Cmd.openExternalUrl runtime and platform service tests", filteredTestArtifact(b, desktop_mod, "external-url-runtime-tests", &.{"native system commands use runtime validation"}));
     const app_runner_window_placement_mod = module(b, target, optimize, "src/app_runner/window_placement.zig");
     app_runner_window_placement_mod.addImport("native_sdk", desktop_mod);
     const app_runner_window_placement_tests = testArtifact(b, app_runner_window_placement_mod);
@@ -482,7 +483,7 @@ pub fn build(b: *std.Build) void {
     app_runner_options.addOption([]const u8, "web_engine", "system");
     app_runner_options.addOption(bool, "debug_overlay", false);
     app_runner_options.addOption(bool, "automation", false);
-    app_runner_options.addOption(bool, "web_layer", false);
+    app_runner_options.addOption(bool, "web_layer", true);
     // Omit an unspecified setting to also exercise older custom build options.
     if (webview_inspection) |enabled| {
         app_runner_options.addOption(?bool, "webview_inspection", enabled);
@@ -499,6 +500,16 @@ pub fn build(b: *std.Build) void {
     const app_runner_test_run = b.addRunArtifact(app_runner_tests);
     const app_runner_test_step = b.step("test-app-runner", "Run framework app-runner manifest fallback tests");
     app_runner_test_step.dependOn(&app_runner_test_run.step);
+    const no_credentials = module(b, target, optimize, "src/app_runner/root.zig");
+    no_credentials.addImport("native_sdk", desktop_mod);
+    no_credentials.addImport("build_options", app_runner_options.createModule());
+    no_credentials.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = b.path("tests/app-runner/no_credentials.zon") }));
+    no_credentials.addImport("relational_migrations", app_runner_migrations_mod);
+    const credentials_probe = module(b, target, optimize, "tests/app-runner/credentials.zig");
+    credentials_probe.addImport("runner", no_credentials);
+    credentials_probe.addImport("native_sdk", desktop_mod);
+    const no_credentials_tests = testArtifact(b, credentials_probe);
+    app_runner_test_step.dependOn(&b.addRunArtifact(no_credentials_tests).step);
     desktop_mod.link_libc = true;
     if (target.result.os.tag == .macos) {
         const flags: []const []const u8 = if (b.sysroot) |sysroot|
@@ -1166,7 +1177,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(windows_install_tests).step);
     test_step.dependOn(&b.addRunArtifact(windows_nsis_tests).step);
     test_step.dependOn(&b.addRunArtifact(app_runner_window_placement_tests).step);
-    test_step.dependOn(&app_runner_test_run.step);
+    test_step.dependOn(app_runner_test_step);
     test_step.dependOn(&b.addRunArtifact(canvas_tests).step);
     test_step.dependOn(&gtk_pixels_test_run.step);
     test_step.dependOn(&external_url_policy_test_run.step);
@@ -2525,11 +2536,11 @@ pub fn build(b: *std.Build) void {
         .{ .path = "src/platform/macos/cef_host.mm", .pattern = "[window frameRectForContentRect:restoredContentFrame]" },
         .{ .path = "src/platform/macos/appkit_host.m", .pattern = "[window setFrame:restoredWindowFrame display:NO];" },
         .{ .path = "src/platform/macos/cef_host.mm", .pattern = "[window setFrame:restoredWindowFrame display:NO];" },
-        .{ .path = "src/platform/macos/appkit_host.m", .pattern = "[window setFrame:NativeSdkCenterFrameOnScreen(window.frame, primaryScreen) display:NO];" },
+        .{ .path = "src/platform/macos/appkit_host.m", .pattern = "[window setFrame:NativeSdkPlaceWindowFrame(window.frame, primaryScreen, &visibleFrame) display:NO];" },
         .{ .path = "src/platform/macos/cef_host.mm", .pattern = "[window setFrame:NativeSdkCenterFrameOnScreen(window.frame, primaryScreen) display:NO];" },
         .{ .path = "src/platform/macos/appkit_host.m", .pattern = "else if (initialPlacement == 1) {\n        // Fresh authored dimensions are content size" },
         .{ .path = "src/platform/macos/cef_host.mm", .pattern = "else if (initialPlacement == 1) {\n        // AppKit adds titlebar chrome" },
-        .{ .path = "src/platform/macos/appkit_host.m", .pattern = "[window setFrame:NativeSdkConstrainFrame(window.frame) display:NO];" },
+        .{ .path = "src/platform/macos/appkit_host.m", .pattern = "[window setFrame:NativeSdkPlaceWindowFrame(window.frame, nil, &visibleFrame) display:NO];" },
         .{ .path = "src/platform/macos/cef_host.mm", .pattern = "[window setFrame:NativeSdkConstrainFrame(window.frame) display:NO];" },
         .{ .path = "src/platform/macos/appkit_host.m", .pattern = "initWithFrame:window.contentView.bounds" },
         .{ .path = "src/platform/macos/cef_host.mm", .pattern = "initWithFrame:window.contentView.bounds" },
@@ -2606,10 +2617,10 @@ pub fn build(b: *std.Build) void {
         // link can execute.
         .{ .path = "src/platform/linux/root.zig", .pattern = "try refuseUnsupportedMainWindowClosePolicy(window_options);" },
         // One message, all seams: the platform-init refusal and the
-        // generated runner's comptime refusal teach with the same text.
+        // shared runner's comptime refusal teach with the same text.
         .{ .path = "src/platform/linux/root.zig", .pattern = "close_policy \\\"hide\\\" is not supported on linux: the GTK host has no status item (tray), so nothing could bring the hidden window back - declare \\\"quit\\\" (the default), or scope the .hide declaration to macos/windows builds" },
         .{ .path = "src/app_runner/root.zig", .pattern = "close_policy \\\"hide\\\" is not supported on linux: the GTK host has no status item (tray), so nothing could bring the hidden window back - declare \\\"quit\\\" (the default), or scope the .hide declaration to macos/windows builds" },
-        .{ .path = "src/tooling/templates.zig", .pattern = "close_policy \\\\\\\"hide\\\\\\\" is not supported on linux" },
+        .{ .path = "src/tooling/templates.zig", .pattern = "native_sdk_path, \"src/app_runner/root.zig\"" },
     });
     addFileContainsCheckStep(b, file_contains_checker, test_step, "test-macos-close-clears-policy-hidden", "Verify every macOS close exit leaves the policy-hidden set before its open=false emit (both hosts derive the frame event's hidden flag from set membership, and the Dock reopen re-shows every member — a close exit that skips the cleanup emits {open=false, hidden=true} and lets the reopen resurrect an app-closed window)", &.{
         // AppKit: every close routes through NSWindow close/performClose,
@@ -3373,7 +3384,6 @@ pub fn build(b: *std.Build) void {
         else => {},
     }
 
-
     const build_browser_system = b.addSystemCommand(&.{ "zig", "build", b.fmt("-Dplatform={s}", .{platform_arg}), "-Dweb-engine=system" });
     build_browser_system.setCwd(b.path("examples/browser"));
     const browser_system_link_step = b.step("test-browser-system-link", "Build the browser example with the system engine");
@@ -3449,6 +3459,9 @@ pub fn build(b: *std.Build) void {
     linux_web_layer_audit_step.dependOn(&audit_webview_elf.step);
 
     const frontend_examples_step = b.step("test-examples-frontends", "Run frontend example tests");
+    const page_launch_tests = b.addSystemCommand(&.{ "node", "--test" });
+    page_launch_tests.addFileArg(b.path("scripts/webview-launches.test.mjs"));
+    frontend_examples_step.dependOn(&page_launch_tests.step);
     _ = addExampleTestStep(b, host_cli_exe, frontend_examples_step, "test-example-next", "Run Next example tests", "examples/next", .owned);
     _ = addExampleTestStep(b, host_cli_exe, frontend_examples_step, "test-example-react", "Run React example tests", "examples/react", .owned);
     _ = addExampleTestStep(b, host_cli_exe, frontend_examples_step, "test-example-svelte", "Run Svelte example tests", "examples/svelte", .owned);
