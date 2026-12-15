@@ -6,9 +6,23 @@ var app = (function () {
   let requested = false;
   let acknowledged = null;
 
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+  function decodeField(field) {
+    if (!field.length) return "";
+    const bytes = Uint8Array.from(field, ch => ch.charCodeAt(0));
+    try {
+      return utf8.decode(bytes);
+    } catch (error) {
+      // POSIX paths and arguments may contain arbitrary non-NUL bytes.
+      // Replacement decoding would make distinct arguments identical.
+      if (!(error instanceof TypeError)) throw error;
+      return bytes;
+    }
+  }
+
   function decode(record) {
-    const bytes = Uint8Array.from(atob(record.data), ch => ch.charCodeAt(0));
-    const fields = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes).split("\0");
+    const fields = atob(record.data).split("\0").map(decodeField);
     return { cwd: fields.shift(), args: fields };
   }
 

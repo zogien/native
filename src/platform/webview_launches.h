@@ -10,9 +10,23 @@
 "  let requested = false;\n" \
 "  let acknowledged = null;\n" \
 "\n" \
+"  const utf8 = new TextDecoder(\"utf-8\", { fatal: true, ignoreBOM: true });\n" \
+"\n" \
+"  function decodeField(field) {\n" \
+"    if (!field.length) return \"\";\n" \
+"    const bytes = Uint8Array.from(field, ch => ch.charCodeAt(0));\n" \
+"    try {\n" \
+"      return utf8.decode(bytes);\n" \
+"    } catch (error) {\n" \
+"      // POSIX paths and arguments may contain arbitrary non-NUL bytes.\n" \
+"      // Replacement decoding would make distinct arguments identical.\n" \
+"      if (!(error instanceof TypeError)) throw error;\n" \
+"      return bytes;\n" \
+"    }\n" \
+"  }\n" \
+"\n" \
 "  function decode(record) {\n" \
-"    const bytes = Uint8Array.from(atob(record.data), ch => ch.charCodeAt(0));\n" \
-"    const fields = new TextDecoder(\"utf-8\", { ignoreBOM: true }).decode(bytes).split(\"\\0\");\n" \
+"    const fields = atob(record.data).split(\"\\0\").map(decodeField);\n" \
 "    return { cwd: fields.shift(), args: fields };\n" \
 "  }\n" \
 "\n" \

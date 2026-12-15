@@ -651,11 +651,14 @@ export interface NativeSdkUpdateStatus {
   lastUpdated?: string;
 }
 
+/** Valid UTF-8 is a string. Any other field retains all its original bytes. */
+export type NativeSdkLaunchField = string | Uint8Array;
+
 export interface NativeSdkLaunch {
   /** Working directory, or an empty string for a macOS system open. */
-  cwd: string;
+  cwd: NativeSdkLaunchField;
   /** Arguments after the executable, excluding SDK data-directory switches. */
-  args: string[];
+  args: NativeSdkLaunchField[];
 }
 
 export interface NativeSdkApi {

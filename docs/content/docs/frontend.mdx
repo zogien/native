@@ -26,6 +26,8 @@ New web frontends load the SDK runner directly. The same manifest defaults drive
 
 The main page can read the process launch and subscribe to later opens. Each record contains `cwd` and `args`. Arguments exclude the executable and the SDK data-directory option. Empty arguments keep their positions. Finder and LaunchServices opens have an empty `cwd` and carry paths or URLs in `args`.
 
+Both APIs decode `cwd` and each argument independently. Valid UTF-8 arrives as a string, including a literal replacement character (U+FFFD). If a field contains invalid UTF-8, the page receives the entire field as a `Uint8Array`. To recover the original bytes, use `typeof field === "string" ? new TextEncoder().encode(field) : field`.
+
 ```js
 const initial = await window.zero.app.currentLaunch();
 const unsubscribe = window.zero.app.onLaunch(({ cwd, args }) => {

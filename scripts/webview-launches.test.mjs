@@ -18,6 +18,39 @@ test("every desktop bridge installs the same page launch API", async () => {
   }
 });
 
+test("cold and queued launches distinguish invalid bytes from a UTF-8 replacement character", async () => {
+  const expected = ["7161ff", "7161fe", "7161efbfbd"];
+  const data = Buffer.concat([Buffer.from("/tmp\0"), Buffer.from(expected.join("00"), "hex")]).toString("base64");
+  const app = install(async (command, ack) => {
+    if (command === "native-sdk.app.currentLaunch") return { id: 0, data };
+    return ack === null ? { id: 1, data } : null;
+  }, () => {});
+  const cold = await app.currentLaunch();
+  const events = [];
+  app.onLaunch(launch => events.push(launch));
+  await setImmediate();
+  assert.equal(events.length, 1);
+  for (const { cwd, args } of [cold, events[0]]) {
+    assert.equal(cwd, "/tmp");
+    assert.deepEqual(args.map(arg => Buffer.from(arg).toString("hex")), expected);
+    assert.ok(args[0] instanceof Uint8Array);
+    assert.ok(args[1] instanceof Uint8Array);
+    assert.equal(args[2], "qa\ufffd");
+  }
+});
+
+test("decode fields independently, including the working directory, BOM and empty arguments", async () => {
+  const data = Buffer.concat([
+    Buffer.from([0x2f, 0xff, 0, 0xe2, 0]),
+    Buffer.from("\ufeff中文\0\0🌍\0"),
+  ]).toString("base64");
+  const app = install(async () => ({ id: 0, data }), () => {});
+  assert.deepEqual(await app.currentLaunch(), {
+    cwd: Uint8Array.of(0x2f, 0xff),
+    args: [Uint8Array.of(0xe2), "\ufeff中文", "", "🌍", ""],
+  });
+});
+
 test("subscription pulls buffered launches in order and a racing wake cannot be lost", async () => {
   let wake;
   const long = "a".repeat(256 * 1024 - 3);
