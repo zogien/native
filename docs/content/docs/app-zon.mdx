@@ -313,7 +313,7 @@ A native-only build carries the platform consequences with it: on Windows the ex
 
 When the owner is running, a later launch hands over its working directory and arguments and exits before creating a window. When the owner starts shutting down, it tells new and waiting launchers immediately. A launcher retries ownership until it can start normally with its own arguments or its original 10-second deadline expires. Ownership ends with the owner's process, whether it exits normally or crashes, so the next launch becomes the owner without cleanup. Session replay and test executables never claim.
 
-A [web frontend](/docs/frontend#launches-in-a-web-frontend) reads the current launch with `window.zero.app.currentLaunch()` and subscribes with `window.zero.app.onLaunch(callback)`. The runtime queues later launches even before the page subscribes. The generated page focuses the main window on each later launch.
+A [web frontend](/docs/frontend#launches-in-a-web-frontend) reads the current launch with `window.zero.app.currentLaunch()` and subscribes with `window.zero.app.onLaunch(callback)`. The runtime queues later launches even before the page subscribes. Up to 64 unacknowledged records can occupy a combined 4 MiB. A full page queue uses the same retry deadline and exit code 5 as a full core channel. The generated page focuses the main window on each later launch.
 
 For Zig and TypeScript apps, the owner's core receives each later launch on the built-in `native-sdk.app.launches` channel source and decides what to do with it, such as showing a window or opening the files it names:
 

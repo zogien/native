@@ -240,8 +240,14 @@ pub const LaunchWriter = struct {
 /// consumes records, on the runtime thread.
 pub const PageLaunches = struct {
     pub const Record = struct { id: u64, bytes: []const u8 };
+    // Small records each own an allocation. Bound both their number and
+    // the payload retained for a page that never subscribes or acknowledges.
+    const max_records = 64;
+    const max_pending_bytes = 4 * 1024 * 1024;
     allocator: std.mem.Allocator,
     records: std.Deque(Record) = .empty,
+    pending_bytes: usize = 0,
+    ready_pending: bool = false,
     next_id: u64 = 1,
     wake_context: ?*anyopaque = null,
     wake_fn: ?*const fn (*anyopaque) void = null,
@@ -272,14 +278,27 @@ pub const PageLaunches = struct {
 
     // Called under owner.lock(). The launcher never waits on JavaScript.
     fn post(self: *PageLaunches, bytes: []const u8) Reply {
+        if (self.records.len >= max_records or bytes.len > max_pending_bytes - self.pending_bytes) return .queue_full;
         const copy = self.allocator.dupe(u8, bytes) catch return .queue_full;
         self.records.pushBack(self.allocator, .{ .id = self.next_id, .bytes = copy }) catch {
             self.allocator.free(copy);
             return .queue_full;
         };
+        self.pending_bytes += bytes.len;
         self.next_id += 1;
+        self.ready_pending = true;
         if (self.wake_fn) |wake| wake(self.wake_context.?);
         return .accepted;
+    }
+
+    /// Effects wakes are shared with other producers. Coalesce arrivals
+    /// until the next wake without re-announcing an unacknowledged head.
+    pub fn takeReady(self: *PageLaunches) bool {
+        owner.lock();
+        defer owner.unlock();
+        const ready = self.ready_pending;
+        self.ready_pending = false;
+        return ready;
     }
 
     /// The returned allocation stays valid until the consumer acknowledges
@@ -289,7 +308,10 @@ pub const PageLaunches = struct {
         defer owner.unlock();
         const head = self.records.front() orelse return null;
         if (acknowledged != head.id) return head;
-        self.allocator.free(self.records.popFront().?.bytes);
+        const removed = self.records.popFront().?;
+        self.pending_bytes -= removed.bytes.len;
+        self.allocator.free(removed.bytes);
+        if (self.records.len == 0) self.ready_pending = false;
         return self.records.front();
     }
 };
@@ -544,7 +566,9 @@ const Sink = struct {
 /// admission early enough for the peer (and optionally the app) to reply.
 fn deliverToCore(io: std.Io, launch: Launch, hold_deadline: u64, reply_deadline: ?u64) ?Response {
     const received_ms = clock.monotonicMs();
-    var full_handle: ?effects.ChannelHandle = null;
+    // A page has no channel handle but owes the launcher the same full
+    // reply at the cutoff. Only a core channel counts timed-out posts.
+    var full: ?struct { handle: ?effects.ChannelHandle } = null;
     while (true) {
         owner.lock();
         const cutoff = if (reply_deadline) |deadline|
@@ -557,13 +581,13 @@ fn deliverToCore(io: std.Io, launch: Launch, hold_deadline: u64, reply_deadline:
             postLaunch(io, launch, reply_deadline, if (reply_deadline != null) cutoff else null);
         if (result == .not_listening) {
             defer owner.unlock();
-            if (full_handle) |handle| {
-                handle.countFullTimeout();
+            if (full) |queue| {
+                if (queue.handle) |handle| handle.countFullTimeout();
                 return .{ .code = .queue_full };
             }
             return .{ .code = .not_listening };
         }
-        full_handle = if (result == .queue_full) owner.handle else null;
+        full = if (result == .queue_full) .{ .handle = owner.handle } else null;
         if (result == .accepted and reply_deadline != null) {
             if (owner.activation_token) |previous| previous.deinit();
             owner.activation_token = null;
@@ -3131,4 +3155,55 @@ test "frontend accepts before subscription, retains the head until ack and queue
     const three = inbox.next(two.id).?;
     try testing.expectEqualSlices(u8, large, three.bytes);
     try testing.expect(inbox.next(three.id) == null);
+}
+
+test "frontend limits pending launches to 64 and only a matching ack frees a slot" {
+    const saved = owner;
+    defer owner = saved;
+    owner = .{};
+    var inbox: PageLaunches = .{ .allocator = testing.allocator };
+    inbox.attachPage();
+    defer inbox.deinit();
+    for (0..64) |_| try testing.expectEqual(Reply.accepted, deliverToCore(testing.io, .{ .base = "/first" }, 0, null).?.code);
+    const head = inbox.next(null).?;
+    _ = inbox.next(head.id + 1);
+    try testing.expectEqual(Reply.queue_full, deliverToCore(testing.io, .{ .base = "/blocked" }, 0, null).?.code);
+    try testing.expectEqual(head.id + 1, inbox.next(head.id).?.id);
+    try testing.expectEqual(Reply.accepted, deliverToCore(testing.io, .{ .base = "/last" }, 0, null).?.code);
+    for (0..63) |_| _ = inbox.next(inbox.next(null).?.id);
+    try testing.expectEqualStrings("/last", inbox.next(null).?.bytes);
+    try testing.expectEqual(@as(u64, 65), inbox.next(null).?.id);
+}
+
+test "frontend shares a 4 MiB byte budget across process and system opens until ack" {
+    const saved = owner;
+    defer owner = saved;
+    owner = .{};
+    var inbox: PageLaunches = .{ .allocator = testing.allocator };
+    inbox.attachPage();
+    defer inbox.deinit();
+    const large = try testing.allocator.alloc(u8, max_launch_bytes);
+    defer testing.allocator.free(large);
+    @memset(large, 'a');
+    for (0..16) |_| try testing.expectEqual(Reply.accepted, deliverToCore(testing.io, .{ .base = large }, 0, null).?.code);
+    try testing.expectEqual(OpenDrops{ .queue_full = 1 }, postOpenFields(testing.io, "\x00/finder", 0));
+    _ = inbox.next(inbox.next(null).?.id);
+    try testing.expectEqual(OpenDrops{}, postOpenFields(testing.io, "\x00/finder", 0));
+    try testing.expectEqual(Reply.queue_full, deliverToCore(testing.io, .{ .base = large }, 0, null).?.code);
+}
+
+test "full frontend queue retries until the IPC cutoff and returns exit code 5" {
+    const saved = owner;
+    defer owner = saved;
+    owner = .{};
+    var inbox: PageLaunches = .{ .allocator = testing.allocator };
+    inbox.attachPage();
+    defer inbox.deinit();
+    for (0..64) |_| try testing.expectEqual(Reply.accepted, deliverToCore(testing.io, .{ .base = "/queued" }, 0, null).?.code);
+    const cutoff = clock.monotonicMs() + 75;
+    const response = deliverToCore(testing.io, .{ .base = "/late" }, cutoff, cutoff + reply_grace_ms).?;
+    try testing.expectEqual(Reply.queue_full, response.code);
+    try testing.expect(clock.monotonicMs() >= cutoff);
+    var bytes: [reply_capacity]u8 = undefined;
+    try testing.expectEqual(@as(u8, 5), decodeResponse(response.encode(&bytes)).result.exitCode());
 }

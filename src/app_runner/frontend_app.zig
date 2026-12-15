@@ -60,7 +60,7 @@ pub const Frontend = struct {
     }
 
     fn event(context: *anyopaque, runtime: *sdk.Runtime, incoming: sdk.Event) !void {
-        if (incoming == .effects_wake and from(context).launches.next(null) != null) {
+        if (incoming == .effects_wake and from(context).launches.takeReady()) {
             // No payload on the broadcast path. A new document also pulls on
             // subscribe if the wake arrived before the bridge was installed.
             runtime.emitWindowEvent(1, "app:launch-ready", "null") catch {};
@@ -137,10 +137,12 @@ test "only the trusted page can pull and acknowledge a full 256 KiB record" {
         .security = .{ .permissions = &.{"window"}, .navigation = .{ .allowed_origins = &.{"zero://app"} } },
     };
     defer shell.deinit();
-    try shell.launches.records.ensureTotalCapacity(testing.allocator, 1);
+    shell.launches.attachPage();
     const bytes = try testing.allocator.alloc(u8, instance.max_launch_bytes);
-    @memset(bytes, 0);
-    shell.launches.records.pushBackAssumeCapacity(.{ .id = 1, .bytes = bytes });
+    defer testing.allocator.free(bytes);
+    @memset(bytes, 1);
+    bytes[0] = 0;
+    instance.deliverSystemOpen(bytes.ptr, bytes.len, 0);
     const output = try testing.allocator.alloc(u8, sdk.bridge.max_response_bytes);
     defer testing.allocator.free(output);
     const dispatcher = shell.bridge(.{ .enabled = true, .commands = &.{.{ .name = next_command }} });
@@ -161,4 +163,27 @@ test "only the trusted page can pull and acknowledge a full 256 KiB record" {
     try testing.expectEqual(std.base64.standard.Encoder.calcSize(bytes.len), end - start);
     _ = dispatcher.dispatch(ack, source, output);
     try testing.expect(shell.launches.next(null) == null);
+}
+
+test "unrelated effects wakes do not repeat launch-ready while the page has a backlog" {
+    const testing = std.testing;
+    const harness = try sdk.runtime.TestHarness().create(testing.allocator, .{});
+    defer harness.destroy(testing.allocator);
+    var shell: Frontend = .{
+        .cold = null,
+        .launches = .{ .allocator = testing.allocator },
+        .security = .{},
+    };
+    defer shell.deinit();
+    shell.launches.attachPage();
+    const fields = "\x00/first";
+    instance.deliverSystemOpen(fields.ptr, fields.len, 0);
+    try Frontend.event(&shell, &harness.runtime, .effects_wake);
+    try testing.expectEqualStrings("app:launch-ready", harness.null_platform.lastWindowEventName());
+    try testing.expectEqual(1, harness.null_platform.windowEventCount());
+    try Frontend.event(&shell, &harness.runtime, .effects_wake);
+    try testing.expectEqual(1, harness.null_platform.windowEventCount());
+    instance.deliverSystemOpen(fields.ptr, fields.len, 0);
+    try Frontend.event(&shell, &harness.runtime, .effects_wake);
+    try testing.expectEqual(2, harness.null_platform.windowEventCount());
 }
