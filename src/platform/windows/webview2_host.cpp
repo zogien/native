@@ -10616,8 +10616,10 @@ int native_sdk_windows_focus_window(Host *host, uint64_t window_id) {
         found->second.shown = true;
     }
     found->second.deferred_show_started_ms = 0;
-    SetForegroundWindow(found->second.hwnd);
-    SetFocus(found->second.hwnd);
+    const HWND hwnd = found->second.hwnd;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+    SetFocus(hwnd);
     return 1;
 }
 
