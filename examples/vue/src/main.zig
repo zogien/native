@@ -6,6 +6,7 @@ pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
 
 pub fn main(init: std.process.Init) !void {
     var options = try runner.manifestOptions(init);
+    // Customize options here before Frontend.init copies the security policy.
     var frontend = try runner.Frontend.init(init, options);
     defer frontend.deinit();
     options.bridge = frontend.bridge(options.builtin_bridge);
