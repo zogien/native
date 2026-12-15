@@ -500,6 +500,16 @@ pub fn build(b: *std.Build) void {
     const app_runner_test_run = b.addRunArtifact(app_runner_tests);
     const app_runner_test_step = b.step("test-app-runner", "Run framework app-runner manifest fallback tests");
     app_runner_test_step.dependOn(&app_runner_test_run.step);
+    const no_credentials = module(b, target, optimize, "src/app_runner/root.zig");
+    no_credentials.addImport("native_sdk", desktop_mod);
+    no_credentials.addImport("build_options", app_runner_options.createModule());
+    no_credentials.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = b.path("tests/app-runner/no_credentials.zon") }));
+    no_credentials.addImport("relational_migrations", app_runner_migrations_mod);
+    const credentials_probe = module(b, target, optimize, "tests/app-runner/credentials.zig");
+    credentials_probe.addImport("runner", no_credentials);
+    credentials_probe.addImport("native_sdk", desktop_mod);
+    const no_credentials_tests = testArtifact(b, credentials_probe);
+    app_runner_test_step.dependOn(&b.addRunArtifact(no_credentials_tests).step);
     desktop_mod.link_libc = true;
     if (target.result.os.tag == .macos) {
         const flags: []const []const u8 = if (b.sysroot) |sysroot|
@@ -1167,7 +1177,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(windows_install_tests).step);
     test_step.dependOn(&b.addRunArtifact(windows_nsis_tests).step);
     test_step.dependOn(&b.addRunArtifact(app_runner_window_placement_tests).step);
-    test_step.dependOn(&app_runner_test_run.step);
+    test_step.dependOn(app_runner_test_step);
     test_step.dependOn(&b.addRunArtifact(canvas_tests).step);
     test_step.dependOn(&gtk_pixels_test_run.step);
     test_step.dependOn(&external_url_policy_test_run.step);

@@ -51,9 +51,8 @@ pub const FilteredTraceSink = struct {
     }
 };
 
-/// Shared desktop defaults. Mutate the returned options to override any
-/// value, including an empty list, an empty icon path or a disabled policy.
-/// The runner never re-applies these defaults after the caller's edits.
+/// Shared desktop defaults. Explicit empty lists, empty icon paths and
+/// disabled policies are preserved. Capabilities come from the manifest.
 pub fn manifestDefaults() RunOptions {
     return comptime defaults: {
         @setEvalBranchQuota(100_000);
@@ -104,7 +103,11 @@ fn withDevServer(defaults: RunOptions, arena: std.mem.Allocator, server: ?[]cons
     if (uri.host == null or uri.user != null or uri.password != null or
         !(std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.ascii.eqlIgnoreCase(uri.scheme, "https")))
         return error.InvalidDevServerUrl;
-    const origin = try std.fmt.allocPrint(arena, "{f}", .{uri.fmt(.{ .scheme = true, .authority = true, .port = true })});
+    // Match the browser's origin serialization while keeping the full
+    // URL (including case-sensitive paths and queries) for navigation.
+    const default_port: u16 = if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) 80 else 443;
+    const origin = try std.fmt.allocPrint(arena, "{f}", .{uri.fmt(.{ .scheme = true, .authority = true, .port = uri.port != default_port })});
+    _ = std.ascii.lowerString(origin, origin);
     var options = defaults;
     options.frontend_url = url;
     const origins = defaults.security.navigation.allowed_origins;
@@ -957,6 +960,7 @@ pub fn runWithOptions(app: native_sdk.App, options: RunOptions, init: std.proces
     var record_store_open = false;
     var resolved_options = options;
     resolved_options.app_data = data;
+    resolved_options.credentials_enabled = manifestDeclaresCredentials();
     var file_roots: [7][]const u8 = undefined;
     var file_root_count: usize = 0;
     if (data.all()) |dirs| {
@@ -1752,4 +1756,25 @@ test "development uses the managed URL and explicit options remain authoritative
     try std.testing.expectEqualStrings("", dev.appInfo(&buffers).icon_path);
     try std.testing.expect(!dev.credentials_enabled);
     try std.testing.expectEqual(0, dev.security.navigation.allowed_origins.len);
+}
+
+fn expectDevOrigin(url: []const u8, expected: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const dev = try withDevServer(manifestDefaults(), arena.allocator(), url);
+    try std.testing.expectEqualStrings(url, dev.frontendSource().bytes);
+    const origins = dev.security.navigation.allowed_origins;
+    try std.testing.expectEqualStrings(expected, origins[origins.len - 1]);
+}
+
+test "development origin omits the default HTTP port" {
+    try expectDevOrigin("http://localhost:80/", "http://localhost");
+}
+
+test "development origin omits the default HTTPS port" {
+    try expectDevOrigin("https://localhost:443/index.html", "https://localhost");
+}
+
+test "development origin lowercases scheme and host and keeps a custom port" {
+    try expectDevOrigin("HTTP://LOCALHOST:5173/", "http://localhost:5173");
 }
