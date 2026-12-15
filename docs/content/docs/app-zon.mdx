@@ -79,7 +79,7 @@ A fuller manifest for an app that also [embeds web content](/docs/frontend) and 
     },
     .security = .{
         .navigation = .{
-            .allowed_origins = .{ "zero://app", "http://127.0.0.1:5173" },
+            .allowed_origins = .{"zero://app"},
             .external_links = .{ .action = "deny" },
         },
     },
@@ -313,7 +313,9 @@ A native-only build carries the platform consequences with it: on Windows the ex
 
 When the owner is running, a later launch hands over its working directory and arguments and exits before creating a window. When the owner starts shutting down, it tells new and waiting launchers immediately. A launcher retries ownership until it can start normally with its own arguments or its original 10-second deadline expires. Ownership ends with the owner's process, whether it exits normally or crashes, so the next launch becomes the owner without cleanup. Session replay and test executables never claim.
 
-The owner's core receives each later launch on the built-in `native-sdk.app.launches` channel source and decides what to do with it, such as showing a window or opening the files it names:
+A [web frontend](/docs/frontend#launches-in-a-web-frontend) reads the current launch with `window.zero.app.currentLaunch()` and subscribes with `window.zero.app.onLaunch(callback)`. The runtime queues later launches even before the page subscribes. The generated page focuses the main window on each later launch.
+
+For Zig and TypeScript apps, the owner's core receives each later launch on the built-in `native-sdk.app.launches` channel source and decides what to do with it, such as showing a window or opening the files it names:
 
 ```ts
 // In initialModel or update:
@@ -521,7 +523,7 @@ URL schemes require a lowercase custom `scheme`. Reserved schemes such as `http`
 
 `role` defaults to `viewer` and accepts `viewer`, `editor`, `shell`, or `none`. Package generation emits this metadata into macOS `Info.plist` document/protocol declarations, Linux desktop and shared MIME metadata, and a Windows per-user registration script.
 
-On macOS, Finder and LaunchServices send files and custom URLs to the core through `native-sdk.app.launches` on both cold and running opens. Open the source even if the app does not use `single_instance`. Each system-open record starts with an empty working directory (a leading NUL), followed by absolute POSIX file paths or the original URL strings in request order, separated by NUL bytes. A process handoff starts with its nonempty absolute working directory. Batches split at field boundaries to fit 4096 bytes. The runtime writes a drop warning to stderr if an item cannot fit, the queue is full, or the source still has no listener on the first poll at or after the deadline. An embedding app that supplies its own `NSApp.delegate` handles system opens itself.
+On macOS, [frontend pages](/docs/frontend#launches-in-a-web-frontend) receive Finder and LaunchServices opens through the same launch subscription, with an empty working directory. For core apps, Finder and LaunchServices send files and custom URLs to the core through `native-sdk.app.launches` on both cold and running opens. Open the source even if the app does not use `single_instance`. Each system-open record starts with an empty working directory (a leading NUL), followed by absolute POSIX file paths or the original URL strings in request order, separated by NUL bytes. A process handoff starts with its nonempty absolute working directory. Core batches split at field boundaries to fit 4096 bytes. Frontend batches use the 256 KiB launch limit. The runtime writes a drop warning to stderr if an item cannot fit, the queue is full, or the source still has no listener on the first poll at or after the deadline. An embedding app that supplies its own `NSApp.delegate` handles system opens itself.
 
 On Windows and Linux, opening a file or URL passes it as a process argument. On cold start the core can read the first argument from `NATIVE_SDK_ARG_1`. With `single_instance` enabled, subsequent processes hand their working directory and arguments to the owner's launch channel.
 

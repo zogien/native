@@ -7,6 +7,7 @@
 #import "open_urls.h"
 #import "user_notifications.h"
 #include "../webview_window_drag.h"
+#include "../webview_launches.h"
 #include "../external_url_policy.h"
 #include "../asset_range.h"
 
@@ -10409,7 +10410,8 @@ static NSString *NativeSdkAppKitBridgeScript(void) {
         "focusPrevious:function(options){options=options||{};return invoke('native-sdk.view.focusPrevious',{windowId:options.windowId}).then(viewHandle);},"
         "close:function(options){return invoke('native-sdk.view.close',viewSelectorPayload(options));}"
         "});"
-        "Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});"
+        NATIVE_SDK_LAUNCHES_SOURCE
+        "Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,app:app,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});"
         "})();";
 }
 

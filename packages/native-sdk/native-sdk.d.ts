@@ -651,7 +651,20 @@ export interface NativeSdkUpdateStatus {
   lastUpdated?: string;
 }
 
+export interface NativeSdkLaunch {
+  /** Working directory, or an empty string for a macOS system open. */
+  cwd: string;
+  /** Arguments after the executable, excluding SDK data-directory switches. */
+  args: string[];
+}
+
 export interface NativeSdkApi {
+  /** Frontend shells only. Requires the window permission and a trusted origin. */
+  app: {
+    currentLaunch(): Promise<NativeSdkLaunch>;
+    /** Delivers queued launches first. Returns a function that unsubscribes. */
+    onLaunch(callback: (launch: NativeSdkLaunch) => void): () => void;
+  };
   invoke<T = NativeSdkJson>(command: string, payload?: NativeSdkJson): Promise<T>;
   on(name: "shortcut", callback: (detail: NativeSdkShortcutDetail) => void): () => void;
   on(name: "app:activate" | "app:deactivate", callback: (detail: NativeSdkAppLifecycleDetail) => void): () => void;

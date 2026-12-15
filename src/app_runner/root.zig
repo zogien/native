@@ -16,6 +16,11 @@ fn manifestImagePixelBudget() usize {
 }
 
 pub const app_assets = @import("app_assets.zig");
+pub const Frontend = @import("frontend_app.zig").Frontend;
+
+test {
+    _ = Frontend;
+}
 
 pub const StdoutTraceSink = struct {
     pub fn sink(self: *StdoutTraceSink) native_sdk.trace.Sink {
@@ -103,12 +108,14 @@ fn withDevServer(defaults: RunOptions, arena: std.mem.Allocator, server: ?[]cons
     var options = defaults;
     options.frontend_url = url;
     const origins = defaults.security.navigation.allowed_origins;
-    if (!native_sdk.security.allowsOrigin(origins, origin)) {
-        const extended = try arena.alloc([]const u8, origins.len + 1);
-        @memcpy(extended[0..origins.len], origins);
-        extended[origins.len] = origin;
-        options.security.navigation.allowed_origins = extended;
+    // Page launches require an exact origin even when navigation allows "*".
+    for (origins) |allowed| {
+        if (std.mem.eql(u8, allowed, origin)) return options;
     }
+    const extended = try arena.alloc([]const u8, origins.len + 1);
+    @memcpy(extended[0..origins.len], origins);
+    extended[origins.len] = origin;
+    options.security.navigation.allowed_origins = extended;
     return options;
 }
 
@@ -1732,6 +1739,10 @@ test "development uses the managed URL and explicit options remain authoritative
     try std.testing.expectEqualStrings("http://127.0.0.1:7921", dev.security.navigation.allowed_origins[2]);
     try std.testing.expectEqual(2, (try withDevServer(options, arena.allocator(), null)).security.navigation.allowed_origins.len);
     try std.testing.expectEqual(2, (try withDevServer(options, arena.allocator(), "https://ui.example.org/")).security.navigation.allowed_origins.len);
+    var wildcard = options;
+    wildcard.security.navigation.allowed_origins = &.{"*"};
+    const dev_wildcard = try withDevServer(wildcard, arena.allocator(), dev_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:7921", dev_wildcard.security.navigation.allowed_origins[1]);
     dev.security.navigation.allowed_origins = &.{};
     dev.icon_path = "override.ico";
     dev.credentials_enabled = false;

@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../webview_window_drag.h"
+#include "../webview_launches.h"
 
 /* NATIVE_SDK_ALLOW_WEBKITGTK_STUB is the build graph's declaration that
  * this app uses no web layer, and it wins over header visibility: on a
@@ -2396,7 +2397,8 @@ static const char *native_sdk_bridge_script(void) {
         "focusPrevious:function(options){options=options||{};return invoke('native-sdk.view.focusPrevious',{windowId:options.windowId}).then(viewHandle);},"
         "close:function(options){return invoke('native-sdk.view.close',viewSelectorPayload(options));}"
         "});"
-        "Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});"
+        NATIVE_SDK_LAUNCHES_SOURCE
+        "Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,app:app,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});"
         "})();";
 }
 
@@ -3505,7 +3507,14 @@ static void on_bridge_message(WebKitUserContentManager *manager, JSCValue *js_re
      * this is belt-and-braces); origin_for_uri already maps NULL to the
      * inline origin. */
     const char *uri = source_webview ? webkit_web_view_get_uri(source_webview) : NULL;
-    char *computed_origin = win->bridge_origin && strcmp(label, "main") == 0 ? g_strdup(win->bridge_origin) : native_sdk_origin_for_uri(uri);
+    char *computed_origin = native_sdk_origin_for_uri(uri);
+    /* A private asset origin aliases the public app origin only while
+     * the main view is still on that asset source. */
+    if (source_webview == win->web_view && win->bridge_origin && win->asset_origin &&
+        native_sdk_strings_equal(win->asset_origin, computed_origin)) {
+        g_free(computed_origin);
+        computed_origin = g_strdup(win->bridge_origin);
+    }
     host->bridge_callback(host->bridge_context, win->id, label, strlen(label), message, strlen(message), computed_origin, strlen(computed_origin));
     g_free(computed_origin);
     g_free(message);

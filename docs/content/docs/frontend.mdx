@@ -19,7 +19,38 @@ New web frontends load the SDK runner directly. The same manifest defaults drive
 1. In a clean working tree, generate a sibling app with the same framework, for example `native init ../fresh --frontend react`. Compare its `build.zig`, `src/main.zig`, manifest and frontend entry point with yours. Keep your app identity, assets, frontend code and custom build steps.
 2. Port both runner imports in `build.zig` to `externalModule(b, target, optimize, native_sdk_path, "src/app_runner/root.zig")`. Use `package_optimize` for the package runner. Copy the imports for `native_sdk`, `build_options`, `app_manifest_zon` and `relational_migrations` and the manifest-derived name and asset directory. Keep `build.zig.zon` free of SDK path dependencies. Set `-Dnative-sdk-path` to the SDK checkout, including when it lives on a different drive.
 3. Adopt the new `src/main.zig`. Start with `var options = try runner.manifestOptions(init);` and apply customizations afterwards. Assigning `options.icon_path = ""` selects the host default. Assigning `options.security.permissions = &.{};` clears grants. Remove old hard-coded origins, including the dev server in the manifest. Keep `zero://app` for bundled assets.
-4. Move local changes out of `src/runner.zig` before removing it. Check `zig build dev` and `zig build package` with your SDK path, then launch the packaged app with the dev server stopped.
+4. Copy the `window` permission, the three bridge rules below and the page subscription from the new template. Keep any existing commands you still need. Use `runner.Frontend` for the app lifecycle and the launch handlers. If you supply your own dispatcher, include those handlers in its registry.
+5. Move local changes out of `src/runner.zig` before removing it. Check `zig build dev` and `zig build package` with your SDK path, then launch the packaged app with the dev server stopped.
+
+## Launches in a web frontend
+
+The main page can read the process launch and subscribe to later opens. Each record contains `cwd` and `args`. Arguments exclude the executable and the SDK data-directory option. Empty arguments keep their positions. Finder and LaunchServices opens have an empty `cwd` and carry paths or URLs in `args`.
+
+```js
+const initial = await window.zero.app.currentLaunch();
+const unsubscribe = window.zero.app.onLaunch(({ cwd, args }) => {
+  // This is the scaffold's default action. Replace it with your own.
+  window.zero.windows.focus("main");
+});
+// Call unsubscribe() when the component unmounts.
+```
+
+With `single_instance` enabled, the owner acknowledges a later process as soon as it queues its record. The page receives pending records in order on subscription. The bridge pulls each complete record (up to 256 KiB) and acknowledges it after dispatch to the listeners. A reload before acknowledgment can redeliver the pending record. Treat arguments as untrusted input. macOS system opens also work with single instance disabled.
+
+Launch access requires the main WebView of the first window, an exact origin in `security.navigation.allowed_origins`, the `window` permission and the corresponding bridge command. A wildcard alone cannot grant access to launch paths. The generated manifest includes the following grants. Keep the focus command only if your page uses it.
+
+```json
+{
+  "permissions": ["window"],
+  "bridge": {
+    "commands": [
+      { "name": "native-sdk.app.currentLaunch", "permissions": ["window"] },
+      { "name": "native-sdk.app.nextLaunch", "permissions": ["window"] },
+      { "name": "native-sdk.window.focus", "permissions": ["window"] }
+    ]
+  }
+}
+```
 
 ## Dynamic source function
 

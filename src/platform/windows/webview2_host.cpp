@@ -35,6 +35,7 @@
 
 #include "gpu_surface_renderer.h"
 #include "../webview_window_drag.h"
+#include "../webview_launches.h"
 #include "../dialog_buttons.h"
 #include "../external_url_policy.h"
 #include "../asset_range.h"
@@ -7067,7 +7068,8 @@ static const wchar_t *nativeSdkBridgeScript() {
 	focusPrevious:function(options){options=options||{};return invoke('native-sdk.view.focusPrevious',{windowId:options.windowId}).then(viewHandle);},
 	close:function(options){return invoke('native-sdk.view.close',viewSelectorPayload(options));}
 	});
-	try{Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});}catch(error){}
+	)ZN" NATIVE_SDK_LAUNCHES_SOURCE LR"ZN(
+	try{Object.defineProperty(window,'zero',{value:Object.freeze({invoke:invoke,app:app,on:on,off:off,commands:commands,windows:windows,updates:updates,dialogs:dialogs,clipboard:clipboard,os:os,credentials:credentials,platform:platform,webviews:webviews,views:views,_complete:complete,_emit:emit}),configurable:false});}catch(error){}
 	})();
 	)ZN";
 }

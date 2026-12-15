@@ -4,7 +4,12 @@
     .display_name = "Vue Example",
     .version = "0.1.0",
     .platforms = .{ "macos", "linux" },
-    .permissions = .{},
+    .permissions = .{"window"},
+    .bridge = .{ .commands = .{
+        .{ .name = "native-sdk.app.currentLaunch", .permissions = .{"window"} },
+        .{ .name = "native-sdk.app.nextLaunch", .permissions = .{"window"} },
+        .{ .name = "native-sdk.window.focus", .permissions = .{"window"} },
+    } },
     .capabilities = .{"webview"},
     .frontend = .{
         .dist = "frontend/dist",

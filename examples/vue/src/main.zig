@@ -6,11 +6,10 @@ pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
 
 pub fn main(init: std.process.Init) !void {
     var options = try runner.manifestOptions(init);
-    try runner.runWithOptions(.{
-        .context = &options,
-        .name = options.app_name,
-        .source = options.frontendSource(),
-    }, options, init);
+    var frontend = try runner.Frontend.init(init, options);
+    defer frontend.deinit();
+    options.bridge = frontend.bridge(options.builtin_bridge);
+    try runner.runWithOptions(frontend.app(options), options, init);
 }
 
 test "production source points at Vue build output" {

@@ -2349,11 +2349,10 @@ fn mainZig() []const u8 {
     \\
     \\pub fn main(init: std.process.Init) !void {
     \\    var options = try runner.manifestOptions(init);
-    \\    try runner.runWithOptions(.{
-    \\        .context = &options,
-    \\        .name = options.app_name,
-    \\        .source = options.frontendSource(),
-    \\    }, options, init);
+    \\    var frontend = try runner.Frontend.init(init, options);
+    \\    defer frontend.deinit();
+    \\    options.bridge = frontend.bridge(options.builtin_bridge);
+    \\    try runner.runWithOptions(frontend.app(options), options, init);
     \\}
     \\
     \\test "production source uses the manifest entry" {
@@ -2389,8 +2388,15 @@ fn appJson(allocator: std.mem.Allocator, names: TemplateNames, frontend: Fronten
         \\    "version": "0.1.0",
         \\    "icons": ["assets/icon.png"],
         \\    "platforms": ["macos", "linux"],
-        \\    "permissions": [],
+        \\    "permissions": ["window"],
         \\    "capabilities": ["webview"],
+        \\    "bridge": {
+        \\        "commands": [
+        \\            { "name": "native-sdk.app.currentLaunch", "permissions": ["window"] },
+        \\            { "name": "native-sdk.app.nextLaunch", "permissions": ["window"] },
+        \\            { "name": "native-sdk.window.focus", "permissions": ["window"] }
+        \\        ]
+        \\    },
         \\    "frontend": {
         \\        "dist":
     );
@@ -2633,7 +2639,9 @@ fn nextPage(allocator: std.mem.Allocator, names: TemplateNames) ![]const u8 {
         \\  const [bridge, setBridge] = useState("checking...");
         \\
         \\  useEffect(() => {
-        \\    setBridge((window as any).zero ? "available" : "not enabled");
+        \\    const zero = (window as any).zero;
+        \\    setBridge(zero ? "available" : "not enabled");
+        \\    return zero?.app.onLaunch(() => zero.windows.focus("main"));
         \\  }, []);
         \\
         \\  return (
@@ -2728,6 +2736,9 @@ fn viteMainJs() []const u8 {
     \\
     \\bridgeStatus.textContent = hasBridge ? "available" : "not enabled";
     \\bridgeStatus.dataset.ready = "true";
+    \\
+    \\const unsubscribe = window.zero?.app.onLaunch(() => window.zero.windows.focus("main"));
+    \\if (import.meta.hot) import.meta.hot.dispose(() => unsubscribe?.());
     \\
     ;
 }
@@ -2884,7 +2895,9 @@ fn reactAppTsx(allocator: std.mem.Allocator, names: TemplateNames) ![]const u8 {
         \\  const [bridge, setBridge] = useState("checking...");
         \\
         \\  useEffect(() => {
-        \\    setBridge((window as any).zero ? "available" : "not enabled");
+        \\    const zero = (window as any).zero;
+        \\    setBridge(zero ? "available" : "not enabled");
+        \\    return zero?.app.onLaunch(() => zero.windows.focus("main"));
         \\  }, []);
         \\
         \\  return (
@@ -3002,6 +3015,7 @@ fn svelteAppComponent(names: TemplateNames) []const u8 {
     \\
     \\  onMount(() => {
     \\    bridge = window.zero ? "available" : "not enabled";
+    \\    return window.zero?.app.onLaunch(() => window.zero.windows.focus("main"));
     \\  });
     \\</script>
     \\
@@ -3098,13 +3112,16 @@ fn vueAppComponent(names: TemplateNames) []const u8 {
     _ = names;
     return
     \\<script setup>
-    \\import { ref, onMounted } from "vue";
+    \\import { ref, onMounted, onUnmounted } from "vue";
     \\
     \\const bridge = ref("checking...");
     \\
+    \\let unsubscribe;
     \\onMounted(() => {
     \\  bridge.value = window.zero ? "available" : "not enabled";
+    \\  unsubscribe = window.zero?.app.onLaunch(() => window.zero.windows.focus("main"));
     \\});
+    \\onUnmounted(() => unsubscribe?.());
     \\</script>
     \\
     \\<template>
@@ -3456,7 +3473,7 @@ test "writeDefaultApp emits frontend-specific Next paths" {
     try std.testing.expect(std.mem.indexOf(u8, app_zon_text, "frontend/out") != null);
     try std.testing.expect(std.mem.indexOf(u8, app_zon_text, "127.0.0.1:3000") != null);
     try std.testing.expect(std.mem.indexOf(u8, build_zig_text, "app_config.frontend_dist") != null);
-    try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "options.frontendSource()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "runner.Frontend.init(init, options)") != null);
     try std.testing.expect(std.mem.indexOf(u8, main_zig_text, "127.0.0.1:3000") == null);
 
     try std.testing.expect(std.mem.indexOf(u8, tsconfig_text, "\"@/*\": [\"./app/*\"]") != null);

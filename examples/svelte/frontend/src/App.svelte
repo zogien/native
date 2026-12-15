@@ -5,6 +5,7 @@
 
   onMount(() => {
     bridge = window.zero ? "available" : "not enabled";
+    return window.zero?.app.onLaunch(() => window.zero.windows.focus("main"));
   });
 </script>
 

@@ -4,7 +4,9 @@ export default function App() {
   const [bridge, setBridge] = useState("checking...");
 
   useEffect(() => {
-    setBridge((window as any).zero ? "available" : "not enabled");
+    const zero = (window as any).zero;
+    setBridge(zero ? "available" : "not enabled");
+    return zero?.app.onLaunch(() => zero.windows.focus("main"));
   }, []);
 
   return (

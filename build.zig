@@ -3450,6 +3450,9 @@ pub fn build(b: *std.Build) void {
     linux_web_layer_audit_step.dependOn(&audit_webview_elf.step);
 
     const frontend_examples_step = b.step("test-examples-frontends", "Run frontend example tests");
+    const page_launch_tests = b.addSystemCommand(&.{ "node", "--test" });
+    page_launch_tests.addFileArg(b.path("scripts/webview-launches.test.mjs"));
+    frontend_examples_step.dependOn(&page_launch_tests.step);
     _ = addExampleTestStep(b, host_cli_exe, frontend_examples_step, "test-example-next", "Run Next example tests", "examples/next", .owned);
     _ = addExampleTestStep(b, host_cli_exe, frontend_examples_step, "test-example-react", "Run React example tests", "examples/react", .owned);
     _ = addExampleTestStep(b, host_cli_exe, frontend_examples_step, "test-example-svelte", "Run Svelte example tests", "examples/svelte", .owned);
