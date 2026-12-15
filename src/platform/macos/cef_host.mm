@@ -242,8 +242,12 @@ public:
     }
 
     void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line) override {
-        // CEF launches our own executable. Ordinary launches can also have
-        // Chromium-looking arguments, so identify the children at their source.
+        // In a bundle, Chromium rewrites specialized child paths (e.g. the
+        // renderer) to sibling helper apps. We use the main executable for all
+        // children, so restore it after Chromium has selected the process type.
+        command_line->SetProgram([NSBundle mainBundle].executablePath.UTF8String);
+        // Ordinary launches can also have Chromium-looking arguments, so
+        // identify the children at their source.
         command_line->AppendSwitch(kCefChildArgument + 2);
     }
 
