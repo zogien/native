@@ -2478,19 +2478,24 @@ fn readSigningEntitlements(arena: std.mem.Allocator, io: std.Io, path: []const u
     return parseXmlPlist(arena, path, result.stdout);
 }
 
-/// Stage only the outer app's entitlements, beside the bundle so the
-/// temporary file is never sealed or shipped. The caller removes it.
-fn stageCaptureEntitlements(arena: std.mem.Allocator, io: std.Io, options: PackageOptions) !?[]const u8 {
+/// Merge capture and JIT defaults into the outer app's entitlements for
+/// identity signing. The caller removes the temporary file beside the bundle.
+fn stageAppEntitlements(arena: std.mem.Allocator, io: std.Io, options: PackageOptions) !?[]const u8 {
     if (options.signing.mode != .identity or options.signing.identity == null) return null;
     const privacy = macosPrivacy(options.metadata);
-    if (!privacy.web_camera and !privacy.web_microphone) return null;
+    // The main executable doubles as Chromium's renderer. V8 needs JIT
+    // permission when identity signing enables the hardened runtime.
+    const needs_jit = options.web_engine == .chromium;
+    if (!privacy.web_camera and !privacy.web_microphone and !needs_jit) return null;
     const custom: xml_plist.Dictionary = if (options.signing.entitlements) |path| try readSigningEntitlements(arena, io, path) else .{};
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.print("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n{s}", .{custom.entries});
     const camera_key = "com.apple.security.device.camera";
     const mic_key = "com.apple.security.device.audio-input";
+    const jit_key = "com.apple.security.cs.allow-jit";
     if (privacy.web_camera and !custom.keys.contains(camera_key)) try out.writer.writeAll("<key>" ++ camera_key ++ "</key><true/>\n");
     if (privacy.web_microphone and !custom.keys.contains(mic_key)) try out.writer.writeAll("<key>" ++ mic_key ++ "</key><true/>\n");
+    if (needs_jit and !custom.keys.contains(jit_key)) try out.writer.writeAll("<key>" ++ jit_key ++ "</key><true/>\n");
     try out.writer.writeAll("</dict></plist>\n");
 
     var nonce: u64 = undefined;
@@ -2511,7 +2516,7 @@ fn runSigning(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, options
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     var signing_options = options;
-    const staged = try stageCaptureEntitlements(arena.allocator(), io, options);
+    const staged = try stageAppEntitlements(arena.allocator(), io, options);
     defer if (staged) |path| std.Io.Dir.cwd().deleteFile(io, path) catch {};
     if (staged) |path| signing_options.signing.entitlements = path;
     const plan = macosSigningPlan(arena.allocator(), io, dir, signing_options) catch |err| switch (err) {
@@ -6055,7 +6060,7 @@ test "identity capture entitlements respect deny per device" {
         for ([_]bool{ false, true }) |deny_mic| {
             options.metadata.webview_permissions.camera = if (deny_camera) "deny" else "ask";
             options.metadata.webview_permissions.microphone = if (deny_mic) "deny" else "allow";
-            const path = (try stageCaptureEntitlements(a, io, options)) orelse {
+            const path = (try stageAppEntitlements(a, io, options)) orelse {
                 try std.testing.expect(deny_camera and deny_mic);
                 continue;
             };
@@ -6063,14 +6068,74 @@ test "identity capture entitlements respect deny per device" {
             const staged = try readXmlPlist(a, io, path);
             try std.testing.expectEqual(!deny_camera, staged.keys.contains(camera));
             try std.testing.expectEqual(!deny_mic, staged.keys.contains(microphone));
+            try std.testing.expect(!staged.keys.contains("com.apple.security.cs.allow-jit"));
         }
     }
     options.signing.entitlements = "unstaged.entitlements";
     options.metadata.webview_permissions = .{ .camera = "deny", .microphone = "deny" };
-    try std.testing.expect(try stageCaptureEntitlements(a, io, options) == null);
+    try std.testing.expect(try stageAppEntitlements(a, io, options) == null);
     options.signing.mode = .adhoc;
     options.metadata.webview_permissions = .{};
-    try std.testing.expect(try stageCaptureEntitlements(a, io, options) == null);
+    try std.testing.expect(try stageAppEntitlements(a, io, options) == null);
+}
+
+test "Chromium identity signing stages JIT independently of capture permissions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var options: PackageOptions = .{
+        .metadata = .{ .id = "dev.example.test", .name = "test", .version = "1.0.0" },
+        .output_path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "Test.app" }),
+        .web_engine = .chromium,
+        .signing = .{ .mode = .identity, .identity = "Test identity" },
+    };
+    for ([_]bool{ false, true }) |capture| {
+        const policy = if (capture) "ask" else "deny";
+        options.metadata.webview_permissions = .{ .camera = policy, .microphone = policy };
+        const path = (try stageAppEntitlements(a, io, options)) orelse return error.MissingEntitlements;
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        const staged = try readXmlPlist(a, io, path);
+        try std.testing.expect(std.mem.indexOf(u8, staged.entries, "<key>com.apple.security.cs.allow-jit</key><true/>") != null);
+        try std.testing.expectEqual(capture, staged.keys.contains("com.apple.security.device.camera"));
+        try std.testing.expectEqual(capture, staged.keys.contains("com.apple.security.device.audio-input"));
+    }
+    options.signing.mode = .adhoc;
+    try std.testing.expect(try stageAppEntitlements(a, io, options) == null);
+}
+
+test "Chromium identity signing preserves explicit JIT values without duplicate keys" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const options: PackageOptions = .{
+        .metadata = .{ .id = "dev.example.test", .name = "test", .version = "1.0.0" },
+        .output_path = try std.fs.path.join(a, &.{ root, "Test.app" }),
+        .web_engine = .chromium,
+        .signing = .{ .mode = .identity, .identity = "Test identity", .entitlements = try std.fs.path.join(a, &.{ root, "custom.plist" }) },
+    };
+    inline for (.{ true, false }) |enabled| {
+        const value = if (enabled) "<true/>" else "<false/>";
+        const xml = "<plist><dict><key>com.apple.security.cs.allow-jit</key>" ++ value ++ "</dict></plist>";
+        try tmp.dir.writeFile(io, .{ .sub_path = "custom.plist", .data = xml });
+        const path = (try stageAppEntitlements(a, io, options)).?;
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        const staged = try readXmlPlist(a, io, path);
+        try std.testing.expectEqual(3, staged.keys.count());
+        const json = try std.process.run(a, io, .{ .argv = &.{ "/usr/bin/plutil", "-convert", "json", "-o", "-", path } });
+        try std.testing.expect(json.term == .exited and json.term.exited == 0);
+        const values = try std.json.parseFromSliceLeaky(struct {
+            @"com.apple.security.cs.allow-jit": bool,
+        }, a, json.stdout, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(enabled, values.@"com.apple.security.cs.allow-jit");
+    }
 }
 
 test "identity capture entitlements normalize app plists without modifying the source" {
@@ -6106,7 +6171,7 @@ test "identity capture entitlements normalize app plists without modifying the s
         if (case.binary) try std.testing.expect(runArchiveCommandQuiet(io, &.{ "/usr/bin/plutil", "-convert", "binary1", input }, null));
         const source = try readPath(a, io, input);
         try std.testing.expectError(case.overlay_error, xml_plist.parse(a, source));
-        const merged = (try stageCaptureEntitlements(a, io, options)).?;
+        const merged = (try stageAppEntitlements(a, io, options)).?;
         defer std.Io.Dir.cwd().deleteFile(io, merged) catch {};
         try std.testing.expect(runArchiveCommandQuiet(io, &.{ "/usr/bin/plutil", "-lint", merged }, null));
         const staged = try readXmlPlist(a, io, merged);
@@ -6124,5 +6189,5 @@ test "identity capture entitlements normalize app plists without modifying the s
         try std.testing.expectEqualSlices(u8, source, try readPath(a, io, input));
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "app entitlements.plist", .data = "<plist><dict><key>Missing</key></dict></plist>" });
-    try std.testing.expectError(error.InvalidPlist, stageCaptureEntitlements(a, io, options));
+    try std.testing.expectError(error.InvalidPlist, stageAppEntitlements(a, io, options));
 }

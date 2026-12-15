@@ -235,15 +235,25 @@ private:
 
 class NativeSdkCefApp final : public CefApp, public CefBrowserProcessHandler, public CefRenderProcessHandler {
 public:
-    NativeSdkCefApp() = default;
+    explicit NativeSdkCefApp(NSString *executablePath = nil) : executable_path_(executablePath) {}
 
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
         return this;
     }
 
     void OnBeforeChildProcessLaunch(CefRefPtr<CefCommandLine> command_line) override {
-        // CEF launches our own executable. Ordinary launches can also have
-        // Chromium-looking arguments, so identify the children at their source.
+        // In a bundle, Chromium rewrites specialized children to sibling
+        // helpers such as "<exe> (Renderer)". Only undo that rewrite because
+        // --renderer-cmd-prefix may have put a wrapper in argv[0].
+        const std::string program = command_line->GetProgram().ToString();
+        NSString *programName = NativeSdkStringFromBytes(program.data(), program.size()).lastPathComponent;
+        NSString *helperPrefix = [executable_path_.lastPathComponent stringByAppendingString:@" ("];
+        if (executable_path_.length > 0 && programName.length > helperPrefix.length + 1 &&
+            [programName hasPrefix:helperPrefix] && [programName hasSuffix:@")"]) {
+            command_line->SetProgram(executable_path_.UTF8String);
+        }
+        // Ordinary launches can also have Chromium-looking arguments, so
+        // identify the children at their source.
         command_line->AppendSwitch(kCefChildArgument + 2);
     }
 
@@ -299,6 +309,7 @@ public:
     }
 
 private:
+    NSString *const executable_path_;
     std::map<int, bool> bridge_enabled_by_browser_id_;
     std::map<int, bool> window_drag_by_browser_id_;
     IMPLEMENT_REFCOUNTING(NativeSdkCefApp);
@@ -346,7 +357,8 @@ static void ensureCefInitialized() {
     g_cef_shutdown = false;
     if (!loadCefLibrary()) return;
     CefMainArgs args(*_NSGetArgc(), *_NSGetArgv());
-    CefRefPtr<NativeSdkCefApp> app = new NativeSdkCefApp();
+    NSString *executablePath = [NSBundle mainBundle].executablePath ?: [[[NSProcessInfo processInfo] arguments] firstObject];
+    CefRefPtr<NativeSdkCefApp> app = new NativeSdkCefApp(executablePath);
     // Embedders can create the platform directly, without the app runner.
     const int exit_code = CefExecuteProcess(args, app, nullptr);
     if (exit_code >= 0) exit(exit_code);
@@ -361,7 +373,6 @@ static void ensureCefInitialized() {
      * every app (the former Application Support/native-sdk/CEF) let one
      * app read another's data. */
     NSString *cefDataRoot = g_cef_profile_root;
-    NSString *executablePath = [NSBundle mainBundle].executablePath ?: [[[NSProcessInfo processInfo] arguments] firstObject];
     CefString(&settings.framework_dir_path).FromString(frameworkPath.UTF8String);
     CefString(&settings.resources_dir_path).FromString(resourcesPath.UTF8String);
     if (cefDataRoot.length > 0) {
