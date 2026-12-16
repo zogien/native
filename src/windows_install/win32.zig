@@ -466,6 +466,76 @@ pub extern "oleaut32" fn SysFreeString(bstrString: ?BSTR) callconv(.winapi) void
 
 pub extern "urlmon" fn URLDownloadToFileW(pCaller: ?*anyopaque, szURL: [*:0]const u16, szFileName: [*:0]const u16, dwReserved: DWORD, lpfnCB: ?*anyopaque) callconv(.winapi) HRESULT;
 
+pub const FILETIME = extern struct {
+    dwLowDateTime: DWORD = 0,
+    dwHighDateTime: DWORD = 0,
+};
+
+pub const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
+pub const FILE_READ_ATTRIBUTES: DWORD = 0x80;
+pub const FILE_SHARE_ALL: DWORD = 0x7;
+pub const OPEN_EXISTING: DWORD = 3;
+pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
+/// GetFinalPathNameByHandleW: the normalized name under the NT device path
+/// (\Device\HarddiskVolume3\...), which every volume has, mounted at a
+/// drive letter or not.
+pub const FILE_NAME_NORMALIZED_NT: DWORD = 0x2;
+pub const PROCESS_TERMINATE: DWORD = 0x0001;
+
+pub extern "kernel32" fn CreateFileW(
+    lpFileName: [*:0]const u16,
+    dwDesiredAccess: DWORD,
+    dwShareMode: DWORD,
+    lpSecurityAttributes: ?*anyopaque,
+    dwCreationDisposition: DWORD,
+    dwFlagsAndAttributes: DWORD,
+    hTemplateFile: ?HANDLE,
+) callconv(.winapi) HANDLE;
+pub extern "kernel32" fn GetFullPathNameW(lpFileName: [*:0]const u16, nBufferLength: DWORD, lpBuffer: [*]u16, lpFilePart: ?*?[*]u16) callconv(.winapi) DWORD;
+pub extern "kernel32" fn GetFinalPathNameByHandleW(hFile: HANDLE, lpszFilePath: [*]u16, cchFilePath: DWORD, dwFlags: DWORD) callconv(.winapi) DWORD;
+pub extern "kernel32" fn GetProcessTimes(hProcess: HANDLE, lpCreationTime: *FILETIME, lpExitTime: *FILETIME, lpKernelTime: *FILETIME, lpUserTime: *FILETIME) callconv(.winapi) BOOL;
+pub extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
+
+// Restart Manager (rstrtmgr.dll, Windows Vista and later).
+
+/// CCH_RM_SESSION_KEY + 1.
+pub const RM_SESSION_KEY_LEN: usize = 33;
+pub const ERROR_MORE_DATA: DWORD = 234;
+
+pub const RM_UNIQUE_PROCESS = extern struct {
+    dwProcessId: DWORD,
+    ProcessStartTime: FILETIME,
+};
+
+pub const RM_PROCESS_INFO = extern struct {
+    Process: RM_UNIQUE_PROCESS,
+    /// CCH_RM_MAX_APP_NAME + 1.
+    strAppName: [256]WCHAR,
+    /// CCH_RM_MAX_SVC_NAME + 1.
+    strServiceShortName: [64]WCHAR,
+    ApplicationType: i32,
+    AppStatus: u32,
+    TSSessionId: DWORD,
+    bRestartable: BOOL,
+};
+
+pub extern "rstrtmgr" fn RmStartSession(pSessionHandle: *DWORD, dwSessionFlags: DWORD, strSessionKey: [*]u16) callconv(.winapi) DWORD;
+pub extern "rstrtmgr" fn RmEndSession(dwSessionHandle: DWORD) callconv(.winapi) DWORD;
+pub extern "rstrtmgr" fn RmRegisterResources(
+    dwSessionHandle: DWORD,
+    nFiles: u32,
+    rgsFileNames: ?[*]const [*:0]const u16,
+    nApplications: u32,
+    rgApplications: ?[*]const RM_UNIQUE_PROCESS,
+    nServices: u32,
+    rgsServiceNames: ?[*]const [*:0]const u16,
+) callconv(.winapi) DWORD;
+pub extern "rstrtmgr" fn RmGetList(dwSessionHandle: DWORD, pnProcInfoNeeded: *u32, pnProcInfo: *u32, rgAffectedApps: ?[*]RM_PROCESS_INFO, lpdwRebootReasons: *DWORD) callconv(.winapi) DWORD;
+/// lActionFlags 0 asks each application to close (WM_QUERYENDSESSION
+/// with ENDSESSION_CLOSEAPP, or a console control event) and fails with
+/// ERROR_FAIL_SHUTDOWN when one refuses.
+pub extern "rstrtmgr" fn RmShutdown(dwSessionHandle: DWORD, lActionFlags: u32, fnStatus: ?*const anyopaque) callconv(.winapi) DWORD;
+
 pub extern "advapi32" fn RegCreateKeyExW(hKey: HKEY, lpSubKey: [*:0]const u16, Reserved: DWORD, lpClass: ?[*:0]const u16, dwOptions: DWORD, samDesired: DWORD, lpSecurityAttributes: ?*anyopaque, phkResult: *HKEY, lpdwDisposition: ?*DWORD) callconv(.winapi) i32;
 pub extern "advapi32" fn RegOpenKeyExW(hKey: HKEY, lpSubKey: [*:0]const u16, ulOptions: DWORD, samDesired: DWORD, phkResult: *HKEY) callconv(.winapi) i32;
 pub extern "advapi32" fn RegSetValueExW(hKey: HKEY, lpValueName: ?[*:0]const u16, Reserved: DWORD, dwType: DWORD, lpData: [*]const u8, cbData: DWORD) callconv(.winapi) i32;
@@ -526,6 +596,14 @@ test "GUIDs parse from their registry form" {
     try std.testing.expectEqual(@as(u8, 0x46), guid.data4[7]);
     try std.testing.expectEqual(@as(usize, if (@sizeOf(usize) == 8) 24 else 16), @sizeOf(PROPVARIANT));
     if (@sizeOf(usize) == 8) try std.testing.expectEqual(@as(usize, 112), @sizeOf(SHELLEXECUTEINFOW));
+}
+
+test "Restart Manager records match their header layout" {
+    // restartmanager.h: the same on every architecture.
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(RM_UNIQUE_PROCESS));
+    try std.testing.expectEqual(@as(usize, 668), @sizeOf(RM_PROCESS_INFO));
+    try std.testing.expectEqual(@as(usize, 524), @offsetOf(RM_PROCESS_INFO, "strServiceShortName"));
+    try std.testing.expectEqual(@as(usize, 652), @offsetOf(RM_PROCESS_INFO, "ApplicationType"));
 }
 
 test "the shell interfaces put each method in its header slot" {

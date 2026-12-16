@@ -34,6 +34,7 @@ const feed = @import("update_feed");
 const install_config = @import("config.zig");
 const elevated_apply = @import("elevated_apply.zig");
 const machine = @import("machine.zig");
+const set_aside = @import("set_aside.zig");
 const install_switch = @import("switch.zig");
 const win = @import("win32.zig");
 
@@ -131,7 +132,7 @@ fn applyAfter(context: *Context, own_path: []const u8, args: []const []const u8)
     defer root.close(context.io);
     // Helper processes the app started (its services host) exit with it.
     var waited: usize = 0;
-    while (waited < 40 and try appRunning(context, root_path)) : (waited += 1) win.Sleep(250);
+    while (waited < 40 and (appRunning(context, root_path) catch false)) : (waited += 1) win.Sleep(250);
     applyPending(context, root, root_path);
     return startApp(context, root, root_path, &.{});
 }
@@ -151,6 +152,9 @@ fn applyPending(context: *Context, root: std.Io.Dir, root_path: []const u8) void
         _ = win.ReleaseMutex(handle);
         _ = win.CloseHandle(handle);
     };
+    // Nothing to switch: no process check (it opens every process's
+    // executable) on an ordinary launch.
+    if (!install_switch.hasPending(root, context.io)) return;
     if (appRunning(context, root_path) catch true) return;
     const before = if (installed) |config| config.version else "";
     const outcome = install_switch.applyStaged(root, context.io) catch return;
@@ -208,9 +212,9 @@ fn applyElevated(context: *Context, own_path: []const u8, args: []const []const 
     // An app that did not quit keeps running; its release stays staged.
     if (!waitForExit(app, pid, 60_000)) return exit_app_running;
     var waited: usize = 0;
-    while (waited < 40 and try appRunning(context, root_path)) : (waited += 1) win.Sleep(250);
+    while (waited < 40 and (appRunning(context, root_path) catch false)) : (waited += 1) win.Sleep(250);
     // Someone (another user, too) still runs the app from app\.
-    if (try appRunning(context, root_path)) return exit_app_running;
+    if (appRunning(context, root_path) catch true) return exit_app_running;
 
     const lock = switchLock(context.gpa, installed.bundle_id);
     defer if (lock) |handle| {
@@ -278,9 +282,33 @@ fn refreshRunningLauncher(context: *Context, root: std.Io.Dir, root_path: []cons
 /// cannot take. Every path is absolute. A helper shows nothing; it
 /// answers with its exit code, and 3 for arguments it does not accept.
 pub const Helper = union(enum) {
-    /// `running <root>`: exits 1 while any process runs from <root>\app\,
-    /// 0 otherwise.
+    /// `running <root>`: exits 1 while any process runs an executable
+    /// from <root>\app\, app.next\ or app.prev\, 0 otherwise. Files are
+    /// compared as Windows resolves them, so a junction, a subst drive or
+    /// a short name on either side does not hide the app.
     running: []const u8,
+    /// `close <root>`: asks those processes to close through Restart
+    /// Manager, as Windows does before an update, and ends the ones still
+    /// running after ten seconds. Never touches another program's
+    /// process. Exits 0 once none runs, 1 otherwise.
+    close: []const u8,
+    /// `set-aside <root> <launcher file> <list file>`: moves app.next\,
+    /// app.prev\, app\ and the launcher into <root>\.native-old\, all or
+    /// nothing, retrying for five seconds, and deletes what it can of
+    /// them there (set_aside.zig). Exits 0 when nothing of the old version
+    /// is left in place; 1 when something could not move, with everything
+    /// back in place and the programs Restart Manager finds using the
+    /// files written to <list file>, one per line (UTF-16LE); 2 when it
+    /// could not try, or could not move everything back (what did not stays
+    /// under .native-old).
+    set_aside: struct { root: []const u8, launcher: []const u8, list: []const u8 },
+    /// `clean-up <root> <bundle id> <user|machine>`: after an uninstall,
+    /// deletes what it can of <root>\.native-old\ and the folders left in
+    /// place, and schedules the rest: a RunOnce entry for the next sign-in
+    /// of the current user, or deletion at the next restart for an
+    /// installation for all users. Exits 0 when nothing is left, 1 when
+    /// the rest is scheduled, 2 when it could not be.
+    clean_up: struct { root: []const u8, bundle_id: []const u8, scope: Scope },
     /// `owner <root> <bundle id> <image manifest>`: exits 0 for this
     /// app or a free folder, 1 for another app or an unknown image.
     owner: struct { root: []const u8, bundle_id: []const u8, manifest: []const u8 },
@@ -299,6 +327,7 @@ pub const Helper = union(enum) {
 
 const helper_no: u8 = 0;
 const helper_yes: u8 = 1;
+const helper_failed: u8 = 2;
 const helper_usage: u8 = 3;
 
 /// Microsoft's permanent link to the Evergreen WebView2 bootstrapper
@@ -311,6 +340,13 @@ pub fn parseHelper(args: []const []const u8) ?Helper {
     const rest = args[1..];
     for (rest) |argument| if (argument.len == 0) return null;
     if (std.mem.eql(u8, verb, "running") and rest.len == 1 and isAbsolute(rest[0])) return .{ .running = rest[0] };
+    if (std.mem.eql(u8, verb, "close") and rest.len == 1 and isAbsolute(rest[0])) return .{ .close = rest[0] };
+    if (std.mem.eql(u8, verb, "set-aside") and rest.len == 3 and isAbsolute(rest[0]) and isFileName(rest[1]) and isAbsolute(rest[2]))
+        return .{ .set_aside = .{ .root = rest[0], .launcher = rest[1], .list = rest[2] } };
+    if (std.mem.eql(u8, verb, "clean-up") and rest.len == 3 and isAbsolute(rest[0])) {
+        const scope = std.meta.stringToEnum(Scope, rest[2]) orelse return null;
+        return .{ .clean_up = .{ .root = rest[0], .bundle_id = rest[1], .scope = scope } };
+    }
     if (std.mem.eql(u8, verb, "owner") and rest.len == 3 and isAbsolute(rest[0]) and isAbsolute(rest[2]))
         return .{ .owner = .{ .root = rest[0], .bundle_id = rest[1], .manifest = rest[2] } };
     if (std.mem.eql(u8, verb, "shortcut") and rest.len == 2 and isAbsolute(rest[0]) and isAbsolute(rest[1])) return .{ .shortcut = .{ .root = rest[0], .link = rest[1] } };
@@ -323,11 +359,29 @@ fn isAbsolute(path: []const u8) bool {
     return std.fs.path.isAbsoluteWindows(path);
 }
 
-fn runHelper(context: *Context, helper: Helper) u8 {
+/// One name directly in a folder: no separators, no `.` or `..`.
+fn isFileName(name: []const u8) bool {
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    return std.mem.indexOfAny(u8, name, "\\/:") == null;
+}
+
+fn runHelper(context: *Context, given: Helper) u8 {
+    // Every path below is built from the root, and the moves use `\\?\`
+    // paths, which Windows takes literally.
+    var helper = given;
+    switch (helper) {
+        .running, .close => |*root| root.* = fullPath(context.gpa, root.*),
+        .set_aside => |*arguments| arguments.root = fullPath(context.gpa, arguments.root),
+        .clean_up => |*arguments| arguments.root = fullPath(context.gpa, arguments.root),
+        else => {},
+    }
     switch (helper) {
         // A process list that cannot be read counts as running: the
         // installer asks the user rather than replace files in use.
         .running => |root| return if (appRunning(context, root) catch true) helper_yes else helper_no,
+        .close => |root| return if (closeOwnProcesses(context, root) catch false) helper_no else helper_yes,
+        .set_aside => |arguments| return setAsideInstalled(context, arguments.root, arguments.launcher, arguments.list),
+        .clean_up => |arguments| return cleanUpAfterUninstall(context, arguments.root, arguments.bundle_id, arguments.scope),
         .owner => |owner| return switch (folderOwner(context, owner.root, owner.bundle_id, owner.manifest)) {
             .free, .this_app => helper_no,
             .other_app => helper_yes,
@@ -481,7 +535,7 @@ fn uninstall(context: *Context, own_path: []const u8) !u8 {
         const text = try std.fmt.allocPrint(context.gpa, "Remove {s} from this computer? Your documents and app data are kept.", .{config.display_name});
         if (messageBox(context, text, win.MB_YESNO | win.MB_ICONQUESTION) != win.IDYES) return exit_cancelled;
     }
-    while (try appRunning(context, root_path)) {
+    while (appRunning(context, root_path) catch false) {
         if (context.silent) return exit_app_running;
         const text = try std.fmt.allocPrint(context.gpa, "{s} is running. Close it, then choose Retry to continue.", .{config.display_name});
         if (messageBox(context, text, win.MB_RETRYCANCEL | win.MB_ICONQUESTION) != win.IDRETRY) return exit_cancelled;
@@ -611,37 +665,390 @@ fn launcherPath(allocator: std.mem.Allocator, root_path: []const u8, name: []con
     return std.fmt.allocPrint(allocator, "{s}\\{s}.exe", .{ root_path, name });
 }
 
-/// Whether any process runs an executable from <root>\app\.
+/// Whether any process runs an executable from the install's image
+/// folders (`ownProcesses`).
 fn appRunning(context: *Context, root_path: []const u8) !bool {
-    const prefix = try std.fmt.allocPrint(context.gpa, "{s}\\{s}\\", .{ root_path, install_switch.current });
-    const prefix_w = try std.unicode.wtf8ToWtf16LeAlloc(context.gpa, prefix);
+    return (try ownProcesses(context, root_path)).len > 0;
+}
+
+const image_folders = [_][]const u8{ install_switch.current, install_switch.staged, install_switch.previous };
+
+/// The processes running an executable from <root>\app\, app.next\ or
+/// app.prev\, this one aside (`OwnProcesses`). A process this one may not
+/// query is not listed; Restart Manager still reports it while it holds a
+/// file.
+fn ownProcesses(context: *Context, root_path: []const u8) ![]win.DWORD {
+    var found: std.ArrayList(win.DWORD) = .empty;
+    const own = try OwnProcesses.init(context, root_path) orelse return found.items;
     var pids: [4096]win.DWORD = undefined;
     var needed: win.DWORD = 0;
-    if (win.K32EnumProcesses(&pids, @sizeOf(@TypeOf(pids)), &needed) == 0) return false;
-    const count = needed / @sizeOf(win.DWORD);
+    if (win.K32EnumProcesses(&pids, @sizeOf(@TypeOf(pids)), &needed) == 0) return error.ProcessListUnavailable;
     const self = win.GetCurrentProcessId();
-    for (pids[0..count]) |pid| {
+    for (pids[0 .. needed / @sizeOf(win.DWORD)]) |pid| {
         if (pid == 0 or pid == self) continue;
         const handle = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse continue;
         defer _ = win.CloseHandle(handle);
-        var image: [win.MAX_PATH_WIDE]u16 = undefined;
-        var image_len: win.DWORD = image.len;
-        if (win.QueryFullProcessImageNameW(handle, 0, &image, &image_len) == 0) continue;
-        if (startsWithIgnoreCaseWide(image[0..image_len], prefix_w)) return true;
+        if (own.runs(handle)) try found.append(context.gpa, pid);
+    }
+    return found.items;
+}
+
+/// Which processes run the install's executables. Both sides are compared
+/// as Windows resolves them (GetFinalPathNameByHandleW): a process started
+/// through a junction, a subst drive or a short name, or an install folder
+/// recorded through one, still matches.
+const OwnProcesses = struct {
+    /// The image folders that exist, resolved, each ending in `\`.
+    folders: []const []const u16,
+    /// <root>\app\ as given, for an executable that cannot be opened.
+    prefix: []const u16,
+
+    /// Null when no image folder exists: nothing can run from one.
+    fn init(context: *Context, root_path: []const u8) !?OwnProcesses {
+        var folders: std.ArrayList([]const u16) = .empty;
+        var path_buffer: [win.MAX_PATH_WIDE]u16 = undefined;
+        var final_buffer: [win.MAX_PATH_WIDE]u16 = undefined;
+        for (image_folders) |name| {
+            const path = try std.fs.path.join(context.gpa, &.{ root_path, name });
+            const path_w = extendedPath(&path_buffer, path) orelse continue;
+            const final = finalPath(path_w, &final_buffer) orelse continue;
+            const folder = try context.gpa.alloc(u16, final.len + 1);
+            @memcpy(folder[0..final.len], final);
+            folder[final.len] = '\\';
+            try folders.append(context.gpa, folder);
+        }
+        if (folders.items.len == 0) return null;
+        const prefix = try std.fmt.allocPrint(context.gpa, "{s}\\{s}\\", .{ root_path, install_switch.current });
+        return .{ .folders = folders.items, .prefix = try std.unicode.wtf8ToWtf16LeAlloc(context.gpa, prefix) };
+    }
+
+    /// Whether the process `handle` (opened with at least
+    /// PROCESS_QUERY_LIMITED_INFORMATION) runs one of them.
+    fn runs(own: OwnProcesses, handle: win.HANDLE) bool {
+        var image_buffer: [win.MAX_PATH_WIDE]u16 = undefined;
+        var final_buffer: [win.MAX_PATH_WIDE]u16 = undefined;
+        var image_len: win.DWORD = image_buffer.len - 1;
+        if (win.QueryFullProcessImageNameW(handle, 0, &image_buffer, &image_len) == 0) return false;
+        image_buffer[image_len] = 0;
+        return if (finalPath(image_buffer[0..image_len :0], &final_buffer)) |image|
+            startsWithAnyIgnoreCase(image, own.folders)
+        else
+            startsWithIgnoreCaseWide(image_buffer[0..image_len], own.prefix);
+    }
+};
+
+/// The normalized NT path (\Device\HarddiskVolume3\...) of the file or
+/// folder `path` names, in `buffer`; null when it cannot be opened.
+fn finalPath(path: [:0]const u16, buffer: []u16) ?[]const u16 {
+    const handle = win.CreateFileW(path.ptr, win.FILE_READ_ATTRIBUTES, win.FILE_SHARE_ALL, null, win.OPEN_EXISTING, win.FILE_FLAG_BACKUP_SEMANTICS, null);
+    if (handle == win.INVALID_HANDLE_VALUE) return null;
+    defer _ = win.CloseHandle(handle);
+    const length = win.GetFinalPathNameByHandleW(handle, buffer.ptr, @intCast(buffer.len), win.FILE_NAME_NORMALIZED_NT);
+    if (length == 0 or length >= buffer.len) return null;
+    return buffer[0..length];
+}
+
+/// `path` as GetFullPathNameW resolves it: absolute, without `.` and `..`
+/// or a trailing separator. Unchanged when it cannot be resolved.
+fn fullPath(allocator: std.mem.Allocator, path: []const u8) []const u8 {
+    const path_w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) catch return path;
+    const buffer = allocator.alloc(u16, win.MAX_PATH_WIDE) catch return path;
+    const length = win.GetFullPathNameW(path_w.ptr, @intCast(buffer.len), buffer.ptr, null);
+    if (length == 0 or length >= buffer.len) return path;
+    var full = buffer[0..length];
+    while (full.len > 3 and full[full.len - 1] == '\\') full = full[0 .. full.len - 1];
+    return std.unicode.wtf16LeToWtf8Alloc(allocator, full) catch path;
+}
+
+/// `path` as an extended-length path (`\\?\C:\...`, `\\?\UNC\server\...`)
+/// in `buffer`, so no file of the image is too deep for MAX_PATH.
+fn extendedPath(buffer: []u16, path: []const u8) ?[:0]const u16 {
+    const unc = std.mem.startsWith(u8, path, "\\\\") or std.mem.startsWith(u8, path, "//");
+    const already = std.mem.startsWith(u8, path, "\\\\?\\");
+    const prefix: []const u8 = if (already) "" else if (unc) "\\\\?\\UNC" else "\\\\?\\";
+    const rest = if (unc and !already) path[1..] else path;
+    if (prefix.len + rest.len + 1 > buffer.len) return null;
+    for (prefix, 0..) |byte, index| buffer[index] = byte;
+    const length = std.unicode.wtf8ToWtf16Le(buffer[prefix.len..], rest) catch return null;
+    const end = prefix.len + length;
+    if (end >= buffer.len) return null;
+    for (buffer[prefix.len..end]) |*unit| {
+        if (unit.* == '/') unit.* = '\\';
+    }
+    buffer[end] = 0;
+    return buffer[0..end :0];
+}
+
+fn startsWithAnyIgnoreCase(value: []const u16, prefixes: []const []const u16) bool {
+    for (prefixes) |prefix| {
+        if (startsWithIgnoreCaseWide(value, prefix)) return true;
     }
     return false;
 }
 
+/// Windows' case mapping, as the file system compares names.
 fn startsWithIgnoreCaseWide(value: []const u16, prefix: []const u16) bool {
     if (value.len < prefix.len) return false;
     for (value[0..prefix.len], prefix) |a, b| {
-        if (lowerWide(a) != lowerWide(b)) return false;
+        if (std.os.windows.toUpperWtf16(a) != std.os.windows.toUpperWtf16(b)) return false;
     }
     return true;
 }
 
-fn lowerWide(unit: u16) u16 {
-    return if (unit >= 'A' and unit <= 'Z') unit + 32 else unit;
+// ---------------------------------------------------------------------------
+// Closing the app and moving the installed version aside
+
+/// Asks the app's processes to close through Restart Manager, waits up to
+/// ten seconds for them, and ends the ones still running. True once none
+/// runs.
+fn closeOwnProcesses(context: *Context, root_path: []const u8) !bool {
+    var pids = try ownProcesses(context, root_path);
+    if (pids.len == 0) return true;
+    shutDownPolitely(context.gpa, pids);
+    var waited: usize = 0;
+    while (waited < 40) : (waited += 1) {
+        pids = try ownProcesses(context, root_path);
+        if (pids.len == 0) return true;
+        win.Sleep(250);
+    }
+    const own = try OwnProcesses.init(context, root_path) orelse return true;
+    for (pids) |pid| {
+        const handle = win.OpenProcess(win.PROCESS_TERMINATE | win.SYNCHRONIZE | win.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse continue;
+        defer _ = win.CloseHandle(handle);
+        // The process may have exited since it was listed, and its id gone
+        // to another program: only the app's own executable is ended.
+        if (!own.runs(handle)) continue;
+        _ = win.TerminateProcess(handle, 1);
+        _ = win.WaitForSingleObject(handle, 5_000);
+    }
+    return (try ownProcesses(context, root_path)).len == 0;
+}
+
+/// Restart Manager's polite shutdown of exactly these processes: a window
+/// gets WM_QUERYENDSESSION and WM_ENDSESSION, as when Windows updates,
+/// and may refuse; a console process gets a close event.
+fn shutDownPolitely(allocator: std.mem.Allocator, pids: []const win.DWORD) void {
+    var processes: std.ArrayList(win.RM_UNIQUE_PROCESS) = .empty;
+    for (pids) |pid| {
+        const handle = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse continue;
+        defer _ = win.CloseHandle(handle);
+        var created: win.FILETIME = .{};
+        var unused: [3]win.FILETIME = undefined;
+        if (win.GetProcessTimes(handle, &created, &unused[0], &unused[1], &unused[2]) == 0) continue;
+        processes.append(allocator, .{ .dwProcessId = pid, .ProcessStartTime = created }) catch return;
+    }
+    if (processes.items.len == 0) return;
+    var session: win.DWORD = 0;
+    var key: [win.RM_SESSION_KEY_LEN]u16 = undefined;
+    if (win.RmStartSession(&session, 0, &key) != 0) return;
+    defer _ = win.RmEndSession(session);
+    if (win.RmRegisterResources(session, 0, null, @intCast(processes.items.len), processes.items.ptr, 0, null) != 0) return;
+    _ = win.RmShutdown(session, 0, null);
+}
+
+/// `set-aside`: see `Helper`.
+fn setAsideInstalled(context: *Context, root_path: []const u8, launcher: []const u8, list_path: []const u8) u8 {
+    const old_launcher = std.fmt.allocPrint(context.gpa, "{s}.old", .{launcher}) catch return helper_failed;
+    const entries = [_][]const u8{ install_switch.staged, install_switch.previous, install_switch.current, launcher, old_launcher };
+    // What an earlier run left there goes first.
+    _ = set_aside.clearStaging(context.io, root_path);
+    var attempt: usize = 1;
+    while (true) : (attempt += 1) {
+        const result = set_aside.setAside(context.gpa, context.io, root_path, &entries, win32_mover) catch return helper_failed;
+        switch (result) {
+            .moved => |staged| {
+                _ = set_aside.deleteTree(context.io, staged);
+                _ = set_aside.clearStaging(context.io, root_path);
+                return helper_no;
+            },
+            .blocked => |blocked| {
+                // What did not go back exists only under .native-old now:
+                // no retry, which would clear it first.
+                if (!blocked.restored) return helper_failed;
+                // A program that holds a file for a moment (a scanner, an
+                // indexer) lets go within the retries, as in
+                // electron-builder and Inno Setup.
+                if (attempt < 5) {
+                    win.Sleep(1000);
+                } else {
+                    writeHolders(context, root_path, &entries, list_path);
+                    return helper_yes;
+                }
+            },
+        }
+    }
+}
+
+const win32_mover: set_aside.Mover = .{ .move = moveWithoutReplacing };
+
+/// MoveFileExW, which needs only delete access to the source: it renames
+/// an executable that runs and a file mapped into another process.
+fn moveWithoutReplacing(_: ?*anyopaque, from: []const u8, to: []const u8) bool {
+    var from_buffer: [win.MAX_PATH_WIDE]u16 = undefined;
+    var to_buffer: [win.MAX_PATH_WIDE]u16 = undefined;
+    const from_w = extendedPath(&from_buffer, from) orelse return false;
+    const to_w = extendedPath(&to_buffer, to) orelse return false;
+    return win.MoveFileExW(from_w.ptr, to_w.ptr, 0) != 0;
+}
+
+/// Writes the programs Restart Manager finds using any file of `entries`
+/// to `list_path`, one per line in UTF-16LE, for the installer's message.
+/// Files only: one folder among them fails the whole query. Nothing is
+/// written when none is found.
+fn writeHolders(context: *Context, root_path: []const u8, entries: []const []const u8, list_path: []const u8) void {
+    const names = holderNames(context, root_path, entries) catch return;
+    const text = set_aside.formatHolders(context.gpa, names) catch return;
+    if (text.len == 0) return;
+    const units = std.unicode.wtf8ToWtf16LeAlloc(context.gpa, text) catch return;
+    std.Io.Dir.cwd().writeFile(context.io, .{ .sub_path = list_path, .data = std.mem.sliceAsBytes(units) }) catch {};
+}
+
+fn holderNames(context: *Context, root_path: []const u8, entries: []const []const u8) ![]const []const u8 {
+    var files: std.ArrayList([*:0]const u16) = .empty;
+    var buffer: [win.MAX_PATH_WIDE]u16 = undefined;
+    var root = try std.Io.Dir.cwd().openDir(context.io, root_path, .{ .iterate = true });
+    defer root.close(context.io);
+    const kinds = try set_aside.entryKinds(context.gpa, context.io, root, entries);
+    for (entries, kinds) |name, found| {
+        const kind = found orelse continue;
+        if (kind != .directory) {
+            const path = extendedPath(&buffer, try std.fs.path.join(context.gpa, &.{ root_path, name })) orelse continue;
+            try files.append(context.gpa, (try context.gpa.dupeZ(u16, path)).ptr);
+            continue;
+        }
+        var dir = root.openDir(context.io, name, .{ .iterate = true, .follow_symlinks = false }) catch continue;
+        defer dir.close(context.io);
+        var walker = try dir.walk(context.gpa);
+        defer walker.deinit();
+        while (walker.next(context.io) catch null) |entry| {
+            if (entry.kind == .directory) continue;
+            const path = extendedPath(&buffer, try std.fs.path.join(context.gpa, &.{ root_path, name, entry.path })) orelse continue;
+            try files.append(context.gpa, (try context.gpa.dupeZ(u16, path)).ptr);
+        }
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    if (files.items.len == 0) return names.items;
+
+    var session: win.DWORD = 0;
+    var key: [win.RM_SESSION_KEY_LEN]u16 = undefined;
+    if (win.RmStartSession(&session, 0, &key) != 0) return error.RestartManagerUnavailable;
+    defer _ = win.RmEndSession(session);
+    if (win.RmRegisterResources(session, @intCast(files.items.len), files.items.ptr, 0, null, 0, null) != 0) return error.RestartManagerUnavailable;
+    var infos: []win.RM_PROCESS_INFO = &.{};
+    var attempts: usize = 0;
+    while (true) : (attempts += 1) {
+        var needed: u32 = 0;
+        var count: u32 = @intCast(infos.len);
+        var reasons: win.DWORD = 0;
+        const status = win.RmGetList(session, &needed, &count, if (infos.len > 0) infos.ptr else null, &reasons);
+        if (status == 0) {
+            infos = infos[0..count];
+            break;
+        }
+        if (status != win.ERROR_MORE_DATA or attempts == 3) return error.RestartManagerUnavailable;
+        infos = try context.gpa.alloc(win.RM_PROCESS_INFO, needed + 4);
+    }
+    for (infos) |info| {
+        const units = std.mem.sliceTo(&info.strAppName, 0);
+        const app_name = std.mem.trim(u8, try std.unicode.wtf16LeToWtf8Alloc(context.gpa, units), " \t");
+        // A console program without a title is named " ".
+        const name = if (app_name.len > 0)
+            app_name
+        else if (imageName(context.gpa, info.Process.dwProcessId)) |image|
+            image
+        else
+            try std.fmt.allocPrint(context.gpa, "Process {d}", .{info.Process.dwProcessId});
+        try names.append(context.gpa, name);
+    }
+    return names.items;
+}
+
+/// The file name of the executable process `pid` runs, when it can be
+/// queried.
+fn imageName(allocator: std.mem.Allocator, pid: win.DWORD) ?[]const u8 {
+    const handle = win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return null;
+    defer _ = win.CloseHandle(handle);
+    var image: [win.MAX_PATH_WIDE]u16 = undefined;
+    var length: win.DWORD = image.len;
+    if (win.QueryFullProcessImageNameW(handle, 0, &image, &length) == 0) return null;
+    const path = std.unicode.wtf16LeToWtf8Alloc(allocator, image[0..length]) catch return null;
+    return std.fs.path.basenameWindows(path);
+}
+
+/// `clean-up`: see `Helper`.
+fn cleanUpAfterUninstall(context: *Context, root_path: []const u8, bundle_id: []const u8, scope: Scope) u8 {
+    // Processes the uninstaller just closed may take a moment to let go.
+    var attempt: usize = 0;
+    while (!set_aside.clearStaging(context.io, root_path) and attempt < 8) : (attempt += 1) win.Sleep(250);
+    const dirs = set_aside.leftoverDirectories(context.gpa, context.io, root_path, &image_folders) catch return helper_failed;
+    const staging_left = if (std.Io.Dir.cwd().openDir(context.io, root_path, .{})) |root| blk: {
+        defer root.close(context.io);
+        root.access(context.io, set_aside.staging, .{}) catch break :blk false;
+        break :blk true;
+    } else |_| false;
+    if (!staging_left and dirs.len == 0) return helper_no;
+    const scheduled = switch (scope) {
+        .user => scheduleAtSignIn(context, root_path, bundle_id, dirs),
+        .machine => scheduleAtRestart(context, root_path, dirs),
+    };
+    return if (scheduled) helper_yes else helper_failed;
+}
+
+pub const run_once_key = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
+
+/// A RunOnce entry of the current user that removes the leftovers at the
+/// next sign-in (set_aside.cleanupCommand). An installation for the
+/// current user runs unelevated, where neither MoveFileEx's
+/// MOVEFILE_DELAY_UNTIL_REBOOT nor NSIS's /REBOOTOK schedules anything.
+fn scheduleAtSignIn(context: *Context, root_path: []const u8, bundle_id: []const u8, dirs: []const []const u8) bool {
+    var system_buffer: [win.MAX_PATH_WIDE]u16 = undefined;
+    const system_len = win.GetSystemDirectoryW(&system_buffer, system_buffer.len);
+    if (system_len == 0 or system_len >= system_buffer.len) return false;
+    const system_dir = std.unicode.wtf16LeToWtf8Alloc(context.gpa, system_buffer[0..system_len]) catch return false;
+    const cmd_exe = std.fs.path.join(context.gpa, &.{ system_dir, "cmd.exe" }) catch return false;
+    const command = (set_aside.cleanupCommand(context.gpa, cmd_exe, root_path, dirs) catch return false) orelse return false;
+    const name = std.fmt.allocPrint(context.gpa, "{s}.cleanup", .{bundle_id}) catch return false;
+    var key: win.HKEY = undefined;
+    if (win.RegCreateKeyExW(win.HKEY_CURRENT_USER, std.unicode.utf8ToUtf16LeStringLiteral(run_once_key), 0, null, 0, win.KEY_WRITE, null, &key, null) != win.ERROR_SUCCESS) return false;
+    defer _ = win.RegCloseKey(key);
+    const data = std.unicode.wtf8ToWtf16LeAllocZ(context.gpa, command) catch return false;
+    const bytes = std.mem.sliceAsBytes(data[0 .. data.len + 1]);
+    return win.RegSetValueExW(key, wide(context.gpa, name) catch return false, 0, win.REG_SZ, bytes.ptr, @intCast(bytes.len)) == win.ERROR_SUCCESS;
+}
+
+/// An elevated uninstaller of an installation for all users schedules the
+/// leftovers for deletion at the next restart: every file of
+/// `.native-old`, then its folders deepest first, the leftover folders and
+/// the install folder, which Windows removes only while empty.
+fn scheduleAtRestart(context: *Context, root_path: []const u8, dirs: []const []const u8) bool {
+    if (!win.isElevated()) return false;
+    var paths: std.ArrayList([]const u8) = .empty;
+    var folders: std.ArrayList([]const u8) = .empty;
+    const staging_path = std.fs.path.join(context.gpa, &.{ root_path, set_aside.staging }) catch return false;
+    if (std.Io.Dir.cwd().openDir(context.io, staging_path, .{ .iterate = true, .follow_symlinks = false })) |dir_value| {
+        var dir = dir_value;
+        defer dir.close(context.io);
+        var walker = dir.walk(context.gpa) catch return false;
+        defer walker.deinit();
+        while (walker.next(context.io) catch null) |entry| {
+            const path = std.fs.path.join(context.gpa, &.{ staging_path, entry.path }) catch return false;
+            (if (entry.kind == .directory) &folders else &paths).append(context.gpa, path) catch return false;
+        }
+        var index = folders.items.len;
+        while (index > 0) {
+            index -= 1;
+            paths.append(context.gpa, folders.items[index]) catch return false;
+        }
+        paths.append(context.gpa, staging_path) catch return false;
+    } else |_| {}
+    for (dirs) |dir| paths.append(context.gpa, std.fs.path.join(context.gpa, &.{ root_path, dir }) catch return false) catch return false;
+    paths.append(context.gpa, root_path) catch return false;
+    var buffer: [win.MAX_PATH_WIDE]u16 = undefined;
+    for (paths.items) |path| {
+        const path_w = extendedPath(&buffer, path) orelse return false;
+        if (win.MoveFileExW(path_w.ptr, null, win.MOVEFILE_DELAY_UNTIL_REBOOT) == 0) return false;
+    }
+    return true;
 }
 
 /// The arguments part of a Windows command line: everything after the
@@ -802,9 +1209,44 @@ test "the command-line tail keeps the arguments as the shell quoted them" {
 }
 
 test "process image paths match the install folder case-insensitively" {
+    @setEvalBranchQuota(10_000);
     const prefix = std.unicode.utf8ToUtf16LeStringLiteral("C:\\Users\\Me\\AppData\\Local\\Programs\\Demo\\app\\");
     try std.testing.expect(startsWithIgnoreCaseWide(std.unicode.utf8ToUtf16LeStringLiteral("c:\\users\\me\\appdata\\local\\programs\\demo\\APP\\bin\\demo.exe"), prefix));
     try std.testing.expect(!startsWithIgnoreCaseWide(std.unicode.utf8ToUtf16LeStringLiteral("C:\\Users\\Me\\AppData\\Local\\Programs\\Demo\\app.prev\\bin\\demo.exe"), prefix));
+    // Beyond ASCII too, as NTFS compares names.
+    const accented = std.unicode.utf8ToUtf16LeStringLiteral("\\Device\\HarddiskVolume3\\Users\\Zhāng\\app\\");
+    try std.testing.expect(startsWithIgnoreCaseWide(std.unicode.utf8ToUtf16LeStringLiteral("\\DEVICE\\HARDDISKVOLUME3\\USERS\\ZHĀNG\\APP\\bin\\demo.exe"), accented));
+    const folders = [_][]const u16{ std.unicode.utf8ToUtf16LeStringLiteral("\\Device\\HarddiskVolume3\\Demo\\app.next\\"), prefix };
+    try std.testing.expect(startsWithAnyIgnoreCase(std.unicode.utf8ToUtf16LeStringLiteral("\\device\\harddiskvolume3\\demo\\app.next\\bin\\demo.exe"), &folders));
+    try std.testing.expect(!startsWithAnyIgnoreCase(std.unicode.utf8ToUtf16LeStringLiteral("\\Device\\HarddiskVolume3\\Demo\\app.nextx\\demo.exe"), &folders));
+}
+
+test "paths handed to Win32 are extended-length, with backslashes" {
+    var buffer: [128]u16 = undefined;
+    const cases = [_][2][]const u8{
+        .{ "C:\\Users\\Me\\Acme Notes\\app", "\\\\?\\C:\\Users\\Me\\Acme Notes\\app" },
+        .{ "C:/Users/Me/app", "\\\\?\\C:\\Users\\Me\\app" },
+        .{ "\\\\server\\share\\Acme\\app", "\\\\?\\UNC\\server\\share\\Acme\\app" },
+        .{ "\\\\?\\D:\\Apps\\中文", "\\\\?\\D:\\Apps\\中文" },
+    };
+    for (cases) |case| {
+        const expected = try std.unicode.utf8ToUtf16LeAlloc(std.testing.allocator, case[1]);
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualSlices(u16, expected, extendedPath(&buffer, case[0]).?);
+    }
+    var small: [8]u16 = undefined;
+    try std.testing.expect(extendedPath(&small, "C:\\a\\b") == null);
+}
+
+test "helper roots are resolved before the moves take them literally" {
+    if (comptime builtin.os.tag == .windows) {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try std.testing.expectEqualStrings("C:\\Apps\\Notes\\bin", fullPath(arena, "C:\\Apps\\.\\Acme\\..\\Notes\\\\bin\\"));
+        try std.testing.expectEqualStrings("C:\\Apps\\Notes", fullPath(arena, "C:/Apps/Notes/"));
+        try std.testing.expectEqualStrings("D:\\", fullPath(arena, "D:\\"));
+    } else return error.SkipZigTest;
 }
 
 test "installer helper verbs take absolute paths and exact arguments" {
@@ -827,6 +1269,24 @@ test "installer helper verbs take absolute paths and exact arguments" {
     try std.testing.expect(parseHelper(&.{ "owner", "C:\\A", "id", "relative.files" }) == null);
     try std.testing.expect(parseHelper(&.{ "shortcut", "C:\\A", "link.lnk" }) == null);
     try std.testing.expect(parseHelper(&.{ "download", "C:\\A" }) == null);
+
+    try std.testing.expectEqualStrings("C:\\A", parseHelper(&.{ "close", "C:\\A" }).?.close);
+    try std.testing.expect(parseHelper(&.{ "close", "A" }) == null);
+    const set = parseHelper(&.{ "set-aside", "C:\\Apps\\Acme Notes", "notes.exe", "C:\\Temp\\nsis\\native-in-use.txt" }).?.set_aside;
+    try std.testing.expectEqualStrings("C:\\Apps\\Acme Notes", set.root);
+    try std.testing.expectEqualStrings("notes.exe", set.launcher);
+    try std.testing.expectEqualStrings("C:\\Temp\\nsis\\native-in-use.txt", set.list);
+    // The launcher is a name in the root, never a path out of it.
+    for ([_][]const u8{ "..\\notes.exe", "bin/notes.exe", "C:notes.exe", ".", ".." }) |launcher| {
+        try std.testing.expect(parseHelper(&.{ "set-aside", "C:\\A", launcher, "C:\\list.txt" }) == null);
+    }
+    try std.testing.expect(parseHelper(&.{ "set-aside", "C:\\A", "notes.exe", "list.txt" }) == null);
+    const clean = parseHelper(&.{ "clean-up", "C:\\Program Files\\Acme", "dev.example.notes", "machine" }).?.clean_up;
+    try std.testing.expectEqual(Scope.machine, clean.scope);
+    try std.testing.expectEqualStrings("dev.example.notes", clean.bundle_id);
+    try std.testing.expectEqual(Scope.user, parseHelper(&.{ "clean-up", "C:\\A", "id", "user" }).?.clean_up.scope);
+    try std.testing.expect(parseHelper(&.{ "clean-up", "C:\\A", "id", "everyone" }) == null);
+    try std.testing.expect(parseHelper(&.{ "clean-up", "C:\\A", "id" }) == null);
 }
 
 test "a folder belongs to another app when its install image names another bundle id" {
