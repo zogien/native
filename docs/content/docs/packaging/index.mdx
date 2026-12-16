@@ -476,7 +476,11 @@ Packaging looks for makensis in this order: `--makensis <path>`, `makensis` on `
   </tbody>
 </table>
 
-Running an installer over an installation asks to close the app while it runs, then replaces the installed version (and any staged or previous one) with its own. It refuses a folder that holds another app. An installation or upgrade that stopped partway, for example because it was killed or the disk filled up, leaves a folder the installer still recognizes, so running it again into the same folder completes the installation. An installation for the current user never asks for administrator rights, so it refuses a folder the user cannot write to.
+If the app is running, the installer asks you to close it before replacing the installed version and any staged or previous version. An installation for the current user never asks for administrator rights, so it refuses a folder the user cannot write to.
+
+The installer checks `app`, `app.next` and `app.prev` before replacing them, even in the recorded install folder. It refuses to install if any of these directories is a symbolic link, junction or other reparse point, or if a readable install configuration in any of them identifies a different app.
+
+If an installation or upgrade stops partway, you can retry in the same folder when `app\native-install.json` identifies the app. You can also reinstall after an uninstall leaves `app` empty or with only empty subfolders. When files remain without a readable configuration, every file must match a relative path in the new installer, ignoring case, and at least one must be under `app\bin`. A `README.txt` or a frontend page alone is insufficient.
 
 Uninstall from Settings &gt; Apps. The uninstaller removes the shortcuts, the registry entries (including the notification identity the app registers under `Software\Classes\AppUserModelId\<bundle-id>`), the launcher, the app's folders and itself; other files in the folder, and the app's data under `%LOCALAPPDATA%\<bundle-id>`, stay.
 

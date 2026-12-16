@@ -117,28 +117,20 @@ pub fn createUpdateArchive(allocator: std.mem.Allocator, io: std.Io, options: Op
     try writeAtomically(io, options.output_path, &.{zip.written()});
 }
 
-/// Builds the installer for the prepared image: writes the NSIS script
-/// beside the output and compiles it. The script stays only when makensis
-/// fails, for the error's line numbers.
+/// Builds the installer for the prepared image.
 pub fn createSetup(allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try nsisScript(arena, io, options);
-    var text: std.Io.Writer.Allocating = .init(arena);
-    windows_nsis.write(&text.writer, script) catch |err| switch (err) {
+    const project_dir = try std.fs.path.resolve(arena, &.{ try std.process.currentPathAlloc(io, arena), options.project_dir });
+    windows_nsis.compile(arena, io, options.makensis, script, project_dir) catch |err| switch (err) {
         error.InvalidInstallerPath => {
             std.debug.print("error: the Windows installer cannot be built from a path that holds $, a quote or a control character: makensis reads such paths differently - rename the folder or file ({s}, {s})\n", .{ script.image_dir, script.output_path });
             return err;
         },
         else => |other| return other,
     };
-    const script_path = try std.fmt.allocPrint(arena, "{s}.nsi", .{script.output_path[0 .. script.output_path.len - std.fs.path.extension(script.output_path).len]});
-    if (std.fs.path.dirname(script_path)) |parent| try std.Io.Dir.cwd().createDirPath(io, parent);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = script_path, .data = text.written() });
-    const project_dir = try std.fs.path.resolve(arena, &.{ try std.process.currentPathAlloc(io, arena), options.project_dir });
-    try windows_nsis.compile(arena, io, options.makensis, script_path, project_dir);
-    std.Io.Dir.cwd().deleteFile(io, script_path) catch {};
 }
 
 /// The installer the manifest's `installer` object describes for the

@@ -82,6 +82,10 @@ pub const Strings = struct {
     uninstall_admin_required: []const u8,
     folder_not_writable: []const u8,
     folder_holds_other: []const u8,
+    folder_query_failed: []const u8,
+    folder_unreadable: []const u8,
+    folder_check_start_failed: []const u8,
+    folder_check_failed: []const u8,
     folder_is_root: []const u8,
     remove_failed: []const u8,
     desktop_shortcut: []const u8,
@@ -99,6 +103,10 @@ pub const languages = [_]Language{
         .uninstall_admin_required = "Removing $(^Name) needs administrator rights.",
         .folder_not_writable = "You do not have permission to write to $INSTDIR. Choose another folder.",
         .folder_holds_other = "$INSTDIR already holds another app. Choose another folder.",
+        .folder_query_failed = "The installer could not read the attributes of $INSTDIR (Windows error $1). Check your permissions or choose another folder.",
+        .folder_unreadable = "The installer could not list the contents of $INSTDIR (Windows error $1). Check your permissions or choose another folder.",
+        .folder_check_start_failed = "The installer could not check $INSTDIR because the setup helper could not start. Check whether security software blocked it.",
+        .folder_check_failed = "The installer could not check $INSTDIR because the setup helper exited with code $0.",
         .folder_is_root = "Choose a folder for $(^Name), not the root of a drive.",
         .remove_failed = "The installed version in $INSTDIR could not be removed. Close the programs using it, then try again.",
         .desktop_shortcut = "Create a desktop shortcut",
@@ -114,6 +122,10 @@ pub const languages = [_]Language{
         .uninstall_admin_required = "卸载 $(^Name) 需要管理员权限。",
         .folder_not_writable = "你没有写入 $INSTDIR 的权限。请选择其他文件夹。",
         .folder_holds_other = "$INSTDIR 中已有其他应用。请选择其他文件夹。",
+        .folder_query_failed = "安装程序无法读取 $INSTDIR 的属性（Windows 错误代码 $1）。请检查访问权限或选择其他文件夹。",
+        .folder_unreadable = "安装程序无法列出 $INSTDIR 的内容（Windows 错误代码 $1）。请检查访问权限或选择其他文件夹。",
+        .folder_check_start_failed = "安装程序无法检查 $INSTDIR，因为辅助程序未能启动。请检查安全软件是否拦截了它。",
+        .folder_check_failed = "安装程序无法检查 $INSTDIR，辅助程序异常退出，退出码为 $0。",
         .folder_is_root = "请为 $(^Name) 选择一个文件夹，而不是驱动器的根目录。",
         .remove_failed = "无法移除 $INSTDIR 中已安装的版本。请关闭正在使用它的程序，然后重试。",
         .desktop_shortcut = "创建桌面快捷方式",
@@ -203,6 +215,8 @@ pub const value_start_menu_folder = "NativeSdkStartMenuFolder";
 /// The image's launcher, extracted to the plugins folder before anything
 /// is installed, so the installer asks this version's helper.
 const helper = "$PLUGINSDIR\\native-setup-helper.exe";
+const image_manifest = "$PLUGINSDIR\\native-image.files";
+const manifest_suffix = ".files";
 
 /// Files an install folder can hold besides the launcher, the image
 /// folders and the uninstaller: the switch journal and update result
@@ -255,7 +269,7 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
         try w.writeAll(" = 0\n");
     }
 
-    try w.writeAll("\n!include LogicLib.nsh\n!include x64.nsh\n!include FileFunc.nsh\n");
+    try w.writeAll("\n!include LogicLib.nsh\n!include WinCore.nsh\n!include x64.nsh\n!include FileFunc.nsh\n");
     if (script.webview2) |webview2| if (webview2.min_version != null) try w.writeAll("!include WordFunc.nsh\n");
     if (script.install_mode == .both) {
         try w.writeAll("!define MULTIUSER_EXECUTIONLEVEL Highest\n!define MULTIUSER_MUI\n!define MULTIUSER_INSTALLMODE_COMMANDLINE\n");
@@ -328,7 +342,7 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
     // Extracted in .onInit, so it sits at the front of the solid block.
     try w.writeAll("\nReserveFile ");
     try writeImagePath(w, script, launcher_file_in_image, sep);
-    try w.writeAll("\nReserveFile /plugin UserInfo.dll\n");
+    try w.print("\nReserveFile \"{s}" ++ manifest_suffix ++ "\"\nReserveFile /plugin UserInfo.dll\n", .{script.output_path});
 
     // .onInit: architecture, scope, default folder, helper.
     try w.writeAll("\nFunction .onInit\n  StrCpy $NativeCommandLineDir $INSTDIR\n  SetRegView 64\n");
@@ -339,7 +353,7 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
     try w.writeAll("    MessageBox MB_OK|MB_ICONSTOP \"$(native_wrong_arch)\" /SD IDOK\n    SetErrorLevel 1\n    Quit\n  ${EndIf}\n");
     try w.writeAll("  InitPluginsDir\n  File \"/oname=" ++ helper ++ "\" ");
     try writeImagePath(w, script, launcher_file_in_image, sep);
-    try w.writeByte('\n');
+    try w.print("\n  File \"/oname=" ++ image_manifest ++ "\" \"{s}" ++ manifest_suffix ++ "\"\n", .{script.output_path});
     switch (script.install_mode) {
         .current_user => try w.writeAll("  SetShellVarContext current\n  StrCpy $NativeScope user\n  Call NativeDefaultDirectory\n"),
         .per_machine => try w.writeAll(
@@ -375,8 +389,8 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
     // The folder /D= named, else the installation's own, else the default.
     try w.writeAll("\nFunction NativeDefaultDirectory\n  ${If} $NativeCommandLineDir != \"\"\n    StrCpy $INSTDIR $NativeCommandLineDir\n    Return\n  ${EndIf}\n  ReadRegStr $0 SHCTX ");
     try writeQuoted(w, key);
-    // Any image there will do: an interrupted install or removal can leave
-    // `app\` without its configuration, and it is still this app's folder.
+    // Offer an interrupted installation's folder again. NativeCheckFolder
+    // still checks its contents before anything is replaced.
     try w.writeAll(" \"InstallLocation\"\n  ${If} $0 != \"\"\n  ${AndIf} ${FileExists} \"$0\\app\\*.*\"\n    StrCpy $INSTDIR $0\n    Return\n  ${EndIf}\n");
     if (machine_capable and user_capable) {
         try w.writeAll("  ${If} $NativeScope == machine\n    StrCpy $INSTDIR ");
@@ -408,16 +422,92 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
         \\
     );
 
-    // Whether $INSTDIR can take the app: "" on the stack, or why not. The
-    // folder this app's own uninstall entry names is this app's, whatever
-    // an interrupted install or removal left in it; any other folder is
-    // judged by the image in it (`--installer-helper owner`).
-    try w.writeAll("\nFunction NativeCheckFolder\n  StrLen $0 $INSTDIR\n  ${If} $0 <= 3\n    Push \"$(native_folder_is_root)\"\n    Return\n  ${EndIf}\n  ReadRegStr $0 SHCTX ");
-    try writeQuoted(w, key);
-    try w.writeAll(" \"InstallLocation\"\n  ${If} $0 != $INSTDIR\n");
+    // DirState loses the distinction between end of enumeration and a
+    // failed FindNext. Capture each Win32 error with ?e before cleanup.
+    // Only a missing or empty folder can bypass the owner helper.
+    try w.writeAll(
+        \\
+        \\Function NativeCheckFolder
+        \\  StrLen $0 $INSTDIR
+        \\  ${If} $0 <= 3
+        \\    Push "$(native_folder_is_root)"
+        \\    Return
+        \\  ${EndIf}
+        \\  StrCpy $0 $INSTDIR
+        \\  System::Call 'kernel32::GetFileAttributesW(w r0) i.r0 ?e'
+        \\  Pop $1
+        \\  ${If} $0 == ${INVALID_FILE_ATTRIBUTES}
+        \\    StrCmp $1 ${ERROR_FILE_NOT_FOUND} folder_ready
+        \\    StrCmp $1 ${ERROR_PATH_NOT_FOUND} folder_ready
+        \\    Push "$(native_folder_query_failed)"
+        \\    Return
+        \\  ${EndIf}
+        \\  ${IfNot} $0 & ${FILE_ATTRIBUTE_DIRECTORY}
+        \\    StrCpy $1 267 ; ERROR_DIRECTORY
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\  ; The search pattern must fit including the trailing \*.
+        \\  StrLen $0 $INSTDIR
+        \\  IntOp $0 $0 + 2
+        \\  ${If} $0 >= ${NSIS_MAX_STRLEN}
+        \\    StrCpy $1 ${ERROR_FILENAME_EXCED_RANGE}
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\  ; WIN32_FIND_DATAW, with cFileName immediately before cAlternateFileName.
+        \\  System::Call '*(i,l,l,l,i,i,i,i,&w260,&w14) p.r2'
+        \\  ${If} $2 == 0
+        \\    StrCpy $1 ${ERROR_NOT_ENOUGH_MEMORY}
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\  StrCpy $0 "$INSTDIR\*"
+        \\  System::Call 'kernel32::FindFirstFileW(w r0, p r2) p.r3 ?e'
+        \\  Pop $1
+        \\  ${If} $3 == ${INVALID_HANDLE_VALUE}
+        \\    System::Free $2
+        \\    StrCmp $1 ${ERROR_FILE_NOT_FOUND} folder_ready
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\  ${Do}
+        \\    System::Call '*$2(i,l,l,l,i,i,i,i,&w260 .r4)'
+        \\    ${If} $4 != "."
+        \\    ${AndIf} $4 != ".."
+        \\      StrCpy $0 1
+        \\      ${ExitDo}
+        \\    ${EndIf}
+        \\    System::Call 'kernel32::FindNextFileW(p r3, p r2) i.r0 ?e'
+        \\    Pop $1
+        \\  ${LoopWhile} $0 != 0
+        \\  System::Call 'kernel32::FindClose(p r3)'
+        \\  System::Free $2
+        \\  ${If} $0 != 0
+        \\    ClearErrors
+        \\
+    );
     try w.writeAll("    ExecWait '\"" ++ helper ++ "\" --installer-helper owner \"$INSTDIR\" \"");
     try writeEscaped(w, script.bundle_id);
-    try w.writeAll("\"' $0\n    ${If} $0 == 1\n      Push \"$(native_folder_holds_other)\"\n      Return\n    ${EndIf}\n  ${EndIf}\n");
+    try w.writeAll("\" \"" ++ image_manifest ++ "\"' $0\n");
+    try w.writeAll(
+        \\    ${If} ${Errors}
+        \\      Push "$(native_folder_check_start_failed)"
+        \\      Return
+        \\    ${ElseIf} $0 == 1
+        \\      Push "$(native_folder_holds_other)"
+        \\      Return
+        \\    ${ElseIf} $0 != 0
+        \\      Push "$(native_folder_check_failed)"
+        \\      Return
+        \\    ${EndIf}
+        \\  ${ElseIf} $1 != ${ERROR_NO_MORE_FILES}
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\folder_ready:
+        \\
+    );
     if (user_capable) try w.writeAll(
         \\  ${If} $NativeScope == user
         \\    Call NativeProbeWritable
@@ -978,6 +1068,16 @@ pub const launcher_file_in_image = "native-launcher.exe";
 // ---------------------------------------------------------------------------
 // The image
 
+/// The same paths the installer copies into app\, without empty folders.
+/// NUL cannot appear in a file name, so no quoting or escaping is needed.
+pub fn writeImageManifest(w: *std.Io.Writer, image: []const ImageEntry) !void {
+    for (image) |entry| {
+        if (entry.kind != .file) continue;
+        try w.writeAll(entry.path);
+        try w.writeByte(0);
+    }
+}
+
 /// Every file and empty directory of the artifact directory at
 /// `image_dir`, sorted, without `install/` (the portable registration
 /// script, which an installed app does not use).
@@ -1236,10 +1336,28 @@ pub fn parseVersion(output: []const u8) ?Version {
     };
 }
 
-/// Compiles `script_path` in `cwd`, where `!finalize` sign commands run.
+/// Write both inputs beside the setup executable, outside the install
+/// image. Keep them for diagnosis if makensis fails. Sign commands run
+/// in the project directory.
 /// makensis's output goes to this process's stderr: its stdout may be a
 /// build runner's protocol pipe.
-pub fn compile(allocator: std.mem.Allocator, io: std.Io, makensis: []const u8, script_path: []const u8, cwd: []const u8) !void {
+pub fn compile(allocator: std.mem.Allocator, io: std.Io, makensis: []const u8, script: Script, cwd: []const u8) !void {
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    try write(&text.writer, script);
+    var manifest: std.Io.Writer.Allocating = .init(allocator);
+    defer manifest.deinit();
+    try writeImageManifest(&manifest.writer, script.image);
+
+    const script_path = try std.fmt.allocPrint(allocator, "{s}.nsi", .{script.output_path[0 .. script.output_path.len - std.fs.path.extension(script.output_path).len]});
+    defer allocator.free(script_path);
+    const manifest_path = try std.mem.concat(allocator, u8, &.{ script.output_path, manifest_suffix });
+    defer allocator.free(manifest_path);
+    const dir = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(script_path)) |parent| try dir.createDirPath(io, parent);
+    try dir.writeFile(io, .{ .sub_path = script_path, .data = text.written() });
+    try dir.writeFile(io, .{ .sub_path = manifest_path, .data = manifest.written() });
+
     const result = std.process.run(allocator, io, .{
         .argv = &.{ makensis, "-V2", "-INPUTCHARSET", "UTF8", "-NOCD", script_path },
         .cwd = .{ .path = cwd },
@@ -1259,6 +1377,8 @@ pub fn compile(allocator: std.mem.Allocator, io: std.Io, makensis: []const u8, s
         std.debug.print("error: makensis could not build the installer from {s}\n", .{script_path});
         return error.MakensisFailed;
     }
+    dir.deleteFile(io, manifest_path) catch {};
+    dir.deleteFile(io, script_path) catch {};
 }
 
 const advapi32 = struct {
@@ -1431,7 +1551,6 @@ test "the installed layout and registry entries are the ones the updater reads" 
     try expectLine(text, "StrCpy $R0 \"$SMPROGRAMS\\$NativeStartMenuFolder\\Acme Notes.lnk\"");
     try expectLine(text, "StrCpy $R0 \"$DESKTOP\\Acme Notes.lnk\"");
     try expectLine(text, "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper shortcut \"$INSTDIR\" \"$R0\"' $0");
-    try expectLine(text, "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper owner \"$INSTDIR\" \"dev.example.notes\"' $0");
     try expectLine(text, "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper run-as-user \"$INSTDIR\"'");
     try expectLine(text, "!insertmacro NATIVE_WAIT_UNTIL_CLOSED \"$PLUGINSDIR\\native-setup-helper.exe\"");
 
@@ -1452,6 +1571,166 @@ test "the installed layout and registry entries are the ones the updater reads" 
     try expectLine(text, "RMDir \"$INSTDIR\"");
 }
 
+test "the installer extracts the image manifest alongside the helper before checking the folder" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const init = std.mem.indexOf(u8, text, "Function .onInit").?;
+    const end = std.mem.indexOfPos(u8, text, init, "FunctionEnd").?;
+    try expectLine(text[init..end], "File \"/oname=$PLUGINSDIR\\native-image.files\" \"C:\\build\\zig-out\\package\\notes-1.2.3-windows-x86_64-setup.exe.files\"");
+    const check = std.mem.indexOf(u8, text, "Function NativeCheckFolder").?;
+    const check_end = std.mem.indexOfPos(u8, text, check, "FunctionEnd").?;
+    try expectLine(text[check..check_end], "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper owner \"$INSTDIR\" \"dev.example.notes\" \"$PLUGINSDIR\\native-image.files\"' $0");
+}
+
+fn folderCheck(text: []const u8) []const u8 {
+    const start = std.mem.indexOf(u8, text, "Function NativeCheckFolder\n").?;
+    return text[start..std.mem.indexOfPos(u8, text, start, "FunctionEnd").?];
+}
+
+test "only file and path not found skip ownership on a failed attribute query" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const check = folderCheck(text);
+    try expectNoText(check, "${FileExists}");
+    try std.testing.expect(std.mem.indexOf(u8, check,
+        \\  StrCpy $0 $INSTDIR
+        \\  System::Call 'kernel32::GetFileAttributesW(w r0) i.r0 ?e'
+        \\  Pop $1
+        \\  ${If} $0 == ${INVALID_FILE_ATTRIBUTES}
+        \\    StrCmp $1 ${ERROR_FILE_NOT_FOUND} folder_ready
+        \\    StrCmp $1 ${ERROR_PATH_NOT_FOUND} folder_ready
+        \\    Push "$(native_folder_query_failed)"
+        \\    Return
+        \\  ${EndIf}
+    ) != null);
+}
+
+test "a search with no matches skips ownership but a failed first lookup stops installation" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, folderCheck(text),
+        \\  StrCpy $0 "$INSTDIR\*"
+        \\  System::Call 'kernel32::FindFirstFileW(w r0, p r2) p.r3 ?e'
+        \\  Pop $1
+        \\  ${If} $3 == ${INVALID_HANDLE_VALUE}
+        \\    System::Free $2
+        \\    StrCmp $1 ${ERROR_FILE_NOT_FOUND} folder_ready
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+    ) != null);
+}
+
+test "the first entry other than dot and dot-dot requires the owner helper" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const check = folderCheck(text);
+    const before = check[0..std.mem.indexOf(u8, check, "--installer-helper owner").?];
+    try expectNoText(before, "${DirState}");
+    try std.testing.expect(std.mem.indexOf(u8, before,
+        \\    ${If} $4 != "."
+        \\    ${AndIf} $4 != ".."
+        \\      StrCpy $0 1
+        \\      ${ExitDo}
+        \\    ${EndIf}
+        \\    System::Call 'kernel32::FindNextFileW(p r3, p r2) i.r0 ?e'
+    ) != null);
+    try expectLine(before, "${If} $0 != 0");
+    try std.testing.expectEqual(1, std.mem.count(u8, text, "--installer-helper owner"));
+}
+
+test "only normal end of enumeration after dot entries skips the owner helper" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const check = folderCheck(text);
+    try std.testing.expect(std.mem.indexOf(u8, check,
+        \\    System::Call 'kernel32::FindNextFileW(p r3, p r2) i.r0 ?e'
+        \\    Pop $1
+        \\  ${LoopWhile} $0 != 0
+        \\  System::Call 'kernel32::FindClose(p r3)'
+        \\  System::Free $2
+        \\  ${If} $0 != 0
+        \\    ClearErrors
+        \\    ExecWait
+    ) != null);
+    const after = check[std.mem.indexOf(u8, check, "--installer-helper owner").?..];
+    try std.testing.expect(std.mem.indexOf(u8, after,
+        \\  ${ElseIf} $1 != ${ERROR_NO_MORE_FILES}
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\folder_ready:
+    ) != null);
+}
+
+test "both installer entry points abort on a folder query error before removing files" {
+    for (std.enums.values(InstallMode)) |mode| {
+        const text = try render(testScript(.{ .install_mode = mode }));
+        defer std.testing.allocator.free(text);
+        const check = folderCheck(text);
+        try expectLine(check, "Push \"$(native_folder_query_failed)\"");
+        try expectLine(check, "Push \"$(native_folder_unreadable)\"");
+        try expectLine(text, "!define MUI_PAGE_CUSTOMFUNCTION_LEAVE NativeDirectoryLeave");
+        try std.testing.expect(std.mem.indexOf(u8, text,
+            \\Function NativeDirectoryLeave
+            \\  Call NativeCheckFolder
+            \\  Pop $0
+            \\  ${If} $0 != ""
+            \\    MessageBox MB_OK|MB_ICONEXCLAMATION $0
+            \\    Abort
+            \\  ${EndIf}
+        ) != null);
+        const install = text[std.mem.indexOf(u8, text, "Section \"-Install\"").?..];
+        const before_delete = install[0..std.mem.indexOf(u8, install, "RMDir /r").?];
+        try expectNoText(before_delete, "  Delete ");
+        try std.testing.expect(std.mem.indexOf(u8, before_delete,
+            \\  Call NativeCheckFolder
+            \\  Pop $0
+            \\  ${If} $0 != ""
+            \\    MessageBox MB_OK|MB_ICONSTOP $0 /SD IDOK
+            \\    SetErrorLevel 1
+            \\    Abort
+            \\  ${EndIf}
+        ) != null);
+    }
+}
+
+test "folder query and enumeration failures report the Windows error in both languages" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    try expectLine(text, "LangString native_folder_query_failed ${LANG_ENGLISH} \"The installer could not read the attributes of $INSTDIR (Windows error $1). Check your permissions or choose another folder.\"");
+    try expectLine(text, "LangString native_folder_query_failed ${LANG_SIMPCHINESE} \"安装程序无法读取 $INSTDIR 的属性（Windows 错误代码 $1）。请检查访问权限或选择其他文件夹。\"");
+    try expectLine(text, "LangString native_folder_unreadable ${LANG_ENGLISH} \"The installer could not list the contents of $INSTDIR (Windows error $1). Check your permissions or choose another folder.\"");
+    try expectLine(text, "LangString native_folder_unreadable ${LANG_SIMPCHINESE} \"安装程序无法列出 $INSTDIR 的内容（Windows 错误代码 $1）。请检查访问权限或选择其他文件夹。\"");
+}
+
+test "a blocked owner helper reports a launch failure in both languages" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const check = folderCheck(text);
+    const result = check[std.mem.indexOf(u8, check, "--installer-helper owner").?..];
+    try std.testing.expect(std.mem.indexOf(u8, result, "${If} ${Errors}\n      Push \"$(native_folder_check_start_failed)\"\n      Return") != null);
+    try expectLine(text, "LangString native_folder_check_start_failed ${LANG_ENGLISH} \"The installer could not check $INSTDIR because the setup helper could not start. Check whether security software blocked it.\"");
+    try expectLine(text, "LangString native_folder_check_start_failed ${LANG_SIMPCHINESE} \"安装程序无法检查 $INSTDIR，因为辅助程序未能启动。请检查安全软件是否拦截了它。\"");
+}
+
+test "only owner exit code one reports another app and other failures include the exit code" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const check = folderCheck(text);
+    const result = check[std.mem.indexOf(u8, check, "--installer-helper owner").?..];
+    try std.testing.expect(std.mem.indexOf(u8, result,
+        \\    ${ElseIf} $0 == 1
+        \\      Push "$(native_folder_holds_other)"
+        \\      Return
+        \\    ${ElseIf} $0 != 0
+        \\      Push "$(native_folder_check_failed)"
+        \\      Return
+    ) != null);
+    try expectLine(text, "LangString native_folder_check_failed ${LANG_ENGLISH} \"The installer could not check $INSTDIR because the setup helper exited with code $0.\"");
+    try expectLine(text, "LangString native_folder_check_failed ${LANG_SIMPCHINESE} \"安装程序无法检查 $INSTDIR，辅助程序异常退出，退出码为 $0。\"");
+}
+
 test "an install that stops partway leaves a folder the next install takes" {
     const text = try render(testScript(.{}));
     defer std.testing.allocator.free(text);
@@ -1466,14 +1745,8 @@ test "an install that stops partway leaves a folder the next install takes" {
         try std.testing.expect(config < std.mem.indexOfPos(u8, text, install, line).?);
     }
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "  File \"" ++ image_dir ++ "native-install.json\""));
-    // The folder this app's own uninstall entry names is this app's, so an
-    // interrupted upgrade or removal does not lock it; any other folder
-    // still goes to the owner check.
-    const check = std.mem.indexOf(u8, text, "Function NativeCheckFolder").?;
-    const read = std.mem.indexOfPos(u8, text, check, "ReadRegStr $0 SHCTX " ++ test_key ++ " \"InstallLocation\"").?;
-    const skip = std.mem.indexOfPos(u8, text, read, "${If} $0 != $INSTDIR").?;
-    const owner = std.mem.indexOfPos(u8, text, skip, "--installer-helper owner").?;
-    try std.testing.expect(owner < std.mem.indexOfPos(u8, text, check, "FunctionEnd").?);
+    // Even a recorded location must pass the checks for links and foreign images.
+    try expectNoText(folderCheck(text), "InstallLocation");
     // The installed folder is offered again while any image is left in it.
     try expectLine(text, "${AndIf} ${FileExists} \"$0\\app\\*.*\"");
 }
@@ -1667,6 +1940,10 @@ test "the image omits the portable registration script and keeps empty folders" 
     try std.testing.expectEqualStrings("native-install.json", image[1].path);
     try std.testing.expectEqualStrings("resources/empty", image[2].path);
     try std.testing.expect(image[2].kind == .directory);
+
+    var manifest: std.Io.Writer.Allocating = .init(arena_state.allocator());
+    try writeImageManifest(&manifest.writer, image);
+    try std.testing.expectEqualStrings("bin/notes.exe\x00native-install.json\x00", manifest.written());
 }
 
 fn fakeRegistry(allocator: std.mem.Allocator, subkey: []const u8) ?[]const u8 {
@@ -1837,12 +2114,8 @@ test "makensis compiles the generated scripts (skipped without makensis 3.08+)" 
             .publisher = "",
         }),
     };
-    for (scripts, 0..) |script, index| {
-        var output: std.Io.Writer.Allocating = .init(arena);
-        try write(&output.writer, script);
-        const script_path = try std.fmt.allocPrint(arena, "{s}{c}setup-{d}.nsi", .{ base, std.fs.path.sep, index });
-        try cwd.writeFile(io, .{ .sub_path = script_path, .data = output.written() });
-        try compile(arena, io, makensis, script_path, base);
+    for (scripts) |script| {
+        try compile(arena, io, makensis, script, base);
         const stat = try cwd.statFile(io, script.output_path, .{});
         try std.testing.expect(stat.size > 0);
     }
