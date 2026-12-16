@@ -82,6 +82,9 @@ pub const Strings = struct {
     uninstall_admin_required: []const u8,
     folder_not_writable: []const u8,
     folder_holds_other: []const u8,
+    folder_unreadable: []const u8,
+    folder_check_start_failed: []const u8,
+    folder_check_failed: []const u8,
     folder_is_root: []const u8,
     remove_failed: []const u8,
     desktop_shortcut: []const u8,
@@ -99,6 +102,9 @@ pub const languages = [_]Language{
         .uninstall_admin_required = "Removing $(^Name) needs administrator rights.",
         .folder_not_writable = "You do not have permission to write to $INSTDIR. Choose another folder.",
         .folder_holds_other = "$INSTDIR already holds another app. Choose another folder.",
+        .folder_unreadable = "The installer could not list the contents of $INSTDIR. Check your permissions or choose another folder.",
+        .folder_check_start_failed = "The installer could not check $INSTDIR because the setup helper could not start. Check whether security software blocked it.",
+        .folder_check_failed = "The installer could not check $INSTDIR because the setup helper exited with code $0.",
         .folder_is_root = "Choose a folder for $(^Name), not the root of a drive.",
         .remove_failed = "The installed version in $INSTDIR could not be removed. Close the programs using it, then try again.",
         .desktop_shortcut = "Create a desktop shortcut",
@@ -114,6 +120,9 @@ pub const languages = [_]Language{
         .uninstall_admin_required = "卸载 $(^Name) 需要管理员权限。",
         .folder_not_writable = "你没有写入 $INSTDIR 的权限。请选择其他文件夹。",
         .folder_holds_other = "$INSTDIR 中已有其他应用。请选择其他文件夹。",
+        .folder_unreadable = "安装程序无法列出 $INSTDIR 的内容。请检查访问权限或选择其他文件夹。",
+        .folder_check_start_failed = "安装程序无法检查 $INSTDIR，因为辅助程序未能启动。请检查安全软件是否拦截了它。",
+        .folder_check_failed = "安装程序无法检查 $INSTDIR，辅助程序异常退出，退出码为 $0。",
         .folder_is_root = "请为 $(^Name) 选择一个文件夹，而不是驱动器的根目录。",
         .remove_failed = "无法移除 $INSTDIR 中已安装的版本。请关闭正在使用它的程序，然后重试。",
         .desktop_shortcut = "创建桌面快捷方式",
@@ -377,8 +386,8 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
     // The folder /D= named, else the installation's own, else the default.
     try w.writeAll("\nFunction NativeDefaultDirectory\n  ${If} $NativeCommandLineDir != \"\"\n    StrCpy $INSTDIR $NativeCommandLineDir\n    Return\n  ${EndIf}\n  ReadRegStr $0 SHCTX ");
     try writeQuoted(w, key);
-    // Any image there will do: an interrupted install or removal can leave
-    // `app\` without its configuration, and it is still this app's folder.
+    // Offer an interrupted installation's folder again. NativeCheckFolder
+    // still checks its contents before anything is replaced.
     try w.writeAll(" \"InstallLocation\"\n  ${If} $0 != \"\"\n  ${AndIf} ${FileExists} \"$0\\app\\*.*\"\n    StrCpy $INSTDIR $0\n    Return\n  ${EndIf}\n");
     if (machine_capable and user_capable) {
         try w.writeAll("  ${If} $NativeScope == machine\n    StrCpy $INSTDIR ");
@@ -410,16 +419,43 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
         \\
     );
 
-    // Whether $INSTDIR can take the app: "" on the stack, or why not. The
-    // folder this app's own uninstall entry names is this app's, whatever
-    // an interrupted install or removal left in it; any other folder is
-    // judged by the image in it (`--installer-helper owner`).
-    try w.writeAll("\nFunction NativeCheckFolder\n  StrLen $0 $INSTDIR\n  ${If} $0 <= 3\n    Push \"$(native_folder_is_root)\"\n    Return\n  ${EndIf}\n  ReadRegStr $0 SHCTX ");
-    try writeQuoted(w, key);
-    try w.writeAll(" \"InstallLocation\"\n  ${If} $0 != $INSTDIR\n");
-    try w.writeAll("    ClearErrors\n    ExecWait '\"" ++ helper ++ "\" --installer-helper owner \"$INSTDIR\" \"");
+    // Only a populated folder needs the helper, even for a silent install.
+    // DirState returns 0 for an empty folder and -1 if enumeration failed
+    // (including when the folder does not exist yet).
+    try w.writeAll(
+        \\
+        \\Function NativeCheckFolder
+        \\  StrLen $0 $INSTDIR
+        \\  ${If} $0 <= 3
+        \\    Push "$(native_folder_is_root)"
+        \\    Return
+        \\  ${EndIf}
+        \\  ${DirState} "$INSTDIR" $1
+        \\  ${If} $1 == 1
+        \\    ClearErrors
+        \\
+    );
+    try w.writeAll("    ExecWait '\"" ++ helper ++ "\" --installer-helper owner \"$INSTDIR\" \"");
     try writeEscaped(w, script.bundle_id);
-    try w.writeAll("\" \"" ++ image_manifest ++ "\"' $0\n    ${If} ${Errors}\n    ${OrIf} $0 != 0\n      Push \"$(native_folder_holds_other)\"\n      Return\n    ${EndIf}\n  ${EndIf}\n");
+    try w.writeAll("\" \"" ++ image_manifest ++ "\"' $0\n");
+    try w.writeAll(
+        \\    ${If} ${Errors}
+        \\      Push "$(native_folder_check_start_failed)"
+        \\      Return
+        \\    ${ElseIf} $0 == 1
+        \\      Push "$(native_folder_holds_other)"
+        \\      Return
+        \\    ${ElseIf} $0 != 0
+        \\      Push "$(native_folder_check_failed)"
+        \\      Return
+        \\    ${EndIf}
+        \\  ${ElseIf} $1 == -1
+        \\  ${AndIf} ${FileExists} "$INSTDIR"
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\
+    );
     if (user_capable) try w.writeAll(
         \\  ${If} $NativeScope == user
         \\    Call NativeProbeWritable
@@ -1494,6 +1530,60 @@ test "the installer extracts the image manifest alongside the helper before chec
     try expectLine(text[check..check_end], "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper owner \"$INSTDIR\" \"dev.example.notes\" \"$PLUGINSDIR\\native-image.files\"' $0");
 }
 
+fn folderCheck(text: []const u8) []const u8 {
+    const start = std.mem.indexOf(u8, text, "Function NativeCheckFolder\n").?;
+    return text[start..std.mem.indexOfPos(u8, text, start, "FunctionEnd").?];
+}
+
+test "the owner helper only runs for an existing nonempty folder" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const check = folderCheck(text);
+    const before = check[0..std.mem.indexOf(u8, check, "--installer-helper owner").?];
+    try expectLine(before, "${DirState} \"$INSTDIR\" $1");
+    const state = std.mem.indexOf(u8, before, "${DirState}").?;
+    try expectLine(before[state..], "${If} $1 == 1");
+    try std.testing.expectEqual(1, std.mem.count(u8, text, "--installer-helper owner"));
+}
+
+test "a folder that exists but cannot be listed is not treated as missing" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, folderCheck(text),
+        \\  ${ElseIf} $1 == -1
+        \\  ${AndIf} ${FileExists} "$INSTDIR"
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+    ) != null);
+}
+
+test "a blocked owner helper reports a launch failure in both languages" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const check = folderCheck(text);
+    const result = check[std.mem.indexOf(u8, check, "--installer-helper owner").?..];
+    try std.testing.expect(std.mem.indexOf(u8, result, "${If} ${Errors}\n      Push \"$(native_folder_check_start_failed)\"\n      Return") != null);
+    try expectLine(text, "LangString native_folder_check_start_failed ${LANG_ENGLISH} \"The installer could not check $INSTDIR because the setup helper could not start. Check whether security software blocked it.\"");
+    try expectLine(text, "LangString native_folder_check_start_failed ${LANG_SIMPCHINESE} \"安装程序无法检查 $INSTDIR，因为辅助程序未能启动。请检查安全软件是否拦截了它。\"");
+}
+
+test "only owner exit code one reports another app and other failures include the exit code" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const check = folderCheck(text);
+    const result = check[std.mem.indexOf(u8, check, "--installer-helper owner").?..];
+    try std.testing.expect(std.mem.indexOf(u8, result,
+        \\    ${ElseIf} $0 == 1
+        \\      Push "$(native_folder_holds_other)"
+        \\      Return
+        \\    ${ElseIf} $0 != 0
+        \\      Push "$(native_folder_check_failed)"
+        \\      Return
+    ) != null);
+    try expectLine(text, "LangString native_folder_check_failed ${LANG_ENGLISH} \"The installer could not check $INSTDIR because the setup helper exited with code $0.\"");
+    try expectLine(text, "LangString native_folder_check_failed ${LANG_SIMPCHINESE} \"安装程序无法检查 $INSTDIR，辅助程序异常退出，退出码为 $0。\"");
+}
+
 test "an install that stops partway leaves a folder the next install takes" {
     const text = try render(testScript(.{}));
     defer std.testing.allocator.free(text);
@@ -1508,14 +1598,8 @@ test "an install that stops partway leaves a folder the next install takes" {
         try std.testing.expect(config < std.mem.indexOfPos(u8, text, install, line).?);
     }
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "  File \"" ++ image_dir ++ "native-install.json\""));
-    // The folder this app's own uninstall entry names is this app's, so an
-    // interrupted upgrade or removal does not lock it; any other folder
-    // still goes to the owner check.
-    const check = std.mem.indexOf(u8, text, "Function NativeCheckFolder").?;
-    const read = std.mem.indexOfPos(u8, text, check, "ReadRegStr $0 SHCTX " ++ test_key ++ " \"InstallLocation\"").?;
-    const skip = std.mem.indexOfPos(u8, text, read, "${If} $0 != $INSTDIR").?;
-    const owner = std.mem.indexOfPos(u8, text, skip, "--installer-helper owner").?;
-    try std.testing.expect(owner < std.mem.indexOfPos(u8, text, check, "FunctionEnd").?);
+    // Even a recorded location must pass the checks for links and foreign images.
+    try expectNoText(folderCheck(text), "InstallLocation");
     // The installed folder is offered again while any image is left in it.
     try expectLine(text, "${AndIf} ${FileExists} \"$0\\app\\*.*\"");
 }
