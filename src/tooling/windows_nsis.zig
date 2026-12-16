@@ -82,6 +82,7 @@ pub const Strings = struct {
     uninstall_admin_required: []const u8,
     folder_not_writable: []const u8,
     folder_holds_other: []const u8,
+    folder_query_failed: []const u8,
     folder_unreadable: []const u8,
     folder_check_start_failed: []const u8,
     folder_check_failed: []const u8,
@@ -102,7 +103,8 @@ pub const languages = [_]Language{
         .uninstall_admin_required = "Removing $(^Name) needs administrator rights.",
         .folder_not_writable = "You do not have permission to write to $INSTDIR. Choose another folder.",
         .folder_holds_other = "$INSTDIR already holds another app. Choose another folder.",
-        .folder_unreadable = "The installer could not list the contents of $INSTDIR. Check your permissions or choose another folder.",
+        .folder_query_failed = "The installer could not read the attributes of $INSTDIR (Windows error $1). Check your permissions or choose another folder.",
+        .folder_unreadable = "The installer could not list the contents of $INSTDIR (Windows error $1). Check your permissions or choose another folder.",
         .folder_check_start_failed = "The installer could not check $INSTDIR because the setup helper could not start. Check whether security software blocked it.",
         .folder_check_failed = "The installer could not check $INSTDIR because the setup helper exited with code $0.",
         .folder_is_root = "Choose a folder for $(^Name), not the root of a drive.",
@@ -120,7 +122,8 @@ pub const languages = [_]Language{
         .uninstall_admin_required = "卸载 $(^Name) 需要管理员权限。",
         .folder_not_writable = "你没有写入 $INSTDIR 的权限。请选择其他文件夹。",
         .folder_holds_other = "$INSTDIR 中已有其他应用。请选择其他文件夹。",
-        .folder_unreadable = "安装程序无法列出 $INSTDIR 的内容。请检查访问权限或选择其他文件夹。",
+        .folder_query_failed = "安装程序无法读取 $INSTDIR 的属性（Windows 错误代码 $1）。请检查访问权限或选择其他文件夹。",
+        .folder_unreadable = "安装程序无法列出 $INSTDIR 的内容（Windows 错误代码 $1）。请检查访问权限或选择其他文件夹。",
         .folder_check_start_failed = "安装程序无法检查 $INSTDIR，因为辅助程序未能启动。请检查安全软件是否拦截了它。",
         .folder_check_failed = "安装程序无法检查 $INSTDIR，辅助程序异常退出，退出码为 $0。",
         .folder_is_root = "请为 $(^Name) 选择一个文件夹，而不是驱动器的根目录。",
@@ -266,7 +269,7 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
         try w.writeAll(" = 0\n");
     }
 
-    try w.writeAll("\n!include LogicLib.nsh\n!include x64.nsh\n!include FileFunc.nsh\n");
+    try w.writeAll("\n!include LogicLib.nsh\n!include WinCore.nsh\n!include x64.nsh\n!include FileFunc.nsh\n");
     if (script.webview2) |webview2| if (webview2.min_version != null) try w.writeAll("!include WordFunc.nsh\n");
     if (script.install_mode == .both) {
         try w.writeAll("!define MULTIUSER_EXECUTIONLEVEL Highest\n!define MULTIUSER_MUI\n!define MULTIUSER_INSTALLMODE_COMMANDLINE\n");
@@ -419,9 +422,9 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
         \\
     );
 
-    // Only a populated folder needs the helper, even for a silent install.
-    // DirState returns 0 for an empty folder and -1 if enumeration failed
-    // (including when the folder does not exist yet).
+    // DirState loses the distinction between end of enumeration and a
+    // failed FindNext. Capture each Win32 error with ?e before cleanup.
+    // Only a missing or empty folder can bypass the owner helper.
     try w.writeAll(
         \\
         \\Function NativeCheckFolder
@@ -430,8 +433,57 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
         \\    Push "$(native_folder_is_root)"
         \\    Return
         \\  ${EndIf}
-        \\  ${DirState} "$INSTDIR" $1
-        \\  ${If} $1 == 1
+        \\  StrCpy $0 $INSTDIR
+        \\  System::Call 'kernel32::GetFileAttributesW(w r0) i.r0 ?e'
+        \\  Pop $1
+        \\  ${If} $0 == ${INVALID_FILE_ATTRIBUTES}
+        \\    StrCmp $1 ${ERROR_FILE_NOT_FOUND} folder_ready
+        \\    StrCmp $1 ${ERROR_PATH_NOT_FOUND} folder_ready
+        \\    Push "$(native_folder_query_failed)"
+        \\    Return
+        \\  ${EndIf}
+        \\  ${IfNot} $0 & ${FILE_ATTRIBUTE_DIRECTORY}
+        \\    StrCpy $1 267 ; ERROR_DIRECTORY
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\  ; The search pattern must fit including the trailing \*.
+        \\  StrLen $0 $INSTDIR
+        \\  IntOp $0 $0 + 2
+        \\  ${If} $0 >= ${NSIS_MAX_STRLEN}
+        \\    StrCpy $1 ${ERROR_FILENAME_EXCED_RANGE}
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\  ; WIN32_FIND_DATAW, with cFileName immediately before cAlternateFileName.
+        \\  System::Call '*(i,l,l,l,i,i,i,i,&w260,&w14) p.r2'
+        \\  ${If} $2 == 0
+        \\    StrCpy $1 ${ERROR_NOT_ENOUGH_MEMORY}
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\  StrCpy $0 "$INSTDIR\*"
+        \\  System::Call 'kernel32::FindFirstFileW(w r0, p r2) p.r3 ?e'
+        \\  Pop $1
+        \\  ${If} $3 == ${INVALID_HANDLE_VALUE}
+        \\    System::Free $2
+        \\    StrCmp $1 ${ERROR_FILE_NOT_FOUND} folder_ready
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+        \\  ${Do}
+        \\    System::Call '*$2(i,l,l,l,i,i,i,i,&w260 .r4)'
+        \\    ${If} $4 != "."
+        \\    ${AndIf} $4 != ".."
+        \\      StrCpy $0 1
+        \\      ${ExitDo}
+        \\    ${EndIf}
+        \\    System::Call 'kernel32::FindNextFileW(p r3, p r2) i.r0 ?e'
+        \\    Pop $1
+        \\  ${LoopWhile} $0 != 0
+        \\  System::Call 'kernel32::FindClose(p r3)'
+        \\  System::Free $2
+        \\  ${If} $0 != 0
         \\    ClearErrors
         \\
     );
@@ -449,11 +501,11 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
         \\      Push "$(native_folder_check_failed)"
         \\      Return
         \\    ${EndIf}
-        \\  ${ElseIf} $1 == -1
-        \\  ${AndIf} ${FileExists} "$INSTDIR"
+        \\  ${ElseIf} $1 != ${ERROR_NO_MORE_FILES}
         \\    Push "$(native_folder_unreadable)"
         \\    Return
         \\  ${EndIf}
+        \\folder_ready:
         \\
     );
     if (user_capable) try w.writeAll(
@@ -1535,26 +1587,121 @@ fn folderCheck(text: []const u8) []const u8 {
     return text[start..std.mem.indexOfPos(u8, text, start, "FunctionEnd").?];
 }
 
-test "the owner helper only runs for an existing nonempty folder" {
+test "only file and path not found skip ownership on a failed attribute query" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const check = folderCheck(text);
+    try expectNoText(check, "${FileExists}");
+    try std.testing.expect(std.mem.indexOf(u8, check,
+        \\  StrCpy $0 $INSTDIR
+        \\  System::Call 'kernel32::GetFileAttributesW(w r0) i.r0 ?e'
+        \\  Pop $1
+        \\  ${If} $0 == ${INVALID_FILE_ATTRIBUTES}
+        \\    StrCmp $1 ${ERROR_FILE_NOT_FOUND} folder_ready
+        \\    StrCmp $1 ${ERROR_PATH_NOT_FOUND} folder_ready
+        \\    Push "$(native_folder_query_failed)"
+        \\    Return
+        \\  ${EndIf}
+    ) != null);
+}
+
+test "a search with no matches skips ownership but a failed first lookup stops installation" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, folderCheck(text),
+        \\  StrCpy $0 "$INSTDIR\*"
+        \\  System::Call 'kernel32::FindFirstFileW(w r0, p r2) p.r3 ?e'
+        \\  Pop $1
+        \\  ${If} $3 == ${INVALID_HANDLE_VALUE}
+        \\    System::Free $2
+        \\    StrCmp $1 ${ERROR_FILE_NOT_FOUND} folder_ready
+        \\    Push "$(native_folder_unreadable)"
+        \\    Return
+        \\  ${EndIf}
+    ) != null);
+}
+
+test "the first entry other than dot and dot-dot requires the owner helper" {
     const text = try render(testScript(.{}));
     defer std.testing.allocator.free(text);
     const check = folderCheck(text);
     const before = check[0..std.mem.indexOf(u8, check, "--installer-helper owner").?];
-    try expectLine(before, "${DirState} \"$INSTDIR\" $1");
-    const state = std.mem.indexOf(u8, before, "${DirState}").?;
-    try expectLine(before[state..], "${If} $1 == 1");
+    try expectNoText(before, "${DirState}");
+    try std.testing.expect(std.mem.indexOf(u8, before,
+        \\    ${If} $4 != "."
+        \\    ${AndIf} $4 != ".."
+        \\      StrCpy $0 1
+        \\      ${ExitDo}
+        \\    ${EndIf}
+        \\    System::Call 'kernel32::FindNextFileW(p r3, p r2) i.r0 ?e'
+    ) != null);
+    try expectLine(before, "${If} $0 != 0");
     try std.testing.expectEqual(1, std.mem.count(u8, text, "--installer-helper owner"));
 }
 
-test "a folder that exists but cannot be listed is not treated as missing" {
+test "only normal end of enumeration after dot entries skips the owner helper" {
     const text = try render(testScript(.{}));
     defer std.testing.allocator.free(text);
-    try std.testing.expect(std.mem.indexOf(u8, folderCheck(text),
-        \\  ${ElseIf} $1 == -1
-        \\  ${AndIf} ${FileExists} "$INSTDIR"
+    const check = folderCheck(text);
+    try std.testing.expect(std.mem.indexOf(u8, check,
+        \\    System::Call 'kernel32::FindNextFileW(p r3, p r2) i.r0 ?e'
+        \\    Pop $1
+        \\  ${LoopWhile} $0 != 0
+        \\  System::Call 'kernel32::FindClose(p r3)'
+        \\  System::Free $2
+        \\  ${If} $0 != 0
+        \\    ClearErrors
+        \\    ExecWait
+    ) != null);
+    const after = check[std.mem.indexOf(u8, check, "--installer-helper owner").?..];
+    try std.testing.expect(std.mem.indexOf(u8, after,
+        \\  ${ElseIf} $1 != ${ERROR_NO_MORE_FILES}
         \\    Push "$(native_folder_unreadable)"
         \\    Return
+        \\  ${EndIf}
+        \\folder_ready:
     ) != null);
+}
+
+test "both installer entry points abort on a folder query error before removing files" {
+    for (std.enums.values(InstallMode)) |mode| {
+        const text = try render(testScript(.{ .install_mode = mode }));
+        defer std.testing.allocator.free(text);
+        const check = folderCheck(text);
+        try expectLine(check, "Push \"$(native_folder_query_failed)\"");
+        try expectLine(check, "Push \"$(native_folder_unreadable)\"");
+        try expectLine(text, "!define MUI_PAGE_CUSTOMFUNCTION_LEAVE NativeDirectoryLeave");
+        try std.testing.expect(std.mem.indexOf(u8, text,
+            \\Function NativeDirectoryLeave
+            \\  Call NativeCheckFolder
+            \\  Pop $0
+            \\  ${If} $0 != ""
+            \\    MessageBox MB_OK|MB_ICONEXCLAMATION $0
+            \\    Abort
+            \\  ${EndIf}
+        ) != null);
+        const install = text[std.mem.indexOf(u8, text, "Section \"-Install\"").?..];
+        const before_delete = install[0..std.mem.indexOf(u8, install, "RMDir /r").?];
+        try expectNoText(before_delete, "  Delete ");
+        try std.testing.expect(std.mem.indexOf(u8, before_delete,
+            \\  Call NativeCheckFolder
+            \\  Pop $0
+            \\  ${If} $0 != ""
+            \\    MessageBox MB_OK|MB_ICONSTOP $0 /SD IDOK
+            \\    SetErrorLevel 1
+            \\    Abort
+            \\  ${EndIf}
+        ) != null);
+    }
+}
+
+test "folder query and enumeration failures report the Windows error in both languages" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    try expectLine(text, "LangString native_folder_query_failed ${LANG_ENGLISH} \"The installer could not read the attributes of $INSTDIR (Windows error $1). Check your permissions or choose another folder.\"");
+    try expectLine(text, "LangString native_folder_query_failed ${LANG_SIMPCHINESE} \"安装程序无法读取 $INSTDIR 的属性（Windows 错误代码 $1）。请检查访问权限或选择其他文件夹。\"");
+    try expectLine(text, "LangString native_folder_unreadable ${LANG_ENGLISH} \"The installer could not list the contents of $INSTDIR (Windows error $1). Check your permissions or choose another folder.\"");
+    try expectLine(text, "LangString native_folder_unreadable ${LANG_SIMPCHINESE} \"安装程序无法列出 $INSTDIR 的内容（Windows 错误代码 $1）。请检查访问权限或选择其他文件夹。\"");
 }
 
 test "a blocked owner helper reports a launch failure in both languages" {
