@@ -4819,6 +4819,43 @@ test "a Windows package refuses a malformed publisher, and only the installer wa
     try std.testing.expect(missingPublisherWarning(.{ .metadata = named, .target = .windows, .output_path = output, .installer = true }) == null);
 }
 
+test "the installer manifest lists the staged Windows files at their installed paths" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "dist");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dist/index.html", .data = "page" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "demo.exe", .data = &testSubsystemPeBytes(2) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tool.exe", .data = "helper" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = "resource" });
+    const options: PackageOptions = .{
+        .metadata = .{
+            .id = "dev.example.demo",
+            .name = "demo",
+            .version = "1.0.0",
+            .external_bin = &.{.{ .path = "tool.exe", .name = "search.exe" }},
+            .resources = &.{.{ .path = "data", .target = "文档/示例 data.txt" }},
+        },
+        .target = .windows,
+        .project_dir = root,
+        .binary_path = try std.fs.path.join(arena, &.{ root, "demo.exe" }),
+        .output_path = try std.fs.path.join(arena, &.{ root, "image" }),
+        .assets_dir = try std.fs.path.join(arena, &.{ root, "dist" }),
+        .frontend = .{ .dist = "dist", .entry = "index.html" },
+    };
+    _ = try createPackage(arena, io, options);
+    const image = try prepareWindowsImage(arena, io, options, null);
+    const script = try windows_installer.nsisScript(arena, io, image.options);
+    var manifest: std.Io.Writer.Allocating = .init(arena);
+    try windows_nsis.writeImageManifest(&manifest.writer, script.image);
+    try std.testing.expectEqualStrings("README.txt\x00bin/demo.exe\x00bin/search.exe\x00native-install.json\x00" ++
+        "native-launcher.exe\x00package-manifest.zon\x00resources/dist/asset-manifest.zon\x00resources/dist/index.html\x00resources/文档/示例 data.txt\x00", manifest.written());
+}
+
 test "a Windows package builds the installer and the update archive from one image (skipped without makensis)" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -4863,6 +4900,7 @@ test "a Windows package builds the installer and the update archive from one ima
     try cwd.access(io, update_archive_path, .{});
     // The script goes once makensis has built the installer.
     try std.testing.expectError(error.FileNotFound, cwd.access(io, root ++ "/scope-demo-1.0.0-windows-x86_64-setup.nsi", .{}));
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, root ++ "/scope-demo-1.0.0-windows-x86_64-setup.exe.files", .{}));
     try cwd.access(io, root ++ "/scope-demo-windows/native-launcher.exe", .{});
 }
 

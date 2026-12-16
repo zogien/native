@@ -203,6 +203,8 @@ pub const value_start_menu_folder = "NativeSdkStartMenuFolder";
 /// The image's launcher, extracted to the plugins folder before anything
 /// is installed, so the installer asks this version's helper.
 const helper = "$PLUGINSDIR\\native-setup-helper.exe";
+const image_manifest = "$PLUGINSDIR\\native-image.files";
+const manifest_suffix = ".files";
 
 /// Files an install folder can hold besides the launcher, the image
 /// folders and the uninstaller: the switch journal and update result
@@ -328,7 +330,7 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
     // Extracted in .onInit, so it sits at the front of the solid block.
     try w.writeAll("\nReserveFile ");
     try writeImagePath(w, script, launcher_file_in_image, sep);
-    try w.writeAll("\nReserveFile /plugin UserInfo.dll\n");
+    try w.print("\nReserveFile \"{s}" ++ manifest_suffix ++ "\"\nReserveFile /plugin UserInfo.dll\n", .{script.output_path});
 
     // .onInit: architecture, scope, default folder, helper.
     try w.writeAll("\nFunction .onInit\n  StrCpy $NativeCommandLineDir $INSTDIR\n  SetRegView 64\n");
@@ -339,7 +341,7 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
     try w.writeAll("    MessageBox MB_OK|MB_ICONSTOP \"$(native_wrong_arch)\" /SD IDOK\n    SetErrorLevel 1\n    Quit\n  ${EndIf}\n");
     try w.writeAll("  InitPluginsDir\n  File \"/oname=" ++ helper ++ "\" ");
     try writeImagePath(w, script, launcher_file_in_image, sep);
-    try w.writeByte('\n');
+    try w.print("\n  File \"/oname=" ++ image_manifest ++ "\" \"{s}" ++ manifest_suffix ++ "\"\n", .{script.output_path});
     switch (script.install_mode) {
         .current_user => try w.writeAll("  SetShellVarContext current\n  StrCpy $NativeScope user\n  Call NativeDefaultDirectory\n"),
         .per_machine => try w.writeAll(
@@ -415,9 +417,9 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
     try w.writeAll("\nFunction NativeCheckFolder\n  StrLen $0 $INSTDIR\n  ${If} $0 <= 3\n    Push \"$(native_folder_is_root)\"\n    Return\n  ${EndIf}\n  ReadRegStr $0 SHCTX ");
     try writeQuoted(w, key);
     try w.writeAll(" \"InstallLocation\"\n  ${If} $0 != $INSTDIR\n");
-    try w.writeAll("    ExecWait '\"" ++ helper ++ "\" --installer-helper owner \"$INSTDIR\" \"");
+    try w.writeAll("    ClearErrors\n    ExecWait '\"" ++ helper ++ "\" --installer-helper owner \"$INSTDIR\" \"");
     try writeEscaped(w, script.bundle_id);
-    try w.writeAll("\"' $0\n    ${If} $0 == 1\n      Push \"$(native_folder_holds_other)\"\n      Return\n    ${EndIf}\n  ${EndIf}\n");
+    try w.writeAll("\" \"" ++ image_manifest ++ "\"' $0\n    ${If} ${Errors}\n    ${OrIf} $0 != 0\n      Push \"$(native_folder_holds_other)\"\n      Return\n    ${EndIf}\n  ${EndIf}\n");
     if (user_capable) try w.writeAll(
         \\  ${If} $NativeScope == user
         \\    Call NativeProbeWritable
@@ -978,6 +980,16 @@ pub const launcher_file_in_image = "native-launcher.exe";
 // ---------------------------------------------------------------------------
 // The image
 
+/// The same paths the installer copies into app\, without empty folders.
+/// NUL cannot appear in a file name, so no quoting or escaping is needed.
+pub fn writeImageManifest(w: *std.Io.Writer, image: []const ImageEntry) !void {
+    for (image) |entry| {
+        if (entry.kind != .file) continue;
+        try w.writeAll(entry.path);
+        try w.writeByte(0);
+    }
+}
+
 /// Every file and empty directory of the artifact directory at
 /// `image_dir`, sorted, without `install/` (the portable registration
 /// script, which an installed app does not use).
@@ -1236,10 +1248,28 @@ pub fn parseVersion(output: []const u8) ?Version {
     };
 }
 
-/// Compiles `script_path` in `cwd`, where `!finalize` sign commands run.
+/// Write both inputs beside the setup executable, outside the install
+/// image. Keep them for diagnosis if makensis fails. Sign commands run
+/// in the project directory.
 /// makensis's output goes to this process's stderr: its stdout may be a
 /// build runner's protocol pipe.
-pub fn compile(allocator: std.mem.Allocator, io: std.Io, makensis: []const u8, script_path: []const u8, cwd: []const u8) !void {
+pub fn compile(allocator: std.mem.Allocator, io: std.Io, makensis: []const u8, script: Script, cwd: []const u8) !void {
+    var text: std.Io.Writer.Allocating = .init(allocator);
+    defer text.deinit();
+    try write(&text.writer, script);
+    var manifest: std.Io.Writer.Allocating = .init(allocator);
+    defer manifest.deinit();
+    try writeImageManifest(&manifest.writer, script.image);
+
+    const script_path = try std.fmt.allocPrint(allocator, "{s}.nsi", .{script.output_path[0 .. script.output_path.len - std.fs.path.extension(script.output_path).len]});
+    defer allocator.free(script_path);
+    const manifest_path = try std.mem.concat(allocator, u8, &.{ script.output_path, manifest_suffix });
+    defer allocator.free(manifest_path);
+    const dir = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(script_path)) |parent| try dir.createDirPath(io, parent);
+    try dir.writeFile(io, .{ .sub_path = script_path, .data = text.written() });
+    try dir.writeFile(io, .{ .sub_path = manifest_path, .data = manifest.written() });
+
     const result = std.process.run(allocator, io, .{
         .argv = &.{ makensis, "-V2", "-INPUTCHARSET", "UTF8", "-NOCD", script_path },
         .cwd = .{ .path = cwd },
@@ -1259,6 +1289,8 @@ pub fn compile(allocator: std.mem.Allocator, io: std.Io, makensis: []const u8, s
         std.debug.print("error: makensis could not build the installer from {s}\n", .{script_path});
         return error.MakensisFailed;
     }
+    dir.deleteFile(io, manifest_path) catch {};
+    dir.deleteFile(io, script_path) catch {};
 }
 
 const advapi32 = struct {
@@ -1431,7 +1463,6 @@ test "the installed layout and registry entries are the ones the updater reads" 
     try expectLine(text, "StrCpy $R0 \"$SMPROGRAMS\\$NativeStartMenuFolder\\Acme Notes.lnk\"");
     try expectLine(text, "StrCpy $R0 \"$DESKTOP\\Acme Notes.lnk\"");
     try expectLine(text, "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper shortcut \"$INSTDIR\" \"$R0\"' $0");
-    try expectLine(text, "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper owner \"$INSTDIR\" \"dev.example.notes\"' $0");
     try expectLine(text, "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper run-as-user \"$INSTDIR\"'");
     try expectLine(text, "!insertmacro NATIVE_WAIT_UNTIL_CLOSED \"$PLUGINSDIR\\native-setup-helper.exe\"");
 
@@ -1450,6 +1481,17 @@ test "the installed layout and registry entries are the ones the updater reads" 
     try expectLine(text, "Delete \"$INSTDIR\\notes.exe\"");
     try expectLine(text, "Delete \"$INSTDIR\\uninstall.exe\"");
     try expectLine(text, "RMDir \"$INSTDIR\"");
+}
+
+test "the installer extracts the image manifest alongside the helper before checking the folder" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const init = std.mem.indexOf(u8, text, "Function .onInit").?;
+    const end = std.mem.indexOfPos(u8, text, init, "FunctionEnd").?;
+    try expectLine(text[init..end], "File \"/oname=$PLUGINSDIR\\native-image.files\" \"C:\\build\\zig-out\\package\\notes-1.2.3-windows-x86_64-setup.exe.files\"");
+    const check = std.mem.indexOf(u8, text, "Function NativeCheckFolder").?;
+    const check_end = std.mem.indexOfPos(u8, text, check, "FunctionEnd").?;
+    try expectLine(text[check..check_end], "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper owner \"$INSTDIR\" \"dev.example.notes\" \"$PLUGINSDIR\\native-image.files\"' $0");
 }
 
 test "an install that stops partway leaves a folder the next install takes" {
@@ -1667,6 +1709,10 @@ test "the image omits the portable registration script and keeps empty folders" 
     try std.testing.expectEqualStrings("native-install.json", image[1].path);
     try std.testing.expectEqualStrings("resources/empty", image[2].path);
     try std.testing.expect(image[2].kind == .directory);
+
+    var manifest: std.Io.Writer.Allocating = .init(arena_state.allocator());
+    try writeImageManifest(&manifest.writer, image);
+    try std.testing.expectEqualStrings("bin/notes.exe\x00native-install.json\x00", manifest.written());
 }
 
 fn fakeRegistry(allocator: std.mem.Allocator, subkey: []const u8) ?[]const u8 {
@@ -1837,12 +1883,8 @@ test "makensis compiles the generated scripts (skipped without makensis 3.08+)" 
             .publisher = "",
         }),
     };
-    for (scripts, 0..) |script, index| {
-        var output: std.Io.Writer.Allocating = .init(arena);
-        try write(&output.writer, script);
-        const script_path = try std.fmt.allocPrint(arena, "{s}{c}setup-{d}.nsi", .{ base, std.fs.path.sep, index });
-        try cwd.writeFile(io, .{ .sub_path = script_path, .data = output.written() });
-        try compile(arena, io, makensis, script_path, base);
+    for (scripts) |script| {
+        try compile(arena, io, makensis, script, base);
         const stat = try cwd.statFile(io, script.output_path, .{});
         try std.testing.expect(stat.size > 0);
     }

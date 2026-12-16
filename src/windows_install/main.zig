@@ -281,10 +281,9 @@ pub const Helper = union(enum) {
     /// `running <root>`: exits 1 while any process runs from <root>\app\,
     /// 0 otherwise.
     running: []const u8,
-    /// `owner <root> <bundle id>`: exits 1 when <root> holds the install
-    /// image of another app (or an `app\` folder that is no install
-    /// image), 0 when it holds this app's or none.
-    owner: struct { root: []const u8, bundle_id: []const u8 },
+    /// `owner <root> <bundle id> <image manifest>`: exits 0 for this
+    /// app or a free folder, 1 for another app or an unknown image.
+    owner: struct { root: []const u8, bundle_id: []const u8, manifest: []const u8 },
     /// `shortcut <root> <link>`: writes the shortcut <link> to the
     /// installed launcher, carrying the app's bundle id as its
     /// AppUserModelID like the app's windows; 1 when it fails.
@@ -312,7 +311,8 @@ pub fn parseHelper(args: []const []const u8) ?Helper {
     const rest = args[1..];
     for (rest) |argument| if (argument.len == 0) return null;
     if (std.mem.eql(u8, verb, "running") and rest.len == 1 and isAbsolute(rest[0])) return .{ .running = rest[0] };
-    if (std.mem.eql(u8, verb, "owner") and rest.len == 2 and isAbsolute(rest[0])) return .{ .owner = .{ .root = rest[0], .bundle_id = rest[1] } };
+    if (std.mem.eql(u8, verb, "owner") and rest.len == 3 and isAbsolute(rest[0]) and isAbsolute(rest[2]))
+        return .{ .owner = .{ .root = rest[0], .bundle_id = rest[1], .manifest = rest[2] } };
     if (std.mem.eql(u8, verb, "shortcut") and rest.len == 2 and isAbsolute(rest[0]) and isAbsolute(rest[1])) return .{ .shortcut = .{ .root = rest[0], .link = rest[1] } };
     if (std.mem.eql(u8, verb, "run-as-user") and rest.len == 1 and isAbsolute(rest[0])) return .{ .run_as_user = rest[0] };
     if (std.mem.eql(u8, verb, "webview2-bootstrapper") and rest.len == 1 and isAbsolute(rest[0])) return .{ .webview2_bootstrapper = rest[0] };
@@ -328,7 +328,7 @@ fn runHelper(context: *Context, helper: Helper) u8 {
         // A process list that cannot be read counts as running: the
         // installer asks the user rather than replace files in use.
         .running => |root| return if (appRunning(context, root) catch true) helper_yes else helper_no,
-        .owner => |owner| return switch (folderOwner(context, owner.root, owner.bundle_id)) {
+        .owner => |owner| return switch (folderOwner(context, owner.root, owner.bundle_id, owner.manifest)) {
             .free, .this_app => helper_no,
             .other_app => helper_yes,
         },
@@ -351,38 +351,77 @@ fn runHelper(context: *Context, helper: Helper) u8 {
 
 const FolderOwner = enum { free, this_app, other_app };
 
-/// Whose install image the folder `root_path` holds. `app\` decides: it
-/// is this app's only when its install configuration names `bundle_id`.
-/// Without `app\`, a staged or previous version (`app.next\`,
-/// `app.prev\`) that names another app makes the folder that app's.
-fn folderOwner(context: *Context, root_path: []const u8, bundle_id: []const u8) FolderOwner {
-    var root = std.Io.Dir.cwd().openDir(context.io, root_path, .{}) catch return .free;
-    defer root.close(context.io);
-    switch (imageAt(context, root, install_switch.current)) {
-        .absent => {},
-        .unreadable => return .other_app,
-        .bundle => |id| return if (std.mem.eql(u8, id, bundle_id)) .this_app else .other_app,
+/// A readable install configuration decides. An uninstall can remove it
+/// before a file in use, leaving only part of the image or empty folders.
+fn folderOwner(context: *Context, root_path: []const u8, bundle_id: []const u8, manifest_path: []const u8) FolderOwner {
+    const io = context.io;
+    const root = std.Io.Dir.cwd().openDir(io, root_path, .{}) catch |err| return switch (err) {
+        error.FileNotFound => .free,
+        else => .other_app,
+    };
+    defer root.close(io);
+
+    const current = root.openDir(io, install_switch.current, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return .other_app,
+    };
+    if (current) |app| {
+        defer app.close(io);
+        if (imageBundle(context, app)) |id| return if (std.mem.eql(u8, id, bundle_id)) .this_app else .other_app;
+        const owner = remnantOwner(context, app, manifest_path) catch return .other_app;
+        if (owner != .free) return owner;
     }
+
+    // An empty app\ counts as absent. A staged or previous version of
+    // another app still protects the folder.
     for ([_][]const u8{ install_switch.staged, install_switch.previous }) |name| {
-        switch (imageAt(context, root, name)) {
-            .absent, .unreadable => {},
-            .bundle => |id| if (!std.mem.eql(u8, id, bundle_id)) return .other_app,
-        }
+        const image = root.openDir(io, name, .{}) catch continue;
+        defer image.close(io);
+        const id = imageBundle(context, image) orelse continue;
+        if (!std.mem.eql(u8, id, bundle_id)) return .other_app;
     }
     return .free;
 }
 
-const ImageAt = union(enum) { absent, unreadable, bundle: []const u8 };
+fn imageBundle(context: *Context, image: std.Io.Dir) ?[]const u8 {
+    const bytes = image.readFileAlloc(context.io, install_config.file_name, context.gpa, .limited(install_config.max_config_bytes)) catch return null;
+    const parsed = install_config.parse(context.gpa, bytes) catch return null;
+    return parsed.value.bundle_id;
+}
 
-fn imageAt(context: *Context, root: std.Io.Dir, name: []const u8) ImageAt {
-    var image = root.openDir(context.io, name, .{}) catch |err| return switch (err) {
-        error.FileNotFound => .absent,
-        else => .unreadable,
-    };
-    defer image.close(context.io);
-    const bytes = image.readFileAlloc(context.io, install_config.file_name, context.gpa, .limited(install_config.max_config_bytes)) catch return .unreadable;
-    const parsed = install_config.parse(context.gpa, bytes) catch return .unreadable;
-    return .{ .bundle = parsed.value.bundle_id };
+/// The installer extracts the NUL-terminated relative paths outside the
+/// install folder. Only regular files at those exact paths may remain.
+fn remnantOwner(context: *Context, app: std.Io.Dir, manifest_path: []const u8) !FolderOwner {
+    const arena = context.gpa;
+    const manifest = try std.Io.Dir.cwd().openFile(context.io, manifest_path, .{ .allow_directory = false });
+    defer manifest.close(context.io);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var reader = manifest.reader(context.io, &buffer);
+    var files: std.StringHashMapUnmanaged(void) = .empty;
+    while (reader.interface.takeSentinel(0)) |path| {
+        if (path.len == 0) return .other_app;
+        try files.put(arena, try imagePathKey(arena, path), {});
+    } else |err| switch (err) {
+        error.EndOfStream => if (files.count() == 0 or reader.interface.bufferedLen() != 0) return .other_app,
+        else => return err,
+    }
+
+    var walker = try app.walk(arena);
+    defer walker.deinit();
+    var owner: FolderOwner = .free;
+    while (try walker.next(context.io)) |entry| {
+        if (entry.kind == .directory) continue;
+        if (entry.kind != .file or !files.contains(try imagePathKey(arena, entry.path))) return .other_app;
+        owner = .this_app;
+    }
+    return owner;
+}
+
+/// Use Windows' case mapping for both sides, including non-ASCII names.
+fn imagePathKey(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const units = try std.unicode.wtf8ToWtf16LeAlloc(arena, path);
+    for (units) |*unit| unit.* = if (unit.* == '\\') '/' else std.os.windows.toUpperWtf16(unit.*);
+    return std.mem.sliceAsBytes(units);
 }
 
 /// The shortcut the earlier setup program wrote: to the launcher, in the
@@ -762,8 +801,9 @@ test "process image paths match the install folder case-insensitively" {
 test "installer helper verbs take absolute paths and exact arguments" {
     const running = parseHelper(&.{ "running", "C:\\Users\\Me\\AppData\\Local\\Programs\\Acme Notes" }).?;
     try std.testing.expectEqualStrings("C:\\Users\\Me\\AppData\\Local\\Programs\\Acme Notes", running.running);
-    const owner = parseHelper(&.{ "owner", "D:\\Apps\\Notes", "dev.example.notes" }).?;
+    const owner = parseHelper(&.{ "owner", "D:\\Apps\\Notes", "dev.example.notes", "C:\\Temp Dir\\image.files" }) orelse return error.InvalidOwnerArguments;
     try std.testing.expectEqualStrings("dev.example.notes", owner.owner.bundle_id);
+    try std.testing.expectEqualStrings("C:\\Temp Dir\\image.files", owner.owner.manifest);
     const shortcut = parseHelper(&.{ "shortcut", "C:\\Program Files\\Acme Notes", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Acme Notes\\Acme Notes.lnk" }).?;
     try std.testing.expectEqualStrings("C:\\Program Files\\Acme Notes", shortcut.shortcut.root);
     try std.testing.expect(parseHelper(&.{ "run-as-user", "\\\\server\\share\\Acme" }) != null);
@@ -773,7 +813,9 @@ test "installer helper verbs take absolute paths and exact arguments" {
     try std.testing.expect(parseHelper(&.{"running"}) == null);
     try std.testing.expect(parseHelper(&.{ "running", "relative\\root" }) == null);
     try std.testing.expect(parseHelper(&.{ "running", "C:\\A", "extra" }) == null);
-    try std.testing.expect(parseHelper(&.{ "owner", "C:\\A", "" }) == null);
+    try std.testing.expect(parseHelper(&.{ "owner", "C:\\A", "", "C:\\image.files" }) == null);
+    try std.testing.expect(parseHelper(&.{ "owner", "C:\\A", "id" }) == null);
+    try std.testing.expect(parseHelper(&.{ "owner", "C:\\A", "id", "relative.files" }) == null);
     try std.testing.expect(parseHelper(&.{ "shortcut", "C:\\A", "link.lnk" }) == null);
     try std.testing.expect(parseHelper(&.{ "download", "C:\\A" }) == null);
 }
@@ -784,32 +826,119 @@ test "a folder belongs to another app when its install image names another bundl
     var context: Context = .{ .gpa = arena_state.allocator(), .io = std.testing.io, .silent = true, .title = "test" };
     var cwd = std.Io.Dir.cwd();
     const root = ".zig-cache/test-installer-helper-owner";
+    const missing = root ++ "/missing.files";
     try cwd.deleteTree(context.io, root);
     defer cwd.deleteTree(context.io, root) catch {};
     const notes =
         \\{"bundle_id":"dev.example.notes","name":"notes","display_name":"Acme Notes","version":"1.2.3","executable":"notes.exe"}
     ;
-    const other =
-        \\{"bundle_id":"dev.example.other","name":"other","display_name":"Other","version":"1.0.0","executable":"other.exe"}
-    ;
 
     // A folder that does not exist yet, or holds no install image.
-    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.notes"));
+    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.notes", missing));
     try cwd.createDirPath(context.io, root ++ "/docs");
-    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.notes"));
+    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.notes", missing));
 
     // app\ decides.
     try cwd.createDirPath(context.io, root ++ "/app");
-    try std.testing.expectEqual(FolderOwner.other_app, folderOwner(&context, root, "dev.example.notes"));
+    try std.testing.expectEqual(FolderOwner.other_app, folderOwner(&context, root, "dev.example.notes", missing));
     try cwd.writeFile(context.io, .{ .sub_path = root ++ "/app/" ++ install_config.file_name, .data = notes });
-    try std.testing.expectEqual(FolderOwner.this_app, folderOwner(&context, root, "dev.example.notes"));
-    try std.testing.expectEqual(FolderOwner.other_app, folderOwner(&context, root, "dev.example.other"));
+    try std.testing.expectEqual(FolderOwner.this_app, folderOwner(&context, root, "dev.example.notes", missing));
+    try std.testing.expectEqual(FolderOwner.other_app, folderOwner(&context, root, "dev.example.other", missing));
 
     // Without app\, a staged or previous version of another app.
     try cwd.deleteTree(context.io, root ++ "/app");
     try cwd.createDirPath(context.io, root ++ "/app.next");
-    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.notes"));
-    try cwd.writeFile(context.io, .{ .sub_path = root ++ "/app.next/" ++ install_config.file_name, .data = other });
-    try std.testing.expectEqual(FolderOwner.other_app, folderOwner(&context, root, "dev.example.notes"));
-    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.other"));
+    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.notes", missing));
+    try cwd.writeFile(context.io, .{ .sub_path = root ++ "/app.next/" ++ install_config.file_name, .data = other_config });
+    try std.testing.expectEqual(FolderOwner.other_app, folderOwner(&context, root, "dev.example.notes", missing));
+    try std.testing.expectEqual(FolderOwner.free, folderOwner(&context, root, "dev.example.other", missing));
+}
+
+const other_config =
+    \\{"bundle_id":"dev.example.other","name":"other","display_name":"Other","version":"1.0.0","executable":"other.exe"}
+;
+const test_manifest = "bin/notes.exe\x00native-install.json\x00resources\\中文 空格\\ÜBER.TXT\x00";
+
+fn expectNotesOwner(dir: std.Io.Dir, expected: FolderOwner) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena, .io = io, .silent = true, .title = "test" };
+    const root = try dir.realPathFileAlloc(io, ".", arena);
+    const manifest = try std.fs.path.join(arena, &.{ root, "image.files" });
+    try std.testing.expectEqual(expected, folderOwner(&context, root, "dev.example.notes", manifest));
+}
+
+test "an empty app tree still checks staged and previous images" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.files", .data = test_manifest });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app", .data = "not a directory" });
+    try expectNotesOwner(tmp.dir, .other_app);
+    try tmp.dir.deleteFile(io, "app");
+    try tmp.dir.createDirPath(io, "app");
+    try expectNotesOwner(tmp.dir, .free);
+    try tmp.dir.createDirPath(io, "app/bin/empty/nested");
+    try expectNotesOwner(tmp.dir, .free);
+    for ([_][]const u8{ install_switch.staged, install_switch.previous }) |name| {
+        const image = try tmp.dir.createDirPathOpen(io, name, .{});
+        defer image.close(io);
+        try image.writeFile(io, .{ .sub_path = install_config.file_name, .data = other_config });
+        try expectNotesOwner(tmp.dir, .other_app);
+        try image.deleteFile(io, install_config.file_name);
+        try expectNotesOwner(tmp.dir, .free);
+    }
+}
+
+test "a leftover executable belongs to the app only if every file is in the image" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "app/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/bin/notes.exe", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.files", .data = test_manifest });
+    try expectNotesOwner(tmp.dir, .this_app);
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/notes.exe", .data = "same name, different path" });
+    try expectNotesOwner(tmp.dir, .other_app);
+}
+
+test "image paths use Windows casing and separators and preserve spaces" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "app/Resources/中文 空格");
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/Resources/中文 空格/über.txt", .data = "data" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.files", .data = test_manifest });
+    try expectNotesOwner(tmp.dir, .this_app);
+}
+
+test "a readable bundle id takes precedence over the image file list" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "app");
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.files", .data = test_manifest });
+    const config = "app/" ++ install_config.file_name;
+    try tmp.dir.writeFile(io, .{ .sub_path = config, .data = "broken" });
+    try expectNotesOwner(tmp.dir, .this_app);
+    try tmp.dir.writeFile(io, .{ .sub_path = config, .data = other_config });
+    try expectNotesOwner(tmp.dir, .other_app);
+}
+
+test "a remnant needs a readable image manifest" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "app/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/bin/notes.exe", .data = "old" });
+    try expectNotesOwner(tmp.dir, .other_app);
+    try tmp.dir.createDirPath(io, "image.files");
+    try expectNotesOwner(tmp.dir, .other_app);
+    try tmp.dir.deleteDir(io, "image.files");
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.files", .data = "bin/notes.exe\x00truncated" });
+    try expectNotesOwner(tmp.dir, .other_app);
+    try tmp.dir.writeFile(io, .{ .sub_path = "image.files", .data = test_manifest });
+    try expectNotesOwner(tmp.dir, .this_app);
 }
