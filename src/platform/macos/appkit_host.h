@@ -447,7 +447,7 @@ void native_sdk_appkit_destroy(native_sdk_appkit_host_t *host);
 // WebView; set it right after creation, before any WebView exists.
 void native_sdk_appkit_set_webview_features(native_sdk_appkit_host_t *host, int zoom, int swipe_navigation);
 // Wire values follow WebViewDownloads and WebViewPermissionPolicy.
-void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone);
+void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone, int geolocation, int notifications, int clipboard_read);
 // Adopt pre-rendered straight-alpha RGBA8 pixels as the Dock icon (and
 // the About panel copy). The pixels are copied before return, so the
 // caller may free its buffer immediately; adoption happens on the main

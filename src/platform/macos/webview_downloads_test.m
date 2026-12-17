@@ -167,7 +167,7 @@ static void receive(void *context, const native_sdk_appkit_event_t *event) {
 }
 
 static void setPolicies(NativeSdkAppKitHost *host, int download, int camera, int mic) {
-    native_sdk_appkit_set_webview_policies((__bridge native_sdk_appkit_host_t *)host, download, camera, mic);
+    native_sdk_appkit_set_webview_policies((__bridge native_sdk_appkit_host_t *)host, download, camera, mic, 0, 0, 0);
 }
 
 static void checkPermissions(NativeSdkAppKitHost *host, WKWebView *view) API_AVAILABLE(macos(12.0)) {

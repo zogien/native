@@ -13658,12 +13658,16 @@ void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const c
     }
 }
 
-void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone) {
+void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone, int geolocation, int notifications, int clipboard_read) {
     if (!host) return;
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
     object.downloadPolicy = downloads;
     object.cameraPolicy = camera;
     object.microphonePolicy = microphone;
+    // WebKit controls the remaining permission kinds.
+    (void)geolocation;
+    (void)notifications;
+    (void)clipboard_read;
 }
 
 void native_sdk_appkit_set_webview_features(native_sdk_appkit_host_t *host, int zoom, int swipe_navigation) {
