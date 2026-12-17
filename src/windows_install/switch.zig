@@ -65,6 +65,12 @@ pub fn applyStaged(root: std.Io.Dir, io: std.Io) !Outcome {
     return .switched;
 }
 
+/// Whether `applyStaged` has anything to do: a complete staged version, or
+/// a switch a crash interrupted.
+pub fn hasPending(root: std.Io.Dir, io: std.Io) bool {
+    return exists(root, io, journal) or exists(root, io, staged ++ "/" ++ staged_marker);
+}
+
 /// Completes or undoes a switch a crash interrupted. Only acts while the
 /// journal exists.
 pub fn recover(root: std.Io.Dir, io: std.Io) !void {
@@ -185,6 +191,21 @@ test "recovery restores the previous version when the staged copy is gone" {
     const version = try readVersion(tmp.dir, io, current);
     defer std.testing.allocator.free(version);
     try std.testing.expectEqualStrings("1.0.0", version);
+}
+
+test "only a complete staged copy or a journal is pending" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try writeVersion(tmp.dir, io, current, "1.0.0");
+    try std.testing.expect(!hasPending(tmp.dir, io));
+    try writeVersion(tmp.dir, io, staged, "1.1.0");
+    try std.testing.expect(!hasPending(tmp.dir, io));
+    try markStaged(tmp.dir, io);
+    try std.testing.expect(hasPending(tmp.dir, io));
+    try clearStaged(tmp.dir, io);
+    try tmp.dir.writeFile(io, .{ .sub_path = journal, .data = "switching\n" });
+    try std.testing.expect(hasPending(tmp.dir, io));
 }
 
 test "an incomplete staged copy is never switched in" {

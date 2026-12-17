@@ -476,13 +476,17 @@ Packaging looks for makensis in this order: `--makensis <path>`, `makensis` on `
   </tbody>
 </table>
 
-If the app is running, the installer asks you to close it before replacing the installed version and any staged or previous version. An installation for the current user never asks for administrator rights, so it refuses a folder the user cannot write to.
+If the app is running, the installer offers to close it before it replaces the installed version and any staged or previous version. It asks the app to close the way Windows does before an update (Restart Manager), and ends the app's processes still running ten seconds later. A process belongs to the app when its executable is in `app`, `app.next` or `app.prev`, however the folder was reached: through a junction, a `subst` drive or a short 8.3 path. The installer never closes another program. An installation for the current user never asks for administrator rights, so it refuses a folder the user cannot write to.
+
+Before it replaces anything, the installer moves `app`, `app.next`, `app.prev` and the launcher into `<folder>\.native-old`, all or nothing, and deletes them from there. Windows moves an executable that is running, or a file another program has mapped, but does not delete it; such files stay in `.native-old` until the next installation clears it. A program that holds a file open without sharing it (an editor, a scanner) keeps the file from moving. The installer retries for five seconds, then moves everything back and lists the programs Restart Manager reports as using the files, with Retry and Cancel. Nothing has changed at that point, so Cancel keeps the installed version as it was.
 
 The installer checks `app`, `app.next` and `app.prev` before replacing them, even in the recorded install folder. It refuses to install if any of these directories is a symbolic link, junction or other reparse point, or if a readable install configuration in any of them identifies a different app.
 
 If an installation or upgrade stops partway, you can retry in the same folder when `app\native-install.json` identifies the app. You can also reinstall after an uninstall leaves `app` empty or with only empty subfolders. When files remain without a readable configuration, every file must match a relative path in the new installer, ignoring case, and at least one must be under `app\bin`. A `README.txt` or a frontend page alone is insufficient.
 
-Uninstall from Settings &gt; Apps. The uninstaller removes the shortcuts, the registry entries (including the notification identity the app registers under `Software\Classes\AppUserModelId\<bundle-id>`), the launcher, the app's folders and itself; other files in the folder, and the app's data under `%LOCALAPPDATA%\<bundle-id>`, stay.
+Uninstall from Settings &gt; Apps. The uninstaller closes the app and moves the installation aside the same way before it removes anything: a program holding a file stops it with Retry and Cancel, and the app stays installed. Then it removes the shortcuts, the registry entries (including the notification identity the app registers under `Software\Classes\AppUserModelId\<bundle-id>`), the launcher, the app's folders and itself; other files in the folder, and the app's data under `%LOCALAPPDATA%\<bundle-id>`, stay.
+
+Files still in use when the uninstaller finishes (an executable another program has mapped, or a folder that is another program's working directory) stay behind in `.native-old`, or as empty folders. The uninstaller says so and schedules their removal. For the current user, a `RunOnce` value named `<bundle-id>.cleanup` under `HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce` deletes `.native-old` at the next sign-in, then the leftover folders and the install folder only if they are empty, so a reinstallation in the meantime loses nothing. An installation for the current user runs without administrator rights, and Windows schedules nothing at restart for such a process. For all users, the elevated uninstaller has Windows delete the leftovers at the next restart. The next installation into the folder clears `.native-old` too.
 
 #### The publisher
 
@@ -514,7 +518,44 @@ Both scopes use the same update archive. An app installed for all users updates 
 
 #### Silent installs
 
-`/S` installs and uninstalls without the wizard; `/D=<folder>` (last on the command line, unquoted) picks the folder. A silent install does not start the app, creates the desktop shortcut when `desktop_shortcut` is on, and exits with code 2 while the app runs. A silent install for all users still needs an elevated caller, such as a deployment tool running as an administrator. With `install_mode` `"both"`, `/AllUsers` and `/CurrentUser` pick the scope.
+`/S` installs and uninstalls without the wizard; `/D=<folder>` (last on the command line, unquoted) picks the folder. A silent install does not start the app, and creates the desktop shortcut when `desktop_shortcut` is on. A silent run never closes the app or another program. A silent install for all users still needs an elevated caller, such as a deployment tool running as an administrator. With `install_mode` `"both"`, `/AllUsers` and `/CurrentUser` pick the scope.
+
+The installer and the uninstaller exit with these codes. `uninstall.exe` hands over to a copy of itself in the temporary folder and returns 0 at once; the codes below are the copy's. To wait for them, run `uninstall.exe /S _?=<folder>`, which runs in place and so cannot delete `uninstall.exe` itself.
+
+<table>
+  <thead>
+    <tr>
+      <th>Code</th>
+      <th>Meaning</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>0</code></td>
+      <td>Installed, or removed completely</td>
+    </tr>
+    <tr>
+      <td><code>1</code></td>
+      <td>Failed, for example a folder that holds another app; the wizard shows why</td>
+    </tr>
+    <tr>
+      <td><code>2</code></td>
+      <td>The app is running; nothing changed</td>
+    </tr>
+    <tr>
+      <td><code>3</code></td>
+      <td>The user chose Cancel in a prompt; nothing changed</td>
+    </tr>
+    <tr>
+      <td><code>4</code></td>
+      <td>Another program is using files of the installed version; nothing changed</td>
+    </tr>
+    <tr>
+      <td><code>3010</code></td>
+      <td>The uninstaller removed the app, but files still in use are left behind. Windows removes them at the next sign-in, or the next restart for all users; when that cannot be scheduled, the uninstaller says to delete the folder by hand</td>
+    </tr>
+  </tbody>
+</table>
 
 #### Configure it in the manifest
 

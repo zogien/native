@@ -14,10 +14,19 @@
 //! and records it under the same uninstall key, in HKCU for the current
 //! user or HKLM for all users: the updater recognizes an installation for
 //! all users by HKLM's InstallLocation naming its root. What NSIS's own
-//! plugins cannot do (whether the app runs, whose image a folder holds,
-//! shortcuts with an AppUserModelID, starting the app as the signed-in
-//! user, downloading over HTTPS) the image's own launcher does, as
-//! `<launcher> --installer-helper <verb>` (src/windows_install/main.zig).
+//! plugins cannot do (whether the app runs and closing it, whose image a
+//! folder holds, moving the installed version aside before replacing or
+//! removing it, shortcuts with an AppUserModelID, starting the app as the
+//! signed-in user, downloading over HTTPS) the image's own launcher does,
+//! as `<launcher> --installer-helper <verb>` (src/windows_install/main.zig).
+//! The uninstaller runs a copy of the installed launcher from its plugins
+//! folder, so the launcher itself can move aside.
+//!
+//! Exit codes, silent or not: 0 done; 1 failed; 2 the app is running (a
+//! silent run never closes it); 3 the user cancelled; 4 another program
+//! holds files of the installed version, which stays as it was; 3010 the
+//! uninstaller removed the app but files in use are left until the next
+//! sign-in (or restart, for all users).
 //!
 //! Everything here but `find`, `version` and `compile` is pure, so the
 //! generated script is tested on every host; makensis 3.08 or later is
@@ -77,6 +86,13 @@ pub const Language = struct {
 /// `$INSTDIR` the chosen folder.
 pub const Strings = struct {
     running: []const u8,
+    running_close_failed: []const u8,
+    /// `$R1` is the list of programs, one per line.
+    files_in_use: []const u8,
+    files_in_use_unknown: []const u8,
+    uninstall_left_sign_in: []const u8,
+    uninstall_left_restart: []const u8,
+    uninstall_left_manual: []const u8,
     user_install_exists: []const u8,
     admin_required: []const u8,
     uninstall_admin_required: []const u8,
@@ -97,7 +113,13 @@ pub const Strings = struct {
 
 pub const languages = [_]Language{
     .{ .tag = "en-US", .nsis_name = "English", .lang_id = "LANG_ENGLISH", .strings = .{
-        .running = "$(^Name) is running. Close it, then choose Retry to continue.",
+        .running = "$(^Name) is running. Choose OK to close it and continue.",
+        .running_close_failed = "$(^Name) could not be closed. Close it, then choose Retry to continue.",
+        .files_in_use = "These programs are using files of $(^Name) in $INSTDIR:$\\r$\\n$\\r$\\n$R1$\\r$\\nClose them, then choose Retry. Nothing has been changed yet.",
+        .files_in_use_unknown = "Another program is using files of $(^Name) in $INSTDIR. Close it, then choose Retry. Nothing has been changed yet.",
+        .uninstall_left_sign_in = "Some files in $INSTDIR are in use and could not be removed yet. Windows removes them the next time you sign in.",
+        .uninstall_left_restart = "Some files in $INSTDIR are in use and could not be removed yet. Windows removes them the next time it restarts.",
+        .uninstall_left_manual = "Some files in $INSTDIR are in use and could not be removed. Delete the folder once they are no longer in use.",
         .user_install_exists = "$(^Name) is already installed for your account only. Uninstall it in Settings > Apps, then run this installer again to install it for all users.",
         .admin_required = "Installing $(^Name) for all users needs administrator rights.",
         .uninstall_admin_required = "Removing $(^Name) needs administrator rights.",
@@ -116,7 +138,13 @@ pub const languages = [_]Language{
         .wrong_arch = "This installer is for another processor type. Download the $(^Name) installer for this computer.",
     } },
     .{ .tag = "zh-CN", .nsis_name = "SimpChinese", .lang_id = "LANG_SIMPCHINESE", .strings = .{
-        .running = "$(^Name) 正在运行。请先关闭它，然后点击“重试”继续。",
+        .running = "$(^Name) 正在运行。点击“确定”将其关闭并继续。",
+        .running_close_failed = "无法关闭 $(^Name)。请手动关闭它，然后点击“重试”继续。",
+        .files_in_use = "以下程序正在使用 $INSTDIR 中 $(^Name) 的文件：$\\r$\\n$\\r$\\n$R1$\\r$\\n请关闭这些程序，然后点击“重试”。目前尚未做任何更改。",
+        .files_in_use_unknown = "另一个程序正在使用 $INSTDIR 中 $(^Name) 的文件。请关闭它，然后点击“重试”。目前尚未做任何更改。",
+        .uninstall_left_sign_in = "$INSTDIR 中有些文件正在使用，暂时无法删除。Windows 会在你下次登录时删除它们。",
+        .uninstall_left_restart = "$INSTDIR 中有些文件正在使用，暂时无法删除。Windows 会在下次重启时删除它们。",
+        .uninstall_left_manual = "$INSTDIR 中有些文件正在使用，无法删除。请在它们不再被使用后手动删除该文件夹。",
         .user_install_exists = "$(^Name) 已仅为你的账户安装。请先在“设置 > 应用”中将其卸载，然后重新运行此安装程序，为所有用户安装。",
         .admin_required = "为所有用户安装 $(^Name) 需要管理员权限。",
         .uninstall_admin_required = "卸载 $(^Name) 需要管理员权限。",
@@ -216,6 +244,8 @@ pub const value_start_menu_folder = "NativeSdkStartMenuFolder";
 /// is installed, so the installer asks this version's helper.
 const helper = "$PLUGINSDIR\\native-setup-helper.exe";
 const image_manifest = "$PLUGINSDIR\\native-image.files";
+/// Where `--installer-helper set-aside` lists the programs holding files.
+const in_use_list = "$PLUGINSDIR\\native-in-use.txt";
 const manifest_suffix = ".files";
 
 /// Files an install folder can hold besides the launcher, the image
@@ -549,38 +579,53 @@ pub fn write(w: *std.Io.Writer, script: Script) ScriptError!void {
         \\
     );
 
-    // Waits until nothing runs from $INSTDIR\app\: Retry/Cancel, or exit
-    // code 2 when silent.
+    // Waits until the app no longer runs from $INSTDIR: with the user's
+    // consent the helper closes it, politely and then by force; never
+    // when silent, which exits with code 2. A helper that cannot start
+    // checks nothing, as before it existed.
     try w.writeAll(
         \\
-        \\!macro NATIVE_WAIT_UNTIL_CLOSED HELPER
+        \\!macro NATIVE_WAIT_UNTIL_CLOSED
+        \\  StrCpy $R2 0
         \\  ${Do}
-        \\    ExecWait '"${HELPER}" --installer-helper running "$INSTDIR"' $0
-        \\    ${If} $0 != 1
+        \\    ClearErrors
+        \\    ExecWait '"
+    ++ helper ++
+        \\" --installer-helper running "$INSTDIR"' $0
+        \\    ${If} ${Errors}
+        \\    ${OrIf} $0 != 1
         \\      Return
         \\    ${EndIf}
         \\    ${If} ${Silent}
         \\      SetErrorLevel 2
         \\      Quit
         \\    ${EndIf}
-        \\    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(native_running)" IDRETRY native_running_retry
+        \\    ${If} $R2 == 0
+        \\      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(native_running)" IDOK native_running_close
+        \\    ${Else}
+        \\      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(native_running_close_failed)" IDRETRY native_running_close
+        \\    ${EndIf}
         \\    SetErrorLevel 3
         \\    Abort
-        \\    native_running_retry:
+        \\    native_running_close:
+        \\    StrCpy $R2 1
+        \\    ExecWait '"
+    ++ helper ++
+        \\" --installer-helper close "$INSTDIR"'
         \\  ${Loop}
         \\!macroend
         \\
         \\Function NativeWaitUntilClosed
-        \\  !insertmacro NATIVE_WAIT_UNTIL_CLOSED "
-    ++ helper ++
-        \\"
+        \\  !insertmacro NATIVE_WAIT_UNTIL_CLOSED
         \\FunctionEnd
         \\
         \\Function un.NativeWaitUntilClosed
-        \\  !insertmacro NATIVE_WAIT_UNTIL_CLOSED "$INSTDIR\
+        \\  !insertmacro NATIVE_WAIT_UNTIL_CLOSED
+        \\FunctionEnd
+        \\
     );
-    try writeEscaped(w, script.name);
-    try w.writeAll(".exe\"\nFunctionEnd\n");
+    try writeSetAside(w, script, false);
+    try writeSetAside(w, script, true);
 
     // Shortcuts: the helper writes them with the app's AppUserModelID; a
     // plain NSIS shortcut if it cannot.
@@ -661,6 +706,74 @@ fn writeWebView2(w: *std.Io.Writer, webview2: Script.WebView2) !void {
     );
 }
 
+/// NativeSetAside (un.NativeSetAside for the uninstaller): the helper
+/// moves app.next, app.prev, app and the launcher into .native-old, all or
+/// nothing. While a program holds a file, Retry/Cancel lists the programs
+/// Restart Manager names, with the installed version untouched; a silent
+/// run exits with code 4. A helper that cannot start, or an installed
+/// launcher too old to know the verb (exit 3: an update may have gone back
+/// to one), removes the folders as before the helper did.
+fn writeSetAside(w: *std.Io.Writer, script: Script, uninstall: bool) !void {
+    try w.writeAll(if (uninstall) "\nFunction un.NativeSetAside\n" else "\nFunction NativeSetAside\n");
+    try w.writeAll("  ${Do}\n    Delete \"" ++ in_use_list ++ "\"\n    ClearErrors\n    ExecWait '\"" ++ helper ++ "\" --installer-helper set-aside \"$INSTDIR\" \"");
+    try writeEscaped(w, script.name);
+    try w.writeAll(".exe\" \"" ++ in_use_list ++ "\"' $0\n    ${If} ${Errors}\n    ${OrIf} $0 == 3\n");
+    for (image_folders) |folder| try w.print("      RMDir /r \"$INSTDIR\\{s}\"\n", .{folder});
+    if (!uninstall) try w.writeAll(
+        \\      ${If} ${FileExists} "$INSTDIR\app\*.*"
+        \\      ${OrIf} ${FileExists} "$INSTDIR\app.next\*.*"
+        \\      ${OrIf} ${FileExists} "$INSTDIR\app.prev\*.*"
+        \\        MessageBox MB_OK|MB_ICONSTOP "$(native_remove_failed)" /SD IDOK
+        \\        SetErrorLevel 1
+        \\        Abort
+        \\      ${EndIf}
+        \\
+    );
+    try w.writeAll(
+        \\      Return
+        \\    ${EndIf}
+        \\    ${If} $0 == 0
+        \\      Return
+        \\    ${EndIf}
+        \\    ${If} $0 != 1
+        \\      MessageBox MB_OK|MB_ICONSTOP "$(native_remove_failed)" /SD IDOK
+        \\      SetErrorLevel 1
+        \\      Abort
+        \\    ${EndIf}
+        \\    ${If} ${Silent}
+        \\      SetErrorLevel 4
+        \\      Quit
+        \\    ${EndIf}
+        \\    StrCpy $R1 ""
+        \\    ClearErrors
+        \\    FileOpen $1 "
+    ++ in_use_list ++
+        \\" r
+        \\    ${IfNot} ${Errors}
+        \\      ${Do}
+        \\        ClearErrors
+        \\        FileReadUTF16LE $1 $2
+        \\        ${If} ${Errors}
+        \\          ${ExitDo}
+        \\        ${EndIf}
+        \\        StrCpy $R1 "$R1$2"
+        \\      ${Loop}
+        \\      FileClose $1
+        \\    ${EndIf}
+        \\    ${If} $R1 == ""
+        \\      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(native_files_in_use_unknown)" IDRETRY native_in_use_retry
+        \\    ${Else}
+        \\      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(native_files_in_use)" IDRETRY native_in_use_retry
+        \\    ${EndIf}
+        \\    SetErrorLevel 3
+        \\    Abort
+        \\    native_in_use_retry:
+        \\  ${Loop}
+        \\FunctionEnd
+        \\
+    );
+}
+
 fn writeInstallSection(w: *std.Io.Writer, script: Script, key: []const u8, sep: u8, machine_capable: bool) !void {
     try w.writeAll("\nSection \"-Install\"\n");
     if (machine_capable) {
@@ -684,11 +797,9 @@ fn writeInstallSection(w: *std.Io.Writer, script: Script, key: []const u8, sep: 
     if (script.webview2 != null) try w.writeAll("  Call NativeEnsureWebView2\n");
     if (script.hooks != null) try writeHook(w, "PREINSTALL");
 
-    // A fresh image: the installed version, a staged one and the previous
-    // one go first.
-    try w.writeAll("  SetOutPath \"$INSTDIR\"\n");
-    for (image_folders) |folder| try w.print("  RMDir /r \"$INSTDIR\\{s}\"\n", .{folder});
-    try w.writeAll("  ${If} ${FileExists} \"$INSTDIR\\app\\*.*\"\n  ${OrIf} ${FileExists} \"$INSTDIR\\app.next\\*.*\"\n  ${OrIf} ${FileExists} \"$INSTDIR\\app.prev\\*.*\"\n    MessageBox MB_OK|MB_ICONSTOP \"$(native_remove_failed)\" /SD IDOK\n    SetErrorLevel 1\n    Abort\n  ${EndIf}\n");
+    // A fresh image: the installed version, a staged one, the previous
+    // one and the launcher move aside first, all or nothing.
+    try w.writeAll("  SetOutPath \"$INSTDIR\"\n  Call NativeSetAside\n");
     try writeTransientDeletes(w, script);
 
     // The image, one SetOutPath per folder. The install configuration goes
@@ -793,10 +904,18 @@ fn writeUninstaller(w: *std.Io.Writer, script: Script, key: []const u8) !void {
         \\FunctionEnd
         \\
         \\Section "Uninstall"
-        \\  Call un.NativeWaitUntilClosed
+        \\  InitPluginsDir
         \\
     );
+    // The installed launcher is the helper; a copy runs, so the launcher
+    // itself can move aside.
+    try w.writeAll("  CopyFiles /SILENT ");
+    try writeLauncherPath(w, script);
+    try w.writeAll(" \"" ++ helper ++ "\"\n  Call un.NativeWaitUntilClosed\n");
     if (script.hooks != null) try writeHook(w, "PREUNINSTALL");
+    // Nothing is removed until the installed version has moved aside: a
+    // cancelled uninstall leaves the app as it was.
+    try w.writeAll("  Call un.NativeSetAside\n");
     for ([_][]const u8{ value_shortcut, value_desktop_shortcut }) |name| {
         try w.writeAll("  ReadRegStr $0 SHCTX ");
         try writeQuoted(w, key);
@@ -844,14 +963,34 @@ fn writeUninstaller(w: *std.Io.Writer, script: Script, key: []const u8) !void {
     try w.writeByte('\n');
 
     // The installation; whatever else the folder holds stays, and so does
-    // the app's data under the user's profile.
-    for (image_folders) |folder| try w.print("  RMDir /r \"$INSTDIR\\{s}\"\n", .{folder});
+    // the app's data under the user's profile. What is still in use is
+    // left under .native-old, said, and scheduled for the next sign-in
+    // (or restart, for all users).
     try w.writeAll("  Delete ");
     try writeLauncherPath(w, script);
     try w.writeByte('\n');
     try writeTransientDeletes(w, script);
     // Out of the folder before removing it: it may be the working one.
-    try w.writeAll("  Delete \"$INSTDIR\\uninstall.exe\"\n  SetOutPath \"$TEMP\"\n  RMDir \"$INSTDIR\"\n");
+    try w.writeAll("  Delete \"$INSTDIR\\uninstall.exe\"\n  SetOutPath \"$TEMP\"\n  ClearErrors\n  ExecWait '\"" ++ helper ++ "\" --installer-helper clean-up \"$INSTDIR\" \"");
+    try writeEscaped(w, script.bundle_id);
+    try w.writeAll(
+        \\" "$NativeScope"' $0
+        \\  ${IfNot} ${Errors}
+        \\    ${If} $0 == 1
+        \\      ${If} $NativeScope == machine
+        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_restart)" /SD IDOK
+        \\      ${Else}
+        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_sign_in)" /SD IDOK
+        \\      ${EndIf}
+        \\      SetErrorLevel 3010
+        \\    ${ElseIf} $0 == 2
+        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
+        \\      SetErrorLevel 3010
+        \\    ${EndIf}
+        \\  ${EndIf}
+        \\  RMDir "$INSTDIR"
+        \\
+    );
     if (script.hooks != null) try writeHook(w, "POSTUNINSTALL");
     try w.writeAll("SectionEnd\n");
 }
@@ -1512,10 +1651,9 @@ test "the installed layout and registry entries are the ones the updater reads" 
     // The helper is this image's launcher.
     try expectLine(text, "ReserveFile \"C:\\build\\zig-out\\package\\notes-1.2.3-windows-ReleaseFast\\native-launcher.exe\"");
     try expectLine(text, "File \"/oname=$PLUGINSDIR\\native-setup-helper.exe\" \"C:\\build\\zig-out\\package\\notes-1.2.3-windows-ReleaseFast\\native-launcher.exe\"");
-    // A fresh image replaces the installed, staged and previous versions.
-    try expectLine(text, "RMDir /r \"$INSTDIR\\app.next\"");
-    try expectLine(text, "RMDir /r \"$INSTDIR\\app.prev\"");
-    try expectLine(text, "RMDir /r \"$INSTDIR\\app\"");
+    // A fresh image replaces the installed, staged and previous versions,
+    // which move aside first.
+    try expectLine(text, "Call NativeSetAside");
     try expectLine(text, "Delete \"$INSTDIR\\.native-switch\"");
     try expectLine(text, "Delete \"$INSTDIR\\notes.exe.old\"");
     // <root>\app\... is the whole image.
@@ -1552,13 +1690,15 @@ test "the installed layout and registry entries are the ones the updater reads" 
     try expectLine(text, "StrCpy $R0 \"$DESKTOP\\Acme Notes.lnk\"");
     try expectLine(text, "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper shortcut \"$INSTDIR\" \"$R0\"' $0");
     try expectLine(text, "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper run-as-user \"$INSTDIR\"'");
-    try expectLine(text, "!insertmacro NATIVE_WAIT_UNTIL_CLOSED \"$PLUGINSDIR\\native-setup-helper.exe\"");
+    try expectLine(text, "Call NativeWaitUntilClosed");
 
     // The uninstaller decides its scope as the updater does, and cleans
     // up by the app's rules.
     try expectLine(text, "ReadRegStr $0 HKLM " ++ test_key ++ " \"InstallLocation\"");
     try expectLine(text, "${If} $0 == $INSTDIR");
-    try expectLine(text, "!insertmacro NATIVE_WAIT_UNTIL_CLOSED \"$INSTDIR\\notes.exe\"");
+    try expectLine(text, "CopyFiles /SILENT \"$INSTDIR\\notes.exe\" \"$PLUGINSDIR\\native-setup-helper.exe\"");
+    try expectLine(text, "Call un.NativeWaitUntilClosed");
+    try expectLine(text, "Call un.NativeSetAside");
     try expectLine(text, "ReadRegStr $0 SHCTX \"Software\\Classes\\.md\" \"\"");
     try expectLine(text, "${If} $0 S== \"dev.example.notes.Markdown\"");
     try expectLine(text, "DeleteRegValue SHCTX \"Software\\Classes\\.md\" \"\"");
@@ -1681,7 +1821,7 @@ test "both installer entry points abort on a folder query error before removing 
             \\  ${EndIf}
         ) != null);
         const install = text[std.mem.indexOf(u8, text, "Section \"-Install\"").?..];
-        const before_delete = install[0..std.mem.indexOf(u8, install, "RMDir /r").?];
+        const before_delete = install[0..std.mem.indexOf(u8, install, "Call NativeSetAside").?];
         try expectNoText(before_delete, "  Delete ");
         try std.testing.expect(std.mem.indexOf(u8, before_delete,
             \\  Call NativeCheckFolder
@@ -1749,6 +1889,138 @@ test "an install that stops partway leaves a folder the next install takes" {
     try expectNoText(folderCheck(text), "InstallLocation");
     // The installed folder is offered again while any image is left in it.
     try expectLine(text, "${AndIf} ${FileExists} \"$0\\app\\*.*\"");
+}
+
+fn functionBody(text: []const u8, comptime name: []const u8) []const u8 {
+    const start = std.mem.indexOf(u8, text, "Function " ++ name ++ "\n").?;
+    return text[start..std.mem.indexOfPos(u8, text, start, "FunctionEnd").?];
+}
+
+fn sectionBody(text: []const u8, comptime header: []const u8) []const u8 {
+    const start = std.mem.indexOf(u8, text, header).?;
+    return text[start..std.mem.indexOfPos(u8, text, start, "SectionEnd").?];
+}
+
+test "the app is closed only with the user's consent, and never when silent" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text,
+        \\!macro NATIVE_WAIT_UNTIL_CLOSED
+        \\  StrCpy $R2 0
+        \\  ${Do}
+        \\    ClearErrors
+        \\    ExecWait '"$PLUGINSDIR\native-setup-helper.exe" --installer-helper running "$INSTDIR"' $0
+        \\    ${If} ${Errors}
+        \\    ${OrIf} $0 != 1
+        \\      Return
+        \\    ${EndIf}
+        \\    ${If} ${Silent}
+        \\      SetErrorLevel 2
+        \\      Quit
+        \\    ${EndIf}
+        \\    ${If} $R2 == 0
+        \\      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(native_running)" IDOK native_running_close
+        \\    ${Else}
+        \\      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(native_running_close_failed)" IDRETRY native_running_close
+        \\    ${EndIf}
+        \\    SetErrorLevel 3
+        \\    Abort
+        \\    native_running_close:
+        \\    StrCpy $R2 1
+        \\    ExecWait '"$PLUGINSDIR\native-setup-helper.exe" --installer-helper close "$INSTDIR"'
+        \\  ${Loop}
+        \\!macroend
+    ) != null);
+    // The installer and the uninstaller ask the same helper copy.
+    try expectLine(functionBody(text, "NativeWaitUntilClosed"), "!insertmacro NATIVE_WAIT_UNTIL_CLOSED");
+    try expectLine(functionBody(text, "un.NativeWaitUntilClosed"), "!insertmacro NATIVE_WAIT_UNTIL_CLOSED");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "--installer-helper close"));
+    try expectLine(text, "LangString native_running ${LANG_ENGLISH} \"$(^Name) is running. Choose OK to close it and continue.\"");
+    try expectLine(text, "LangString native_running ${LANG_SIMPCHINESE} \"$(^Name) 正在运行。点击“确定”将其关闭并继续。\"");
+}
+
+test "the installed version moves aside, and a held file lists its programs with Retry and Cancel" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    inline for (.{ "NativeSetAside", "un.NativeSetAside" }) |name| {
+        const body = functionBody(text, name);
+        try expectLine(body, "ExecWait '\"$PLUGINSDIR\\native-setup-helper.exe\" --installer-helper set-aside \"$INSTDIR\" \"notes.exe\" \"$PLUGINSDIR\\native-in-use.txt\"' $0");
+        // Done, or anything but "held" stops with the old message.
+        try std.testing.expect(std.mem.indexOf(u8, body,
+            \\    ${If} $0 == 0
+            \\      Return
+            \\    ${EndIf}
+            \\    ${If} $0 != 1
+            \\      MessageBox MB_OK|MB_ICONSTOP "$(native_remove_failed)" /SD IDOK
+            \\      SetErrorLevel 1
+            \\      Abort
+            \\    ${EndIf}
+            \\    ${If} ${Silent}
+            \\      SetErrorLevel 4
+            \\      Quit
+            \\    ${EndIf}
+        ) != null);
+        try expectLine(body, "FileReadUTF16LE $1 $2");
+        try expectLine(body, "MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION \"$(native_files_in_use)\" IDRETRY native_in_use_retry");
+        try expectLine(body, "MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION \"$(native_files_in_use_unknown)\" IDRETRY native_in_use_retry");
+        try std.testing.expect(std.mem.indexOf(u8, body, "SetErrorLevel 3\n    Abort\n    native_in_use_retry:\n  ${Loop}") != null);
+        // Removing in place is only the fallback for a helper that cannot
+        // start or does not know the verb.
+        const fallback = body[std.mem.indexOf(u8, body, "${If} ${Errors}\n    ${OrIf} $0 == 3\n").?..std.mem.indexOf(u8, body, "${If} $0 == 0").?];
+        try expectLine(fallback, "RMDir /r \"$INSTDIR\\app\"");
+        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "RMDir /r"));
+    }
+    // Only the installer checks the fallback's result: a version left in
+    // place would be overwritten in part.
+    try expectLine(functionBody(text, "NativeSetAside"), "MessageBox MB_OK|MB_ICONSTOP \"$(native_remove_failed)\" /SD IDOK");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, functionBody(text, "un.NativeSetAside"), "remove_failed"));
+    // Nothing else removes the image folders.
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, text, "RMDir /r"));
+    const install = sectionBody(text, "Section \"-Install\"");
+    try expectNoText(install, "RMDir /r");
+    try std.testing.expect(std.mem.indexOf(u8, install, "Call NativeWaitUntilClosed").? < std.mem.indexOf(u8, install, "Call NativeSetAside").?);
+    try std.testing.expect(std.mem.indexOf(u8, install, "Call NativeSetAside").? < std.mem.indexOf(u8, install, "File \"C:\\build").?);
+    try expectLine(text, "LangString native_files_in_use ${LANG_ENGLISH} \"These programs are using files of $(^Name) in $INSTDIR:$\\r$\\n$\\r$\\n$R1$\\r$\\nClose them, then choose Retry. Nothing has been changed yet.\"");
+    try expectLine(text, "LangString native_files_in_use ${LANG_SIMPCHINESE} \"以下程序正在使用 $INSTDIR 中 $(^Name) 的文件：$\\r$\\n$\\r$\\n$R1$\\r$\\n请关闭这些程序，然后点击“重试”。目前尚未做任何更改。\"");
+}
+
+test "the uninstaller removes nothing before the app has moved aside and reports what is left" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const uninstall = sectionBody(text, "Section \"Uninstall\"");
+    const copy = std.mem.indexOf(u8, uninstall, "CopyFiles /SILENT").?;
+    const wait = std.mem.indexOf(u8, uninstall, "Call un.NativeWaitUntilClosed").?;
+    const set_aside_call = std.mem.indexOf(u8, uninstall, "Call un.NativeSetAside").?;
+    try std.testing.expect(std.mem.indexOf(u8, uninstall, "InitPluginsDir").? < copy);
+    try std.testing.expect(copy < wait and wait < set_aside_call);
+    // Shortcuts, registry values and the uninstall entry go only after.
+    for ([_][]const u8{ "ReadRegStr $0 SHCTX " ++ test_key ++ " \"NativeSdkShortcut\"", "DeleteRegKey SHCTX \"Software\\Classes\\dev.example.notes.Markdown\"", "DeleteRegKey SHCTX " ++ test_key ++ "\n", "Delete \"$INSTDIR\\uninstall.exe\"" }) |step| {
+        try std.testing.expect(set_aside_call < std.mem.indexOf(u8, uninstall, step).?);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, uninstall,
+        \\  Delete "$INSTDIR\uninstall.exe"
+        \\  SetOutPath "$TEMP"
+        \\  ClearErrors
+        \\  ExecWait '"$PLUGINSDIR\native-setup-helper.exe" --installer-helper clean-up "$INSTDIR" "dev.example.notes" "$NativeScope"' $0
+        \\  ${IfNot} ${Errors}
+        \\    ${If} $0 == 1
+        \\      ${If} $NativeScope == machine
+        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_restart)" /SD IDOK
+        \\      ${Else}
+        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_sign_in)" /SD IDOK
+        \\      ${EndIf}
+        \\      SetErrorLevel 3010
+        \\    ${ElseIf} $0 == 2
+        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
+        \\      SetErrorLevel 3010
+        \\    ${EndIf}
+        \\  ${EndIf}
+        \\  RMDir "$INSTDIR"
+    ) != null);
+    // NSIS's /REBOOTOK schedules nothing for an unelevated uninstaller.
+    try expectNoText(text, "REBOOTOK");
+    try expectLine(text, "LangString native_uninstall_left_sign_in ${LANG_ENGLISH} \"Some files in $INSTDIR are in use and could not be removed yet. Windows removes them the next time you sign in.\"");
+    try expectLine(text, "LangString native_uninstall_left_sign_in ${LANG_SIMPCHINESE} \"$INSTDIR 中有些文件正在使用，暂时无法删除。Windows 会在你下次登录时删除它们。\"");
 }
 
 test "a per-machine installer elevates, installs under Program Files and refuses a per-user copy" {
@@ -1832,7 +2104,11 @@ test "hooks are included and each runs only when the file defines it" {
     // Pre-install runs after the checks and before anything is replaced.
     const pre = std.mem.indexOf(u8, text, "!insertmacro NATIVE_HOOK_PREINSTALL").?;
     try std.testing.expect(std.mem.indexOf(u8, text, "Call NativeWaitUntilClosed").? < pre);
-    try std.testing.expect(pre < std.mem.indexOf(u8, text, "RMDir /r \"$INSTDIR\\app.next\"").?);
+    try std.testing.expect(pre < std.mem.indexOf(u8, text, "Call NativeSetAside").?);
+    // Pre-uninstall runs before anything is removed or moved aside.
+    const pre_uninstall = std.mem.indexOf(u8, text, "!insertmacro NATIVE_HOOK_PREUNINSTALL").?;
+    try std.testing.expect(std.mem.indexOf(u8, text, "Call un.NativeWaitUntilClosed").? < pre_uninstall);
+    try std.testing.expect(pre_uninstall < std.mem.indexOf(u8, text, "Call un.NativeSetAside").?);
 }
 
 test "WebView2 is checked as Tauri does and fetched through the helper" {

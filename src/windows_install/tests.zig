@@ -5,6 +5,7 @@
 test {
     _ = @import("config.zig");
     _ = @import("switch.zig");
+    _ = @import("set_aside.zig");
     _ = @import("win32.zig");
     _ = @import("machine.zig");
     _ = @import("release_check.zig");
