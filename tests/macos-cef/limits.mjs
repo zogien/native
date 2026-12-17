@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
-const header = readFileSync(new URL('../../src/platform/macos/cef_page_limits.h', import.meta.url), 'utf8');
-const source = header.split('R"JS(')[1].split(')JS"')[0];
+const host = readFileSync(new URL('../../src/platform/macos/cef_host.mm', import.meta.url), 'utf8');
+const source = host.split('R"PageLimits(')[1].split(')PageLimits"')[0];
+if (process.argv[2]) {
+  assert.ok(readFileSync(process.argv[2]).includes(source),
+    'The probe binary does not contain the current Chromium page script. Rebuild with a fresh Zig cache.');
+}
 let request, resolveCapture;
 const mediaDevices = {
   getUserMedia() {

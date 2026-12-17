@@ -1,6 +1,5 @@
 #import "appkit_host.h"
 #import "cef_webview_policies.h"
-#include "cef_page_limits.h"
 #import <AVFoundation/AVFoundation.h>
 #include <sys/stat.h>
 #import "window_controls.h"
@@ -321,6 +320,37 @@ private:
     std::vector<CefDraggableRegion> window_drag_regions_cache_;
     IMPLEMENT_REFCOUNTING(NativeSdkCefClient);
 };
+
+// Keep the script in the host source so edits invalidate cached Zig builds.
+// Reject manifest denials before Chromium probes CoreAudio. The browser
+// still checks every grant. Alloy can grant location without a working
+// provider, so give one-shot location queries a finite default timeout.
+static const char kNativeSdkCefPageLimits[] = R"PageLimits(
+(function(cameraDenied, microphoneDenied) {
+    const devices = navigator.mediaDevices;
+    if (devices && (cameraDenied || microphoneDenied)) {
+        const capture = devices.getUserMedia;
+        devices.getUserMedia = function(constraints) {
+            if (constraints && ((cameraDenied && constraints.video) || (microphoneDenied && constraints.audio))) {
+                return Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+            }
+            return capture.apply(this, arguments);
+        };
+    }
+    const location = navigator.geolocation;
+    if (location) {
+        const get = location.getCurrentPosition;
+        location.getCurrentPosition = function(success, error, options) {
+            if (options && options.timeout !== undefined) return get.apply(this, arguments);
+            return get.call(this, success, error, {
+                timeout: 10000,
+                maximumAge: options?.maximumAge,
+                enableHighAccuracy: options?.enableHighAccuracy
+            });
+        };
+    }
+})
+)PageLimits";
 
 class NativeSdkCefApp final : public CefApp, public CefBrowserProcessHandler, public CefRenderProcessHandler {
 public:

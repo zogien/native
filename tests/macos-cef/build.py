@@ -44,6 +44,7 @@ if args.location_probe:
     }))
 (app / "app.json").write_text(json.dumps(config, indent=2))
 subprocess.run([cli, "build", "-Doptimize=Debug", "-Dweb-engine=chromium"], cwd=app, check=True)
+subprocess.run(["node", here / "limits.mjs", app / "zig-out/bin/cef-check"], check=True)
 bundle = work / ("identity.app" if args.identity else "adhoc.app")
 sign = ["identity", "--identity", args.identity] if args.identity else ["adhoc"]
 if args.identity and args.location_probe:
