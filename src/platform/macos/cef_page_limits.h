@@ -8,32 +8,13 @@
 static const char kNativeSdkCefPageLimits[] = R"JS(
 (function(cameraDenied, microphoneDenied) {
     const devices = navigator.mediaDevices;
-    if (devices) {
+    if (devices && (cameraDenied || microphoneDenied)) {
         const capture = devices.getUserMedia;
         devices.getUserMedia = function(constraints) {
             if (constraints && ((cameraDenied && constraints.video) || (microphoneDenied && constraints.audio))) {
                 return Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
             }
-            const request = capture.apply(this, arguments);
-            if (!constraints?.audio) return request;
-
-            // CoreAudio can stall before CEF receives a permission callback.
-            // An abandoned request must not leave a late stream capturing.
-            return new Promise((resolve, reject) => {
-                let expired = false;
-                const timer = setTimeout(() => {
-                    expired = true;
-                    reject(new DOMException('Microphone request timed out', 'NotReadableError'));
-                }, 30000);
-                request.then(stream => {
-                    clearTimeout(timer);
-                    if (expired) stream.getTracks().forEach(track => track.stop());
-                    else resolve(stream);
-                }, error => {
-                    clearTimeout(timer);
-                    reject(error);
-                });
-            });
+            return capture.apply(this, arguments);
         };
     }
     const location = navigator.geolocation;

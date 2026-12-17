@@ -212,9 +212,9 @@ banner. Use the SDK's native notification API if you need system delivery.
 
 On macOS, capture also requires camera or microphone usage descriptions in the
 app’s Info.plist and system permission for the device. See [Packaging](/docs/packaging).
-In macOS Chromium, if a microphone or combined capture request is still
-pending after 30 seconds (including time spent answering prompts), the SDK
-rejects it with `NotReadableError` and stops any stream that arrives later.
+In macOS Chromium, a `getUserMedia()` request that includes audio can remain
+pending indefinitely, even before a permission prompt appears. The SDK does
+not impose a deadline on capture requests.
 
 Each download is reported, step by step, to the app and to the pages of the
 window it came from. A download that gets a destination reports `started`, then
