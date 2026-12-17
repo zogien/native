@@ -1,10 +1,48 @@
 #pragma once
 #import <Foundation/Foundation.h>
+#include <vector>
 #include "include/internal/cef_types.h"
+
+namespace NativeSdkCefPolicy {
+struct RendererPolicy {
+    bool bridge = false;
+    bool window_drag = false;
+    int denied_media = 3;
+};
+
+// CEF may create a replacement before destroying the old browser with the
+// same ID. Match handles with IsSame, since wrapper addresses also change
+// across callbacks. All three callbacks run on the renderer main thread.
+template<class Browser>
+class RendererPolicies {
+public:
+    void created(Browser browser, RendererPolicy policy) {
+        entries_.push_back({browser, policy});
+    }
+
+    void destroyed(Browser browser) {
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->browser->IsSame(browser)) {
+                entries_.erase(it);
+                return;
+            }
+        }
+    }
+
+    RendererPolicy lookup(Browser browser) const {
+        for (const auto& entry : entries_) {
+            if (entry.browser->IsSame(browser)) return entry.policy;
+        }
+        return {};
+    }
+
+private:
+    struct Entry { Browser browser; RendererPolicy policy; };
+    std::vector<Entry> entries_;
+};
 
 // Keep CEF's two unrelated permission bit sets separate. Only device capture
 // is covered by the manifest. In particular a screen share is never a camera.
-namespace NativeSdkCefPolicy {
 enum Answer { Ask, Allow, Deny }; // WebViewPermissionPolicy
 enum Download { SaveAs, DownloadsFolder, Cancel }; // WebViewDownloads
 

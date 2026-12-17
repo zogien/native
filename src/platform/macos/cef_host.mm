@@ -372,33 +372,27 @@ public:
 
     void OnBrowserCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDictionaryValue> extra_info) override {
         if (!browser) return;
-        bool bridge_enabled = false;
-        if (extra_info && extra_info->HasKey(kBridgeEnabledExtraInfo)) {
-            bridge_enabled = extra_info->GetBool(kBridgeEnabledExtraInfo);
-        }
-        denied_media_[browser->GetIdentifier()] = extra_info ? extra_info->GetInt("native-sdk-denied-media") : 3;
-        bridge_enabled_by_browser_id_[browser->GetIdentifier()] = bridge_enabled;
-        window_drag_by_browser_id_[browser->GetIdentifier()] = extra_info && extra_info->GetBool("native-sdk-window-drag");
+        renderer_policies_.created(browser, {
+            extra_info && extra_info->GetBool(kBridgeEnabledExtraInfo),
+            extra_info && extra_info->GetBool("native-sdk-window-drag"),
+            extra_info && extra_info->HasKey("native-sdk-denied-media") ? extra_info->GetInt("native-sdk-denied-media") : 3,
+        });
     }
 
     void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override {
-        if (!browser) return;
-        denied_media_.erase(browser->GetIdentifier());
-        bridge_enabled_by_browser_id_.erase(browser->GetIdentifier());
-        window_drag_by_browser_id_.erase(browser->GetIdentifier());
+        if (browser) renderer_policies_.destroyed(browser);
     }
 
     void OnContextCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) override {
         if (!browser || !frame) return;
-        const int denied = frame->IsMain() ? denied_media_[browser->GetIdentifier()] : 3;
+        const auto policy = frame->IsMain() ? renderer_policies_.lookup(browser) : NativeSdkCefPolicy::RendererPolicy{};
+        const int denied = policy.denied_media;
         frame->ExecuteJavaScript(std::string(kNativeSdkCefPageLimits) + "(" + (denied & 1 ? "true" : "false") +
                                  "," + (denied & 2 ? "true" : "false") + ");", frame->GetURL(), 0);
-        if (!frame->IsMain()) return;
-        if (window_drag_by_browser_id_[browser->GetIdentifier()]) {
+        if (policy.window_drag) {
             frame->ExecuteJavaScript(std::string(NATIVE_SDK_WINDOW_DRAG_SOURCE) + "(true);", frame->GetURL(), 0);
         }
-        const auto found = browser ? bridge_enabled_by_browser_id_.find(browser->GetIdentifier()) : bridge_enabled_by_browser_id_.end();
-        if (found == bridge_enabled_by_browser_id_.end() || !found->second) return;
+        if (!policy.bridge) return;
         CefRefPtr<CefV8Value> bridge = CefV8Value::CreateObject(nullptr, nullptr);
         bridge->SetValue("postMessage", CefV8Value::CreateFunction("postMessage", new NativeSdkCefBridgeV8Handler()), V8_PROPERTY_ATTRIBUTE_READONLY);
         context->GetGlobal()->SetValue("nativeSdkCefBridge", bridge, V8_PROPERTY_ATTRIBUTE_READONLY);
@@ -407,9 +401,7 @@ public:
 
 private:
     NSString *const executable_path_;
-    std::map<int, int> denied_media_;
-    std::map<int, bool> bridge_enabled_by_browser_id_;
-    std::map<int, bool> window_drag_by_browser_id_;
+    NativeSdkCefPolicy::RendererPolicies<CefRefPtr<CefBrowser>> renderer_policies_;
     IMPLEMENT_REFCOUNTING(NativeSdkCefApp);
 };
 

@@ -1,9 +1,30 @@
 #import "cef_webview_policies.h"
 #include <cassert>
 
+// Different C++ wrappers can refer to one browser. Two live browsers can
+// also have the same numeric ID while a navigation replaces the old one.
+struct TestBrowser {
+    int handle;
+    int GetIdentifier() const { return 1; }
+    bool IsSame(const TestBrowser *other) const { return handle == other->handle; }
+};
+
 int main() {
     @autoreleasepool {
         using namespace NativeSdkCefPolicy;
+        TestBrowser old{1}, oldWrapper{1}, current{2}, currentWrapper{2};
+        RendererPolicies<TestBrowser *> policies;
+        policies.created(&old, {false, true, 3});
+        policies.created(&current, {true, false, 1});
+        assert(!policies.lookup(&oldWrapper).bridge);
+        assert(policies.lookup(&oldWrapper).window_drag);
+        policies.destroyed(&oldWrapper);
+        const auto replacement = policies.lookup(&currentWrapper);
+        assert(replacement.bridge && !replacement.window_drag && replacement.denied_media == 1);
+        policies.destroyed(&current);
+        const auto missing = policies.lookup(&currentWrapper);
+        assert(!missing.bridge && !missing.window_drag && missing.denied_media == 3);
+
         Permissions p{};
         const uint32_t camera = CEF_PERMISSION_TYPE_CAMERA_STREAM;
         const uint32_t mic = CEF_PERMISSION_TYPE_MIC_STREAM;
