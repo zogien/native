@@ -46,3 +46,16 @@ for `-67030`.
 - Exercise Alert, Confirm and Prompt, including cancellation and edited text.
   Choose Before unload (U), stay once and then reload. Open Print and cancel
   the panel without sending a print job.
+
+## Bridge after a browser replacement
+
+Restart the server with `node tests/macos-cef/server.mjs --reload-check` before
+launching each signed `ask` build. Use one app per server run. The page changes
+the Cross-Origin-Opener-Policy header on successive loads to exercise overlapping
+CEF browsers, then stops reloading at `Bridge load 13  "pong"`.
+
+Cancel Print, wait for `afterprint`, choose Before unload and confirm the reload.
+Check the next bridge result and click Ping again. Both must return `pong`.
+Save Blob and cancel CSV. Compare the page and stderr for matching download IDs,
+paths and states (started then completed for Blob, one cancelled event with an
+empty path for CSV). Repeat the full sequence at least three times per build.
