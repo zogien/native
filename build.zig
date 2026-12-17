@@ -1217,6 +1217,7 @@ pub fn build(b: *std.Build) void {
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
             probe_run.addFileInput(b.path("src/platform/macos/window_controls.h"));
             probe_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
+            probe_run.addFileInput(b.path("src/platform/macos/sheet_parent.h"));
             probe_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
             probe_run.addFileInput(b.path("src/platform/external_url_policy.h"));
             probe_run.addFileInput(b.path("src/platform/asset_range.h"));
@@ -1249,6 +1250,7 @@ pub fn build(b: *std.Build) void {
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
         placement_run.addFileInput(b.path("src/platform/macos/window_controls.h"));
         placement_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
+        placement_run.addFileInput(b.path("src/platform/macos/sheet_parent.h"));
         placement_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
         placement_run.addFileInput(b.path("src/platform/macos/open_path.h"));
         placement_run.addFileInput(b.path("src/platform/macos/open_urls.h"));

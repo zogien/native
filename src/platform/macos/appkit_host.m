@@ -1,6 +1,7 @@
 #import "appkit_host.h"
 #import "window_controls.h"
 #import "alert_buttons.h"
+#import "sheet_parent.h"
 #import "open_path.h"
 #include "web_engine_version.h"
 #import "update/controller.h"
@@ -1408,22 +1409,6 @@ API_AVAILABLE(macos(11.3))
 
 static void NativeSdkCancelDialogsForWindow(NativeSdkAppKitHost *host, uint64_t windowId);
 static void NativeSdkCancelAllDialogs(NativeSdkAppKitHost *host);
-
-/* [NSApp stop:] and stopModal take effect only after the loop handles its
- * next event; post an empty one so a stop requested from a timer or block
- * ends the loop now. */
-static void NativeSdkPostEmptyEvent(void) {
-    NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                        location:NSZeroPoint
-                                   modifierFlags:0
-                                       timestamp:0
-                                    windowNumber:0
-                                         context:nil
-                                         subtype:0
-                                           data1:0
-                                           data2:0];
-    [NSApp postEvent:event atStart:NO];
-}
 
 // Recursively re-emit the gpu-surface resize event for every metal
 // surface under `view` (the tall-titlebar chrome re-query path).
@@ -14614,15 +14599,6 @@ static void NativeSdkFinishDialog(NativeSdkAppKitHost *host, NativeSdkDialog *di
     if (host.didShutdown) return;
     [host.finishedDialogs addObject:dialog];
     [host wakeFromAnyThread];
-}
-
-static NSWindow *NativeSdkSheetParent(NSWindow *window) {
-    return window.isVisible && !window.isMiniaturized && !window.attachedSheet ? window : nil;
-}
-
-static void NativeSdkNextModalTurn(void (^block)(void)) {
-    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, block);
-    CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
 static void NativeSdkPresentDialog(NativeSdkAppKitHost *host, NativeSdkDialog *dialog, NSWindow *parent,
