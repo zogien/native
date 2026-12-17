@@ -40,7 +40,13 @@
     document.querySelector('#checks').append(button);
   }
   async function capture(video, audio) {
-    const stream = await navigator.mediaDevices.getUserMedia({video, audio});
+    const started = performance.now();
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({video, audio});
+    } finally {
+      report('getUserMedia', {video, audio, elapsedMs: Math.round(performance.now() - started)});
+    }
     let context;
     try {
       const result = {};
@@ -69,11 +75,11 @@
       context?.close();
     }
   }
-  check('Camera', () => capture(true, false));
-  check('Microphone', () => capture(false, true));
-  check('Both', () => capture(true, true));
+  check('Camera', () => capture(true, false), 'c');
+  check('Microphone', () => capture(false, true), 'm');
+  check('Both', () => capture(true, true), 'v');
   check('Location', () => new Promise((resolve, reject) =>
-    navigator.geolocation.getCurrentPosition(() => resolve('position received'), reject)));
+    navigator.geolocation.getCurrentPosition(() => resolve('position received'), reject)), 'l');
   check('Notification', async () => {
     const answer = await Notification.requestPermission();
     if (answer === 'granted') {
