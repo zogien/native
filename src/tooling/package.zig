@@ -721,6 +721,13 @@ pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: Package
     }
     try packageUpdateHelper(allocator, io, package_dir, options);
     try copyPackageFiles(allocator, io, package_dir, options, target);
+    // Chromium checks the running bundle against a reserialized XML1
+    // Info.plist. Seal those exact bytes, including any actool additions.
+    if (@import("builtin").os.tag == .macos and
+        !runArchiveCommand(io, &.{ "/usr/bin/plutil", "-convert", "xml1", "Contents/Info.plist" }, options.output_path))
+    {
+        return error.InvalidPlist;
+    }
     const signing_verified = try runSigning(allocator, io, package_dir, options);
 
     return .{
@@ -5995,6 +6002,35 @@ test "Info.plist passes plutil with every accepted scalar overlay" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "macOS package writes the merged outer Info.plist in canonical XML1" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "assets");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "overlay.plist",
+        .data = "<plist><dict><key>Probe</key>  <string>merged</string></dict></plist>",
+    });
+    _ = try createPackage(a, io, .{
+        .target = .macos,
+        .metadata = .{ .id = "dev.example.test", .name = "test", .version = "1.0.0", .macos_info_plist = "overlay.plist" },
+        .project_dir = root,
+        .assets_dir = try std.fs.path.join(a, &.{ root, "assets" }),
+        .output_path = try std.fs.path.join(a, &.{ root, "Test.app" }),
+        .no_sign = true,
+    });
+    const path = "Test.app/Contents/Info.plist";
+    const packaged = try tmp.dir.readFileAlloc(io, path, a, .unlimited);
+    try std.testing.expect(std.mem.indexOf(u8, packaged, "<string>merged</string>") != null);
+    try std.testing.expect(runArchiveCommandQuiet(io, &.{ "/usr/bin/plutil", "-convert", "xml1", path }, root));
+    try std.testing.expectEqualStrings(try tmp.dir.readFileAlloc(io, path, a, .unlimited), packaged);
 }
 
 test "macOS packaging rejects a newline after an overlay integer before signing or staging" {

@@ -4857,6 +4857,8 @@ pub fn build(b: *std.Build) void {
         \\  echo "codesign unavailable on this host; skipping signed-package verification"
         \\  exit 0
         \\fi
+        \\plist="$app/Contents/Info.plist"
+        \\/usr/bin/plutil -convert xml1 -o - "$plist" | cmp - "$plist"
         \\codesign --verify --strict --deep "$app"
         \\"$app/Contents/MacOS/native-sdk" version >/dev/null
         \\grep -q "ad-hoc signed" "$app/Contents/Resources/signing-plan.txt"
