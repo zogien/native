@@ -28,6 +28,17 @@ int main() {
         Permissions p{};
         const uint32_t camera = CEF_PERMISSION_TYPE_CAMERA_STREAM;
         const uint32_t mic = CEF_PERMISSION_TYPE_MIC_STREAM;
+        assert([permissionOrigin([NSURL URLWithString:@"file:///Applications/Example.app/Contents/Resources/assets/index.html"]) isEqual:@"file:///"]);
+        assert([permissionOrigin([NSURL URLWithString:@"http://127.0.0.1:5173/path?query#hash"]) isEqual:@"http://127.0.0.1:5173/"]);
+        assert([permissionOrigin([NSURL URLWithString:@"https://user:password@example.com/page"]) isEqual:@"https://example.com/"]);
+        assert(!permissionOrigin([NSURL URLWithString:@"about:blank"]));
+        assert(!permissionOrigin([NSURL URLWithString:@"https:/relative"]));
+        assert(primaryView(1, false));
+        assert(!primaryView(1, true));
+        assert(!primaryView(2, false));
+        assert(multipleDownloads(SaveAs) == CEF_PERMISSION_RESULT_ACCEPT);
+        assert(multipleDownloads(DownloadsFolder) == CEF_PERMISSION_RESULT_ACCEPT);
+        assert(multipleDownloads(Cancel) == CEF_PERMISSION_RESULT_DISMISS);
         for (int a : {Ask, Allow, Deny}) {
             for (int b : {Ask, Allow, Deny}) {
                 p = {a, b, a, b, a};
@@ -39,6 +50,7 @@ int main() {
                 assert(p.answer(CEF_PERMISSION_TYPE_NOTIFICATIONS) == b);
                 assert(p.answer(CEF_PERMISSION_TYPE_CLIPBOARD) == a);
                 assert(p.answer(camera | CEF_PERMISSION_TYPE_POINTER_LOCK) == Deny);
+                assert(p.answer(camera | CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS) == Deny);
                 assert(p.answer(0) == Deny);
             }
         }

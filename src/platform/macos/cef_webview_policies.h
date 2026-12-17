@@ -46,6 +46,28 @@ private:
 enum Answer { Ask, Allow, Deny }; // WebViewPermissionPolicy
 enum Download { SaveAs, DownloadsFolder, Cancel }; // WebViewDownloads
 
+static bool primaryView(uint64_t windowId, bool child) {
+    return windowId == 1 && !child;
+}
+
+// Content settings are keyed by the requesting origin. A file pattern for
+// the document path does not match Chromium's file:/// permission origin.
+static NSString *permissionOrigin(NSURL *page) {
+    if (page.isFileURL) return @"file:///";
+    if (!page.host.length || ![@[@"http", @"https"] containsObject:page.scheme.lowercaseString]) return nil;
+    NSURLComponents *parts = [NSURLComponents componentsWithURL:page resolvingAgainstBaseURL:NO];
+    parts.user = nil;
+    parts.password = nil;
+    parts.path = @"/";
+    parts.query = nil;
+    parts.fragment = nil;
+    return parts.string;
+}
+
+static cef_permission_request_result_t multipleDownloads(int policy) {
+    return policy == SaveAs || policy == DownloadsFolder ? CEF_PERMISSION_RESULT_ACCEPT : CEF_PERMISSION_RESULT_DISMISS;
+}
+
 static uint32_t mediaTypes(uint32_t media) {
     if (media & ~(CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE | CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE)) return 0;
     uint32_t types = 0;
