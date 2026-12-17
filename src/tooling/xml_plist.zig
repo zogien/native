@@ -1,11 +1,18 @@
 //! Read one XML property-list dictionary. Keep the root entries as
-//! source bytes for packaging and index decoded keys for conflict detection.
+//! source bytes for packaging and index decoded keys and string values.
 //! The caller's arena owns all parser allocations and the input stays live.
 const std = @import("std");
 
+const KeyMap = std.StringArrayHashMapUnmanaged(?[]const u8);
+
 pub const Dictionary = struct {
-    keys: std.StringArrayHashMapUnmanaged(void) = .empty,
+    keys: KeyMap = .empty,
     entries: []const u8 = "",
+
+    /// Missing keys and non-string values both return null.
+    pub fn getString(self: Dictionary, key: []const u8) ?[]const u8 {
+        return self.keys.get(key) orelse null;
+    }
 };
 
 const ParseError = error{ InvalidPlist, BinaryPlist, DuplicatePlistKey, OutOfMemory };
@@ -181,40 +188,48 @@ const Reader = struct {
         try self.require(">");
     }
 
-    fn dictionary(self: *Reader, keys: *std.StringArrayHashMapUnmanaged(void), depth: usize) ParseError!void {
+    fn dictionary(self: *Reader, keys: *KeyMap, depth: usize) ParseError!void {
         while (true) {
             try self.trivia();
             if (self.starts("</dict")) return;
             try self.require("<key");
             const name = if (try self.endOpeningTag()) "" else try self.readText("key");
-            if ((try keys.getOrPut(self.arena, name)).found_existing) return error.DuplicatePlistKey;
+            const entry = try keys.getOrPut(self.arena, name);
+            if (entry.found_existing) return error.DuplicatePlistKey;
             try self.trivia();
-            try self.value(depth + 1);
+            entry.value_ptr.* = try self.value(depth + 1);
         }
     }
 
-    fn value(self: *Reader, depth: usize) ParseError!void {
+    fn value(self: *Reader, depth: usize) ParseError!?[]const u8 {
         if (depth > 128) return error.InvalidPlist;
         if (self.eat("<dict")) {
-            if (try self.endOpeningTag()) return;
-            var keys: std.StringArrayHashMapUnmanaged(void) = .empty;
+            if (try self.endOpeningTag()) return null;
+            var keys: KeyMap = .empty;
             try self.dictionary(&keys, depth);
-            return self.close("dict");
+            try self.close("dict");
+            return null;
         }
         if (self.eat("<array")) {
-            if (try self.endOpeningTag()) return;
+            if (try self.endOpeningTag()) return null;
             while (true) {
                 try self.trivia();
-                if (self.starts("</array")) return self.close("array");
-                try self.value(depth + 1);
+                if (self.starts("</array")) break;
+                _ = try self.value(depth + 1);
             }
+            try self.close("array");
+            return null;
         }
-        if (self.eat("<integer")) return self.integer();
+        if (self.eat("<integer")) {
+            try self.integer();
+            return null;
+        }
         inline for (.{ "string", "real" }) |tag| {
             if (self.eat("<" ++ tag)) {
                 const decoded = if (try self.endOpeningTag()) "" else try self.readText(tag);
-                if (comptime std.mem.eql(u8, tag, "real")) try validateReal(decoded);
-                return;
+                if (comptime std.mem.eql(u8, tag, "string")) return decoded;
+                try validateReal(decoded);
+                return null;
             }
         }
         inline for (.{ "true", "false", "date", "data" }) |tag| {
@@ -233,7 +248,7 @@ const Reader = struct {
                     const decoder = std.base64.standard.decoderWithIgnore(whitespace);
                     _ = decoder.decode(try self.arena.alloc(u8, decoder.calcSizeUpperBound(raw.len)), raw) catch return error.InvalidPlist;
                 } else if (raw.len != 0) return error.InvalidPlist;
-                return;
+                return null;
             }
         }
         return error.InvalidPlist;
