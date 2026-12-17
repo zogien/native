@@ -78,6 +78,10 @@ preflight alone does not establish the result.
 
 ## Other page checks
 
+- Click Download both (T) once. With `downloads_folder`, check for two
+  distinct IDs, two completed files and two pairs of matching page and Zig
+  events. With `ask`, save one and cancel the other. Both panels must be
+  reachable, even when a sheet is already open.
 - Check Ping for `pong`. Test each permission individually. With the default
   settings choose Deny, then reload and choose Allow. Check notification
   permission and the show event. A system banner is not expected.
@@ -95,6 +99,36 @@ preflight alone does not establish the result.
 - Exercise Alert, Confirm and Prompt, including cancellation and edited text.
   Choose Before unload (U), stay once and then reload. Open Print and cancel
   the panel without sending a print job.
+
+## In-flight downloads
+
+Start `node tests/macos-cef/server.mjs --slow-download` to hold the CSV
+response open for 30 seconds. Leave Blob at normal speed.
+
+- With `ask`, save CSV to a new test path. After `started`, save Blob to the
+  same path. Check that Blob reports `started` then `failed`, both with that
+  path. CSV should finish with its original contents.
+- With `downloads_folder`, start CSV. After `started`, terminate only this
+  test app's renderer process. Check stderr for `webview_process_gone`, then
+  `completed` for the original ID. Verify both lines of the file, `kind` and
+  `link`.
+
+## Stored permissions
+
+Use the same `NATIVE_SDK_DATA_DIR` across restarts. For the bundled page, add
+`--env CEF_CHECK_FILE=1` to the `open` command. Omit it for the HTTP page.
+
+1. On each page, use Permission (N) with `ask` and choose Allow. Status (S)
+   shows the last request result and the current `Notification.permission`
+   separately. On `file:` in CEF 144, check the request result even when
+   the current value stays `default`. Quit, rebuild with `--notifications deny`,
+   relaunch and check that N returns `denied`. Switch back to `ask`.
+2. Press R and leave the prompt unanswered. The page reloads after two
+   seconds. Check that the prompt disappears, then press N again. The SDK
+   should ask again. Repeat the restart with `--notifications allow` and
+   check for `granted`.
+3. On HTTP, grant notification permission, then press W. Once the same-origin
+   child has loaded, check that the main page still reports `granted`.
 
 ## Bridge after a browser replacement
 

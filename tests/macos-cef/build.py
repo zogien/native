@@ -28,12 +28,13 @@ if not app.exists():
     subprocess.run([cli, "eject"], cwd=app, check=True)
     (app / "third_party").symlink_to(repo / "third_party", target_is_directory=True)
 shutil.copyfile(here / "main.zig", app / "src/main.zig")
+shutil.copyfile(here / "index.html", app / "assets/index.html")
 config = {
     "name": app.name, "display_name": "CEF Check", "version": "0.1.0",
     "id": "dev.native-sdk.cef-check", "platforms": ["macos"],
     "capabilities": ["webview", "js_bridge"], "web_engine": "chromium",
     "cef": {"dir": "third_party/cef/macos", "auto_install": False},
-    "security": {"navigation": {"allowed_origins": ["http://127.0.0.1:5173"]}},
+    "security": {"navigation": {"allowed_origins": ["http://127.0.0.1:5173", "zero://app"]}},
     "webview": {"downloads": args.downloads,
                 "permissions": {key: getattr(args, key) or args.permissions for key in permissions}},
 }

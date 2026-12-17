@@ -3,7 +3,8 @@ const sdk = @import("native_sdk");
 const runner = @import("runner");
 
 const origin = "http://127.0.0.1:5173";
-const origins = [_][]const u8{origin};
+const origins = [_][]const u8{ origin, "zero://app" };
+const permissions = [_][]const u8{sdk.security.permission_window};
 
 fn ping(_: *anyopaque, _: sdk.bridge.Invocation, _: []u8) anyerror![]const u8 {
     return "\"pong\"";
@@ -22,13 +23,21 @@ pub fn main(init: std.process.Init) !void {
     try runner.runWithOptions(.{
         .name = "cef-check",
         .context = &context,
-        .source = sdk.WebViewSource.url(origin ++ "/"),
+        .source = if (init.environ_map.get("CEF_CHECK_FILE") != null)
+            sdk.WebViewSource.assets(.{ .root_path = "assets", .entry = "index.html" })
+        else
+            sdk.WebViewSource.url(origin ++ "/"),
         .event_fn = event,
     }, .{
         .app_name = "cef-check",
         .bundle_id = "dev.native-sdk.cef-check",
         .window_title = "Chromium page checks",
-        .security = .{ .navigation = .{ .allowed_origins = &origins } },
+        .security = .{ .permissions = &permissions, .navigation = .{ .allowed_origins = &origins } },
+        .builtin_bridge = .{ .enabled = true, .commands = &.{.{
+            .name = "native-sdk.webview.create",
+            .permissions = &permissions,
+            .origins = &origins,
+        }} },
         .bridge = .{
             .policy = .{ .enabled = true, .commands = &.{.{ .name = "native.ping", .origins = &origins }} },
             .registry = .{ .handlers = &handlers },

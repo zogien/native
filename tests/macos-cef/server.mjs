@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 
 const page = readFileSync(new URL('index.html', import.meta.url));
 const reloadCheck = process.argv.includes('--reload-check');
+const slowDownload = process.argv.includes('--slow-download');
 let loads = 0;
 createServer((req, res) => {
   switch (req.url) {
@@ -30,6 +31,9 @@ createServer((req, res) => {
       }
       res.writeHead(200, {'Content-Type': 'text/html'});
       return res.end(page);
+    case '/child':
+      res.writeHead(200, {'Content-Type': 'text/html'});
+      return res.end('<p>Same-origin child loaded</p>');
     case '/frame':
       res.writeHead(200, {'Content-Type': 'text/html'});
       return res.end(`<script>
@@ -40,6 +44,12 @@ createServer((req, res) => {
       </script>`);
     case '/report':
       res.writeHead(200, {'Content-Type': 'text/csv'});
+      if (slowDownload) {
+        res.write('kind\n');
+        const timer = setTimeout(() => res.end('link'), 30000);
+        res.once('close', () => clearTimeout(timer));
+        return;
+      }
       return res.end('kind\nlink');
     case '/attachment':
       res.writeHead(200, {'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="cef-report.csv"'});

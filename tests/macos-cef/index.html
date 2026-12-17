@@ -112,6 +112,25 @@
     location.reload();
   }, 'u');
   check('Print', () => window.print());
+  let lastPermission = 'none';
+  check('Permission', async () => {
+    lastPermission = await Notification.requestPermission();
+    return lastPermission;
+  }, 'n');
+  check('Status', () => alert(`${location.protocol} request=${lastPermission} current=${Notification.permission}`), 's');
+  check('Reload during prompt', () => {
+    setTimeout(() => location.reload(), 2000);
+    return Notification.requestPermission();
+  }, 'r');
+  if (location.protocol === 'http:') {
+    check('Same-origin child', () => window.zero.webviews.create({
+      label: 'child', url: location.origin + '/child', frame: { x: 25, y: 420, width: 230, height: 70 }
+    }), 'w');
+  }
+  check('Download both', () => {
+    document.querySelector(location.protocol === 'file:' ? 'a[href^="data:"]' : 'a[href="/report"]').click();
+    document.querySelector('#blob').click();
+  }, 't');
   addEventListener('afterprint', () => report('print', 'afterprint'));
   document.querySelector('#blob').href = URL.createObjectURL(new Blob(['kind\nblob'], {type:'text/csv'}));
   for (const input of document.querySelectorAll('input')) {

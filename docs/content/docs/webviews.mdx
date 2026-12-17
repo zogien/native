@@ -183,7 +183,7 @@ The table compares the three system WebViews and Chromium on macOS.
       <td>WebView2's own prompt.</td>
       <td>A prompt the SDK shows on the page's window, in English or Chinese by the user's language. It names the site for an <code>http</code> or <code>https</code> page, and the app for the app's own pages.</td>
       <td>WebKit prompts for camera and microphone access.</td>
-      <td>The SDK asks on the main window in English or Chinese, naming the site or the app. Only its main WebView can receive grants, and the requesting origin must match the page and its navigation policy.</td>
+      <td>The SDK handles new permission prompts only for the main window’s main WebView. It names the site or app in English or Chinese. The requesting origin must match the page and its navigation policy. Other views can reuse a grant Chromium has already stored for the same origin.</td>
     </tr>
     <tr>
       <td><code>"allow"</code> and <code>"deny"</code></td>
@@ -197,18 +197,28 @@ The table compares the three system WebViews and Chromium on macOS.
       <td>WebView2's default, usually a prompt.</td>
       <td>WebKitGTK's default, which denies (pointer lock is allowed).</td>
       <td>WebKit denies geolocation and notifications and controls clipboard reads. These three manifest permissions have no effect. On a loopback page, <code>navigator.clipboard.readText()</code> without a user gesture rejects with <code>NotAllowedError</code>. When called from a click, WebKit can show a Paste menu. Dismissing it rejects the read.</td>
-      <td>Other requests, including screen capture, are denied.</td>
+      <td>Multiple downloads follow <code>downloads</code>. Other requests, including screen capture, are denied.</td>
     </tr>
   </tbody>
 </table>
+
+On macOS Chromium, the main WebView resets the site's stored permission
+decisions when it loads a document, so the current manifest applies even
+after a restart. This includes bundled `file:` pages. Loading a child WebView
+or another window does not reset the main page's grants. Navigating away or
+closing a view dismisses unanswered prompts without recording a denial.
 
 On macOS Chromium, a location permission grant does not guarantee a
 position. In tests with CEF 144, the location provider returned no fix.
 For `getCurrentPosition()` without a timeout the SDK supplies a 10-second
 timeout, so the error callback can handle an unavailable provider. An explicit
-timeout takes precedence. Notification permission resolves to `granted` or
-`denied`. A granted notification can fire `show` even when macOS displays no
-banner. Use the SDK's native notification API if you need system delivery.
+timeout takes precedence.
+
+On bundled `file:` pages in CEF 144, check the result of
+`Notification.requestPermission()`. It can resolve to `granted` or `denied`
+while `Notification.permission` still reads `default`. A granted notification
+can fire `show` even when macOS displays no banner. Use the SDK's native
+notification API if you need system delivery.
 
 On macOS, capture also requires camera or microphone usage descriptions in the
 app’s Info.plist and system permission for the device. See [Packaging](/docs/packaging).
@@ -223,6 +233,11 @@ before it had a destination (the save dialog was cancelled, or `downloads` is
 `"deny"`) reports only `cancelled`, with an empty `path`. Closing a WebView or
 its window cancels its downloads, open save dialogs included. On Windows, a
 download whose WebView2 browser process exits reports `failed`.
+
+On macOS Chromium, if one click starts multiple downloads, the SDK applies
+`downloads` to each item Chromium delivers. Transfers continue in the browser
+process if the renderer crashes. Choosing a path another download is using
+reports `started` followed by `failed` with that path.
 
 WKWebView has one gap. If the WebView or its window closes after the user answers
 the save dialog but before the host has taken that answer (one turn of the main
@@ -246,14 +261,17 @@ is reported without its payload.
 
 All three system WebViews and macOS Chromium support `alert()`, `confirm()`,
 `prompt()`, file inputs and `window.print()`. Windows and Linux use their
-web engine’s built-in dialogs. On macOS, Chromium uses its built-in dialogs
+web engine’s built-in dialogs.
+
+On macOS, Chromium uses its built-in dialogs
 and system print panel. Its file picker supports one or multiple files,
 `webkitdirectory`, `accept` filters and cancellation. Chromium can prompt
-before leaving a page after a user interaction. WKWebView uses SDK dialogs
-for main and child WebViews.
+before leaving a page after a user interaction. Chromium's `window.print()`
+blocks until the print panel closes and also works inside an iframe.
 
-In WKWebView, the file picker ignores the input’s `accept` attribute.
-`window.print()` returns immediately, while the print panel is open. Calling
+WKWebView uses SDK dialogs for main and child WebViews. Its file picker
+ignores the input’s `accept` attribute. In WKWebView, `window.print()`
+returns immediately, while the print panel is open. Calling
 `print()` inside an iframe has no effect.
 
 ## JavaScript API
