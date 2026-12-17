@@ -4690,6 +4690,20 @@ pub fn build(b: *std.Build) void {
     gpu_components_smoke_step.dependOn(&gpu_components_smoke_run.step);
 
     const webview_cef_smoke_step = b.step("test-webview-cef-smoke", "Run macOS Chromium WebView automation smoke test");
+    if (b.graph.host.result.os.tag == .macos) {
+        const policies = b.addSystemCommand(&.{ "xcrun", "clang++", "-std=c++17", "-fobjc-arc", "-framework", "Foundation", "-I", cef_dir });
+        policies.addFileArg(b.path("src/platform/macos/cef_webview_policies_test.mm"));
+        policies.addArg("-o");
+        const policy_test = policies.addOutputFileArg("cef-webview-policies-test");
+        policies.addFileInput(b.path("src/platform/macos/cef_webview_policies.h"));
+        const check = b.addSystemCommand(&.{"env"});
+        check.addFileArg(policy_test);
+        const limits = b.addSystemCommand(&.{ "node", "tests/macos-cef/limits.mjs" });
+        for ([_]*std.Build.Step{ webview_cef_link_step, webview_cef_smoke_step }) |step| {
+            step.dependOn(&check.step);
+            step.dependOn(&limits.step);
+        }
+    }
     const webview_cef_smoke_build = b.addSystemCommand(&.{ "zig", "build", "install", "prepare-cef-runtime", "-Dplatform=macos", "-Dweb-engine=chromium", b.fmt("-Dcef-dir={s}", .{exampleCefDir(b, cef_dir)}), "-Dautomation=true", "-Djs-bridge=true" });
     webview_cef_smoke_build.setCwd(b.path("examples/webview"));
     const webview_cef_smoke_run = b.addSystemCommand(&.{

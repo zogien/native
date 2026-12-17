@@ -1,0 +1,33 @@
+#import "cef_webview_policies.h"
+#include <cassert>
+
+int main() {
+    @autoreleasepool {
+        using namespace NativeSdkCefPolicy;
+        Permissions p{};
+        const uint32_t camera = CEF_PERMISSION_TYPE_CAMERA_STREAM;
+        const uint32_t mic = CEF_PERMISSION_TYPE_MIC_STREAM;
+        for (int a : {Ask, Allow, Deny}) {
+            for (int b : {Ask, Allow, Deny}) {
+                p = {a, b, a, b, a};
+                assert(p.answer(camera) == a);
+                assert(p.answer(mic) == b);
+                assert(p.answer(camera | mic) == ((a == Deny || b == Deny) ? Deny :
+                                                  (a == Allow && b == Allow) ? Allow : Ask));
+                assert(p.answer(CEF_PERMISSION_TYPE_GEOLOCATION) == a);
+                assert(p.answer(CEF_PERMISSION_TYPE_NOTIFICATIONS) == b);
+                assert(p.answer(CEF_PERMISSION_TYPE_CLIPBOARD) == a);
+                assert(p.answer(camera | CEF_PERMISSION_TYPE_POINTER_LOCK) == Deny);
+                assert(p.answer(0) == Deny);
+            }
+        }
+        assert(mediaTypes(CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE | CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE) == (mic | camera));
+        assert(mediaTypes(CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE | CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE) == 0);
+        assert([fileName(@"../unsafe.csv") isEqual:@"unsafe.csv"]);
+        assert([fileName(@"..") isEqual:@"download"]);
+        assert([numberedName(@"report.csv", 1) isEqual:@"report (1).csv"]);
+        assert([numberedName(@".hidden", 2) isEqual:@".hidden (2)"]);
+        assert([reportedURL(@"data:text/plain,secret") isEqual:@"data:text/plain"]);
+        assert([reportedURL(@"https://example.com/a,b") isEqual:@"https://example.com/a,b"]);
+    }
+}
