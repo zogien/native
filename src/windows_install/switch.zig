@@ -112,9 +112,13 @@ fn recoverWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outcome 
     if (!exists(root, io, current)) {
         if (exists(root, io, staged ++ "/" ++ staged_marker)) return moveStaged(root, io, rename);
         try rename(root, io, previous, current);
-    } else if (exists(root, io, previous) and !exists(root, io, staged)) {
-        // The crash came after app.next reached app, before cleanup.
-        try finishSwitch(root, io);
+    } else if (exists(root, io, previous)) {
+        // Both installed versions are in place. Any parked backup is
+        // obsolete, even if the new app has already staged another release.
+        finishSwitch(root, io) catch |err| {
+            if (exists(root, io, staged ++ "/" ++ staged_marker)) return .busy;
+            return err;
+        };
         return .nothing_staged;
     }
     try restoreBackup(root, io, rename);
@@ -401,6 +405,30 @@ test "a blocked recovery without app.next preserves both backups until retry" {
     try recover(tmp.dir, io);
     try expectVersion(tmp.dir, current, "1.0.0");
     try expectVersion(tmp.dir, previous, "0.9.0");
+    try std.testing.expect(!exists(tmp.dir, io, parked));
+    try std.testing.expect(!exists(tmp.dir, io, journal));
+}
+
+test "a newer staged release can switch after earlier backup cleanup was deferred" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try prepareSwitch(tmp.dir);
+
+    // Model a successful switch whose parked backup could not be deleted.
+    try tmp.dir.writeFile(io, .{ .sub_path = journal, .data = "switching\n" });
+    try renameDirectory(tmp.dir, io, previous, parked);
+    try renameDirectory(tmp.dir, io, current, previous);
+    try renameDirectory(tmp.dir, io, staged, current);
+    try tmp.dir.deleteFile(io, current ++ "/" ++ staged_marker);
+
+    // The running 1.1.0 app is allowed to stage another release.
+    try writeVersion(tmp.dir, io, staged, "1.2.0");
+    try markStaged(tmp.dir, io);
+    try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, io));
+    try expectVersion(tmp.dir, current, "1.2.0");
+    try expectVersion(tmp.dir, previous, "1.1.0");
+    try std.testing.expect(!exists(tmp.dir, io, staged));
     try std.testing.expect(!exists(tmp.dir, io, parked));
     try std.testing.expect(!exists(tmp.dir, io, journal));
 }
