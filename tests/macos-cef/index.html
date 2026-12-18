@@ -1,0 +1,155 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Chromium page checks</title>
+<style>
+  body { font: 14px system-ui; max-width: 900px; margin: 20px auto; padding: 0 16px }
+  button, a, label { display: inline-block; padding: 6px; margin: 2px }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #eee; padding: 12px }
+  input[type=file] { width: 180px }
+</style>
+<h2>Chromium page checks</h2>
+<p>Click once per check. Reports stay on this page. No media, location, file contents or clipboard text are logged.</p>
+<section id="checks"></section>
+<p>
+  <a download="cef-report.csv" href="/report">CSV</a>
+  <a download="cef-report.csv" id="blob">Blob</a>
+  <a download="cef-report.csv" href="data:text/csv,kind%0Adata">Data</a>
+  <a href="/attachment">Attachment</a>
+  <a href="/unknown.bin">Unknown response</a>
+</p>
+<label>Single <input type="file"></label>
+<label>Multiple <input type="file" multiple></label>
+<label>Folder <input type="file" webkitdirectory></label>
+<label>PNG <input type="file" accept=".png,image/png"></label>
+<pre id="log"></pre>
+<script>
+  function report(name, value) {
+    document.querySelector('#log').prepend(`${name}  ${JSON.stringify(value)}\n`);
+  }
+  function check(name, run, shortcut) {
+    const button = document.createElement('button');
+    button.textContent = name;
+    if (shortcut) button.dataset.key = shortcut;
+    button.onclick = async () => {
+      report(name, 'started');
+      const timer = setTimeout(() => report(name, 'still pending after 15 s'), 15000);
+      try { report(name, await run() ?? 'returned'); }
+      catch (error) { report(name, error.name || error.code || String(error)); }
+      finally { clearTimeout(timer); }
+    };
+    document.querySelector('#checks').append(button);
+  }
+  async function capture(video, audio) {
+    const started = performance.now();
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({video, audio});
+    } finally {
+      report('getUserMedia', {video, audio, elapsedMs: Math.round(performance.now() - started)});
+    }
+    let context;
+    try {
+      const result = {};
+      if (audio) {
+        context = new AudioContext();
+        const meter = context.createAnalyser();
+        context.createMediaStreamSource(stream).connect(meter);
+        const samples = new Float32Array(meter.fftSize);
+        result.signal = false;
+        for (let i = 0; i < 15 && !result.signal; i++) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          meter.getFloatTimeDomainData(samples);
+          result.signal = samples.some(x => x !== 0);
+        }
+      }
+      if (video) {
+        const player = document.createElement('video');
+        player.muted = true;
+        player.srcObject = stream;
+        await Promise.race([player.play(), new Promise(resolve => setTimeout(resolve, 4000))]);
+        result.frame = [player.videoWidth, player.videoHeight];
+      }
+      return result;
+    } finally {
+      stream.getTracks().forEach(track => track.stop());
+      context?.close();
+    }
+  }
+  check('Camera', () => capture(true, false), 'c');
+  check('Microphone', () => capture(false, true), 'm');
+  check('Both', () => capture(true, true), 'v');
+  check('Location', () => new Promise((resolve, reject) =>
+    navigator.geolocation.getCurrentPosition(() => resolve('position received'), reject)), 'l');
+  check('Notification', async () => {
+    const answer = await Notification.requestPermission();
+    if (answer === 'granted') {
+      const note = new Notification('Chromium page check');
+      for (const event of ['show', 'error', 'click', 'close']) note.addEventListener(event, () => report('notification', event));
+    }
+    return answer;
+  });
+  check('Foreign frame', () => new Promise(resolve => {
+    const frame = document.createElement('iframe');
+    frame.allow = 'camera; microphone; geolocation; clipboard-read';
+    frame.hidden = true;
+    frame.src = 'http://localhost:5173/frame';
+    function receive(event) {
+      if (event.source !== frame.contentWindow || event.origin !== 'http://localhost:5173') return;
+      window.removeEventListener('message', receive);
+      resolve(event.data);
+      frame.remove();
+    }
+    window.addEventListener('message', receive);
+    document.body.appendChild(frame);
+  }));
+  check('Clipboard', async () => { await navigator.clipboard.readText(); return 'read'; });
+  check('Ping', () => window.zero.invoke('native.ping', {}));
+  check('Alert', () => alert('Page alert'));
+  check('Confirm', () => confirm('Confirm?'));
+  check('Prompt', () => JSON.stringify(prompt('Enter text', 'default')));
+  check('Before unload', () => {
+    window.onbeforeunload = event => { event.preventDefault(); event.returnValue = true; };
+    location.reload();
+  }, 'u');
+  check('Print', () => window.print());
+  let lastPermission = 'none';
+  check('Permission', async () => {
+    lastPermission = await Notification.requestPermission();
+    return lastPermission;
+  }, 'n');
+  check('Status', () => alert(`${location.protocol} request=${lastPermission} current=${Notification.permission}`), 's');
+  check('Reload during prompt', () => {
+    setTimeout(() => location.reload(), 2000);
+    return Notification.requestPermission();
+  }, 'r');
+  if (location.protocol === 'http:') {
+    check('Same-origin child', () => window.zero.webviews.create({
+      label: 'child', url: location.origin + '/child', frame: { x: 25, y: 420, width: 230, height: 70 }
+    }), 'w');
+  }
+  check('Download both', () => {
+    document.querySelector(location.protocol === 'file:' ? 'a[href^="data:"]' : 'a[href="/report"]').click();
+    document.querySelector('#blob').click();
+  }, 't');
+  addEventListener('afterprint', () => report('print', 'afterprint'));
+  document.querySelector('#blob').href = URL.createObjectURL(new Blob(['kind\nblob'], {type:'text/csv'}));
+  for (const input of document.querySelectorAll('input')) {
+    const label = input.parentElement.textContent.trim();
+    input.oncancel = () => report(label, 'cancel');
+    input.onchange = () => report(label, Array.from(input.files, f => f.webkitRelativePath || f.name));
+  }
+  window.zero?.on('download', event => report('download', event));
+  // Keep trusted user activation for file choosers and beforeunload even
+  // when running the probe from the keyboard.
+  addEventListener('keydown', event => {
+    if (event.metaKey || event.altKey || event.ctrlKey || event.repeat) return;
+    const index = '1234'.indexOf(event.key);
+    if (index >= 0) document.querySelectorAll('input')[index].click();
+    const link = 'abdef'.indexOf(event.key);
+    if (link >= 0) document.querySelectorAll('a')[link].click();
+    for (const button of document.querySelectorAll('button[data-key]')) {
+      if (button.dataset.key === event.key) button.click();
+    }
+  });
+  report('origin', location.origin);
+</script>

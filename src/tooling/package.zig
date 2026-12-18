@@ -721,6 +721,13 @@ pub fn createMacosApp(allocator: std.mem.Allocator, io: std.Io, options: Package
     }
     try packageUpdateHelper(allocator, io, package_dir, options);
     try copyPackageFiles(allocator, io, package_dir, options, target);
+    // Chromium checks the running bundle against a reserialized XML1
+    // Info.plist. Seal those exact bytes, including any actool additions.
+    if (@import("builtin").os.tag == .macos and
+        !runArchiveCommand(io, &.{ "/usr/bin/plutil", "-convert", "xml1", "Contents/Info.plist" }, options.output_path))
+    {
+        return error.InvalidPlist;
+    }
     const signing_verified = try runSigning(allocator, io, package_dir, options);
 
     return .{
@@ -1154,8 +1161,6 @@ fn appRelativeAssetSubpath(assets_dir: []const u8) ?[]const u8 {
 
 const macos_catalog_icon = "AppIcon";
 
-const macos_catalog_key = "  <key>CFBundleIconName</key>\n  <string>" ++ macos_catalog_icon ++ "</string>\n";
-
 /// A package may reuse an existing .app. Identify the packager's catalog
 /// before replacing Info.plist, so an unrelated Assets.car survives and
 /// the current asset tree can still supply its own catalog afterward.
@@ -1173,12 +1178,12 @@ fn removePreviousComposerCatalog(allocator: std.mem.Allocator, io: std.Io, dir: 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const previous = xml_plist.parse(arena.allocator(), previous_plist) catch return;
-    if (previous.keys.contains("CFBundleIconName") and std.mem.indexOf(u8, previous_plist, macos_catalog_key) != null) {
-        dir.deleteFile(io, catalog) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
-    }
+    const icon = previous.getString("CFBundleIconName") orelse return;
+    if (!std.mem.eql(u8, icon, macos_catalog_icon)) return;
+    dir.deleteFile(io, catalog) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
 }
 
 const managed_plist_fields = std.StaticStringMap([]const u8).initComptime(.{
@@ -1241,7 +1246,10 @@ fn packagedMacosInfoPlist(allocator: std.mem.Allocator, io: std.Io, options: Pac
 fn macosInfoPlist(allocator: std.mem.Allocator, metadata: manifest_tool.Metadata, executable_name: []const u8, macos_minimum_version: []const u8, custom: xml_plist.Dictionary) ![]const u8 {
     const plan = resolveIconPlan(metadata);
     const icon_name = if (plan.prebuilt_icns) |path| std.fs.path.basename(path) else "AppIcon.icns";
-    const catalog_key = if (plan.composer != null) macos_catalog_key else "";
+    const catalog_key = if (plan.composer != null)
+        "  <key>CFBundleIconName</key>\n  <string>" ++ macos_catalog_icon ++ "</string>\n"
+    else
+        "";
     const bundle_id = try xmlEscapeAlloc(allocator, metadata.id);
     defer allocator.free(bundle_id);
     const display_name = try xmlEscapeAlloc(allocator, metadata.displayName());
@@ -4116,8 +4124,50 @@ test "Composer plan keeps the first icon of each kind and declares both macOS ic
 
     const plist = try macosInfoPlist(std.testing.allocator, metadata, metadata.name, manifest_tool.macos_version.sdk_floor, .{});
     defer std.testing.allocator.free(plist);
-    try std.testing.expect(std.mem.indexOf(u8, plist, "<key>CFBundleIconName</key>\n  <string>AppIcon</string>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plist, "<key>CFBundleIconFile</key>\n  <string>old.icns</string>") != null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try xml_plist.parse(arena.allocator(), plist);
+    try std.testing.expectEqualStrings("AppIcon", parsed.getString("CFBundleIconName").?);
+    try std.testing.expectEqualStrings("old.icns", parsed.getString("CFBundleIconFile").?);
+}
+
+test "Composer cleanup recognizes the root AppIcon string before and after XML1 normalization" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "Contents/Resources");
+    const catalog = "Contents/Resources/Assets.car";
+    for ([_][]const u8{
+        "  <key>CFBundleIconName</key>\n  <string>AppIcon</string>\n",
+        "\t<key>CFBundleIconName</key>\n\t<string>AppIcon</string>\n",
+        "<key>CFBundleIconName</key><!-- icon --><string>App&#73;con</string>",
+    }) |entry| {
+        const plist = try std.fmt.allocPrint(std.testing.allocator, "<plist><dict>\n{s}</dict></plist>", .{entry});
+        defer std.testing.allocator.free(plist);
+        try tmp.dir.writeFile(io, .{ .sub_path = "Contents/Info.plist", .data = plist });
+        try tmp.dir.writeFile(io, .{ .sub_path = catalog, .data = "generated" });
+        try removePreviousComposerCatalog(std.testing.allocator, io, tmp.dir);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, catalog, .{}));
+    }
+}
+
+test "Composer cleanup preserves a user catalog even when a nested icon matches" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "Contents/Resources");
+    const catalog = "Contents/Resources/Assets.car";
+    try tmp.dir.writeFile(io, .{ .sub_path = catalog, .data = "user" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Contents/Info.plist", .data =
+        \\<plist><dict>
+        \\<key>CFBundleIconName</key><string>UserBadge</string>
+        \\<key>Nested</key><dict>
+        \\  <key>CFBundleIconName</key>
+        \\  <string>AppIcon</string>
+        \\</dict></dict></plist>
+    });
+    try removePreviousComposerCatalog(std.testing.allocator, io, tmp.dir);
+    try tmp.dir.access(io, catalog, .{});
 }
 
 test "Composer packaging requires macOS before trying actool" {
@@ -5995,6 +6045,35 @@ test "Info.plist passes plutil with every accepted scalar overlay" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "macOS package writes the merged outer Info.plist in canonical XML1" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "assets");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "overlay.plist",
+        .data = "<plist><dict><key>Probe</key>  <string>merged</string></dict></plist>",
+    });
+    _ = try createPackage(a, io, .{
+        .target = .macos,
+        .metadata = .{ .id = "dev.example.test", .name = "test", .version = "1.0.0", .macos_info_plist = "overlay.plist" },
+        .project_dir = root,
+        .assets_dir = try std.fs.path.join(a, &.{ root, "assets" }),
+        .output_path = try std.fs.path.join(a, &.{ root, "Test.app" }),
+        .no_sign = true,
+    });
+    const path = "Test.app/Contents/Info.plist";
+    const packaged = try tmp.dir.readFileAlloc(io, path, a, .unlimited);
+    try std.testing.expect(std.mem.indexOf(u8, packaged, "<string>merged</string>") != null);
+    try std.testing.expect(runArchiveCommandQuiet(io, &.{ "/usr/bin/plutil", "-convert", "xml1", path }, root));
+    try std.testing.expectEqualStrings(try tmp.dir.readFileAlloc(io, path, a, .unlimited), packaged);
 }
 
 test "macOS packaging rejects a newline after an overlay integer before signing or staging" {

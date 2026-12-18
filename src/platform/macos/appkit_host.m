@@ -1,6 +1,7 @@
 #import "appkit_host.h"
 #import "window_controls.h"
 #import "alert_buttons.h"
+#import "sheet_parent.h"
 #import "open_path.h"
 #include "web_engine_version.h"
 #import "update/controller.h"
@@ -1408,22 +1409,6 @@ API_AVAILABLE(macos(11.3))
 
 static void NativeSdkCancelDialogsForWindow(NativeSdkAppKitHost *host, uint64_t windowId);
 static void NativeSdkCancelAllDialogs(NativeSdkAppKitHost *host);
-
-/* [NSApp stop:] and stopModal take effect only after the loop handles its
- * next event; post an empty one so a stop requested from a timer or block
- * ends the loop now. */
-static void NativeSdkPostEmptyEvent(void) {
-    NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                        location:NSZeroPoint
-                                   modifierFlags:0
-                                       timestamp:0
-                                    windowNumber:0
-                                         context:nil
-                                         subtype:0
-                                           data1:0
-                                           data2:0];
-    [NSApp postEvent:event atStart:NO];
-}
 
 // Recursively re-emit the gpu-surface resize event for every metal
 // surface under `view` (the tall-titlebar chrome re-query path).
@@ -13658,12 +13643,16 @@ void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const c
     }
 }
 
-void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone) {
+void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone, int geolocation, int notifications, int clipboard_read) {
     if (!host) return;
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
     object.downloadPolicy = downloads;
     object.cameraPolicy = camera;
     object.microphonePolicy = microphone;
+    // WebKit controls the remaining permission kinds.
+    (void)geolocation;
+    (void)notifications;
+    (void)clipboard_read;
 }
 
 void native_sdk_appkit_set_webview_features(native_sdk_appkit_host_t *host, int zoom, int swipe_navigation) {
@@ -14610,15 +14599,6 @@ static void NativeSdkFinishDialog(NativeSdkAppKitHost *host, NativeSdkDialog *di
     if (host.didShutdown) return;
     [host.finishedDialogs addObject:dialog];
     [host wakeFromAnyThread];
-}
-
-static NSWindow *NativeSdkSheetParent(NSWindow *window) {
-    return window.isVisible && !window.isMiniaturized && !window.attachedSheet ? window : nil;
-}
-
-static void NativeSdkNextModalTurn(void (^block)(void)) {
-    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, block);
-    CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
 static void NativeSdkPresentDialog(NativeSdkAppKitHost *host, NativeSdkDialog *dialog, NSWindow *parent,

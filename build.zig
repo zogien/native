@@ -1217,6 +1217,7 @@ pub fn build(b: *std.Build) void {
             probe_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
             probe_run.addFileInput(b.path("src/platform/macos/window_controls.h"));
             probe_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
+            probe_run.addFileInput(b.path("src/platform/macos/sheet_parent.h"));
             probe_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
             probe_run.addFileInput(b.path("src/platform/external_url_policy.h"));
             probe_run.addFileInput(b.path("src/platform/asset_range.h"));
@@ -1249,6 +1250,7 @@ pub fn build(b: *std.Build) void {
         placement_run.addFileInput(b.path("src/platform/macos/appkit_host.h"));
         placement_run.addFileInput(b.path("src/platform/macos/window_controls.h"));
         placement_run.addFileInput(b.path("src/platform/macos/alert_buttons.h"));
+        placement_run.addFileInput(b.path("src/platform/macos/sheet_parent.h"));
         placement_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
         placement_run.addFileInput(b.path("src/platform/macos/open_path.h"));
         placement_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
@@ -4690,6 +4692,20 @@ pub fn build(b: *std.Build) void {
     gpu_components_smoke_step.dependOn(&gpu_components_smoke_run.step);
 
     const webview_cef_smoke_step = b.step("test-webview-cef-smoke", "Run macOS Chromium WebView automation smoke test");
+    if (b.graph.host.result.os.tag == .macos) {
+        const policies = b.addSystemCommand(&.{ "xcrun", "clang++", "-std=c++17", "-fobjc-arc", "-framework", "Foundation", "-I", cef_dir });
+        policies.addFileArg(b.path("src/platform/macos/cef_webview_policies_test.mm"));
+        policies.addArg("-o");
+        const policy_test = policies.addOutputFileArg("cef-webview-policies-test");
+        policies.addFileInput(b.path("src/platform/macos/cef_webview_policies.h"));
+        const check = b.addSystemCommand(&.{"env"});
+        check.addFileArg(policy_test);
+        const limits = b.addSystemCommand(&.{ "node", "tests/macos-cef/limits.mjs" });
+        for ([_]*std.Build.Step{ webview_cef_link_step, webview_cef_smoke_step }) |step| {
+            step.dependOn(&check.step);
+            step.dependOn(&limits.step);
+        }
+    }
     const webview_cef_smoke_build = b.addSystemCommand(&.{ "zig", "build", "install", "prepare-cef-runtime", "-Dplatform=macos", "-Dweb-engine=chromium", b.fmt("-Dcef-dir={s}", .{exampleCefDir(b, cef_dir)}), "-Dautomation=true", "-Djs-bridge=true" });
     webview_cef_smoke_build.setCwd(b.path("examples/webview"));
     const webview_cef_smoke_run = b.addSystemCommand(&.{
@@ -4857,6 +4873,8 @@ pub fn build(b: *std.Build) void {
         \\  echo "codesign unavailable on this host; skipping signed-package verification"
         \\  exit 0
         \\fi
+        \\plist="$app/Contents/Info.plist"
+        \\/usr/bin/plutil -convert xml1 -o - "$plist" | cmp - "$plist"
         \\codesign --verify --strict --deep "$app"
         \\"$app/Contents/MacOS/native-sdk" version >/dev/null
         \\grep -q "ad-hoc signed" "$app/Contents/Resources/signing-plan.txt"

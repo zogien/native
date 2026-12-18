@@ -1,7 +1,11 @@
 #import "appkit_host.h"
+#import "cef_webview_policies.h"
+#import <AVFoundation/AVFoundation.h>
+#include <sys/stat.h>
 #import "window_controls.h"
 #import "update/controller.h"
 #import "alert_buttons.h"
+#import "sheet_parent.h"
 #import "open_path.h"
 #include "web_engine_version.h"
 #import "open_urls.h"
@@ -55,6 +59,83 @@
 
 @interface NativeSdkChromiumApplication : NSApplication <CefAppProtocol>
 @property(nonatomic, assign) BOOL handlingSendEvent;
+@end
+
+// These objects own only continuations, never a CefDownloadItem or a frame.
+// Closing a view can race a sheet completion or the system's privacy prompt.
+@interface NativeSdkCefPermission : NSObject
+@property(nonatomic, strong) NSAlert *alert;
+@property(nonatomic, weak) NSWindow *sheetParent;
+@property(nonatomic, strong) NSNumber *promptId;
+@property(nonatomic, copy) void (^reply)(cef_permission_request_result_t);
+- (void)finish:(cef_permission_request_result_t)result;
+- (void)authorizeDevices:(uint32_t)types;
+@end
+
+@implementation NativeSdkCefPermission
+- (void)finish:(cef_permission_request_result_t)result {
+    void (^reply)(cef_permission_request_result_t) = self.reply;
+    self.reply = nil;
+    NSWindow *sheet = self.alert.window;
+    self.alert = nil;
+    if (sheet && self.sheetParent) {
+        [self.sheetParent endSheet:sheet returnCode:NSModalResponseCancel];
+    } else if (sheet && NSApp.modalWindow == sheet) {
+        [NSApp stopModalWithCode:NSModalResponseCancel];
+        NativeSdkPostEmptyEvent();
+    }
+    self.sheetParent = nil;
+    if (reply) reply(result);
+}
+
+- (void)authorizeDevices:(uint32_t)types {
+    if (!self.reply) return;
+    for (uint32_t bit : {CEF_PERMISSION_TYPE_CAMERA_STREAM, CEF_PERMISSION_TYPE_MIC_STREAM}) {
+        if (!(types & bit)) continue;
+        AVMediaType device = bit == CEF_PERMISSION_TYPE_CAMERA_STREAM ? AVMediaTypeVideo : AVMediaTypeAudio;
+        NSString *key = bit == CEF_PERMISSION_TYPE_CAMERA_STREAM ? @"NSCameraUsageDescription" : @"NSMicrophoneUsageDescription";
+        if (![[NSBundle.mainBundle objectForInfoDictionaryKey:key] length]) {
+            [self finish:CEF_PERMISSION_RESULT_DENY];
+            return;
+        }
+        AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:device];
+        if (status == AVAuthorizationStatusAuthorized) continue;
+        if (status != AVAuthorizationStatusNotDetermined) {
+            [self finish:CEF_PERMISSION_RESULT_DENY];
+            return;
+        }
+        [AVCaptureDevice requestAccessForMediaType:device completionHandler:^(BOOL granted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (granted) [self authorizeDevices:types & ~bit];
+                else [self finish:CEF_PERMISSION_RESULT_DENY];
+            });
+        }];
+        return;
+    }
+    [self finish:CEF_PERMISSION_RESULT_ACCEPT];
+}
+@end
+
+// Wire order of WebViewDownloadState.
+typedef NS_ENUM(int, NativeSdkCefDownloadState) {
+    DownloadStarted, DownloadCompleted, DownloadFailed, DownloadCancelled
+};
+
+@interface NativeSdkCefDownload : NSObject
+@property(nonatomic, weak) NativeSdkChromiumHost *host;
+@property(nonatomic) uint32_t identifier;
+@property(nonatomic) int browserId;
+@property(nonatomic) uint64_t windowId;
+@property(nonatomic, strong) NSString *label;
+@property(nonatomic, strong) NSString *url;
+@property(nonatomic, strong) NSURL *destination;
+@property(nonatomic, strong) NSSavePanel *panel;
+@property(nonatomic, weak) NSWindow *sheetParent;
+@property(nonatomic) CefRefPtr<CefBeforeDownloadCallback> choose;
+@property(nonatomic) CefRefPtr<CefDownloadItemCallback> transfer;
+@property(nonatomic) BOOL deliveringStarted;
+- (void)beginWithName:(NSString *)name;
+- (void)end:(NativeSdkCefDownloadState)state;
 @end
 
 namespace {
@@ -185,7 +266,7 @@ private:
     IMPLEMENT_REFCOUNTING(NativeSdkCefBridgeV8Handler);
 };
 
-class NativeSdkCefClient final : public CefClient, public CefLifeSpanHandler, public CefLoadHandler, public CefRequestHandler, public CefFocusHandler, public CefDragHandler {
+class NativeSdkCefClient final : public CefClient, public CefLifeSpanHandler, public CefLoadHandler, public CefRequestHandler, public CefFocusHandler, public CefDragHandler, public CefPermissionHandler, public CefDownloadHandler {
 public:
     explicit NativeSdkCefClient(NativeSdkChromiumHost *host, uint64_t window_id, bool window_drag_regions) : host_(host), window_id_(window_id), window_drag_regions_(window_drag_regions) {}
     NativeSdkCefClient(NativeSdkChromiumHost *host, uint64_t window_id, std::string webview_key, uint64_t webview_generation, bool bridge_enabled, bool window_drag_regions) : host_(host), window_id_(window_id), webview_key_(webview_key), webview_generation_(webview_generation), bridge_enabled_(bridge_enabled), window_drag_regions_(window_drag_regions) {}
@@ -206,6 +287,16 @@ public:
         return this;
     }
 
+    CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
+    CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+    bool OnRequestMediaAccessPermission(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&, uint32_t, CefRefPtr<CefMediaAccessCallback>) override;
+    bool OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t, const CefString&, uint32_t, CefRefPtr<CefPermissionPromptCallback>) override;
+    void OnDismissPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t, cef_permission_request_result_t) override;
+    void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, TransitionType) override;
+    bool CanDownload(CefRefPtr<CefBrowser>, const CefString&, const CefString&) override;
+    bool OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>, const CefString&, CefRefPtr<CefBeforeDownloadCallback>) override;
+    void OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>, CefRefPtr<CefDownloadItemCallback>) override;
+    void CancelPageRequests();
     CefRefPtr<CefDragHandler> GetDragHandler() override { return this; }
     void OnDraggableRegionsChanged(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, const std::vector<CefDraggableRegion>& regions) override;
     bool HandleWindowDragPress(CefRefPtr<CefBrowser> browser, NSEvent *event);
@@ -224,7 +315,12 @@ public:
     }
 
 private:
+    void RequestPermission(CefRefPtr<CefBrowser> browser, NSNumber *promptId, const CefString& origin, uint32_t types, void (^reply)(cef_permission_request_result_t));
+    void CancelPermissions();
+    NSMutableSet<NativeSdkCefPermission *> *prompts_ = [NSMutableSet set];
+    std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> pending_downloads_;
     NativeSdkChromiumHost *host_;
+    int browser_id_ = -1;
     uint64_t window_id_;
     std::string webview_key_;
     uint64_t webview_generation_ = 0;
@@ -233,6 +329,37 @@ private:
     std::vector<CefDraggableRegion> window_drag_regions_cache_;
     IMPLEMENT_REFCOUNTING(NativeSdkCefClient);
 };
+
+// Keep the script in the host source so edits invalidate cached Zig builds.
+// Reject manifest denials before Chromium probes CoreAudio. The browser
+// still checks every grant. Alloy can grant location without a working
+// provider, so give one-shot location queries a finite default timeout.
+static const char kNativeSdkCefPageLimits[] = R"PageLimits(
+(function(cameraDenied, microphoneDenied) {
+    const devices = navigator.mediaDevices;
+    if (devices && (cameraDenied || microphoneDenied)) {
+        const capture = devices.getUserMedia;
+        devices.getUserMedia = function(constraints) {
+            if (constraints && ((cameraDenied && constraints.video) || (microphoneDenied && constraints.audio))) {
+                return Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+            }
+            return capture.apply(this, arguments);
+        };
+    }
+    const location = navigator.geolocation;
+    if (location) {
+        const get = location.getCurrentPosition;
+        location.getCurrentPosition = function(success, error, options) {
+            if (options && options.timeout !== undefined) return get.apply(this, arguments);
+            return get.call(this, success, error, {
+                timeout: 10000,
+                maximumAge: options?.maximumAge,
+                enableHighAccuracy: options?.enableHighAccuracy
+            });
+        };
+    }
+})
+)PageLimits";
 
 class NativeSdkCefApp final : public CefApp, public CefBrowserProcessHandler, public CefRenderProcessHandler {
 public:
@@ -259,6 +386,8 @@ public:
     }
 
     void OnBeforeCommandLineProcessing(const CefString& process_type, CefRefPtr<CefCommandLine> command_line) override {
+        // This switch otherwise bypasses OnRequestMediaAccessPermission.
+        command_line->RemoveSwitch("enable-media-stream");
         command_line->AppendSwitchWithValue("password-store", "basic");
         command_line->AppendSwitch("use-mock-keychain");
         if (process_type.empty()) {
@@ -282,27 +411,27 @@ public:
 
     void OnBrowserCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDictionaryValue> extra_info) override {
         if (!browser) return;
-        bool bridge_enabled = false;
-        if (extra_info && extra_info->HasKey(kBridgeEnabledExtraInfo)) {
-            bridge_enabled = extra_info->GetBool(kBridgeEnabledExtraInfo);
-        }
-        bridge_enabled_by_browser_id_[browser->GetIdentifier()] = bridge_enabled;
-        window_drag_by_browser_id_[browser->GetIdentifier()] = extra_info && extra_info->GetBool("native-sdk-window-drag");
+        renderer_policies_.created(browser, {
+            extra_info && extra_info->GetBool(kBridgeEnabledExtraInfo),
+            extra_info && extra_info->GetBool("native-sdk-window-drag"),
+            extra_info && extra_info->HasKey("native-sdk-denied-media") ? extra_info->GetInt("native-sdk-denied-media") : 3,
+        });
     }
 
     void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override {
-        if (!browser) return;
-        bridge_enabled_by_browser_id_.erase(browser->GetIdentifier());
-        window_drag_by_browser_id_.erase(browser->GetIdentifier());
+        if (browser) renderer_policies_.destroyed(browser);
     }
 
     void OnContextCreated(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) override {
-        if (!frame || !frame->IsMain()) return;
-        if (browser && frame && frame->IsMain() && window_drag_by_browser_id_[browser->GetIdentifier()]) {
+        if (!browser || !frame) return;
+        const auto policy = frame->IsMain() ? renderer_policies_.lookup(browser) : NativeSdkCefPolicy::RendererPolicy{};
+        const int denied = policy.denied_media;
+        frame->ExecuteJavaScript(std::string(kNativeSdkCefPageLimits) + "(" + (denied & 1 ? "true" : "false") +
+                                 "," + (denied & 2 ? "true" : "false") + ");", frame->GetURL(), 0);
+        if (policy.window_drag) {
             frame->ExecuteJavaScript(std::string(NATIVE_SDK_WINDOW_DRAG_SOURCE) + "(true);", frame->GetURL(), 0);
         }
-        const auto found = browser ? bridge_enabled_by_browser_id_.find(browser->GetIdentifier()) : bridge_enabled_by_browser_id_.end();
-        if (found == bridge_enabled_by_browser_id_.end() || !found->second) return;
+        if (!policy.bridge) return;
         CefRefPtr<CefV8Value> bridge = CefV8Value::CreateObject(nullptr, nullptr);
         bridge->SetValue("postMessage", CefV8Value::CreateFunction("postMessage", new NativeSdkCefBridgeV8Handler()), V8_PROPERTY_ATTRIBUTE_READONLY);
         context->GetGlobal()->SetValue("nativeSdkCefBridge", bridge, V8_PROPERTY_ATTRIBUTE_READONLY);
@@ -311,13 +440,13 @@ public:
 
 private:
     NSString *const executable_path_;
-    std::map<int, bool> bridge_enabled_by_browser_id_;
-    std::map<int, bool> window_drag_by_browser_id_;
+    NativeSdkCefPolicy::RendererPolicies<CefRefPtr<CefBrowser>> renderer_policies_;
     IMPLEMENT_REFCOUNTING(NativeSdkCefApp);
 };
 
-static CefRefPtr<CefDictionaryValue> NativeSdkCefExtraInfo(bool bridge_enabled, bool window_drag_regions) {
+static CefRefPtr<CefDictionaryValue> NativeSdkCefExtraInfo(bool bridge_enabled, bool window_drag_regions, int denied_media) {
     CefRefPtr<CefDictionaryValue> extra_info = CefDictionaryValue::Create();
+    extra_info->SetInt("native-sdk-denied-media", denied_media);
     extra_info->SetBool(kBridgeEnabledExtraInfo, bridge_enabled);
     extra_info->SetBool("native-sdk-window-drag", window_drag_regions);
     return extra_info;
@@ -839,6 +968,9 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @property(nonatomic, assign) std::map<uint64_t, CefRefPtr<CefBrowser>> *browsers;
 @property(nonatomic, assign) std::map<std::string, CefRefPtr<NativeSdkCefClient>> *webviewCefClients;
 @property(nonatomic, assign) std::map<std::string, CefRefPtr<CefBrowser>> *webviewBrowsers;
+@property(nonatomic) int downloadPolicy;
+@property(nonatomic) NativeSdkCefPolicy::Permissions permissions;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NativeSdkCefDownload *> *downloads;
 @property(nonatomic, strong) NSArray<NSString *> *allowedNavigationOrigins;
 @property(nonatomic, strong) NSArray<NSString *> *allowedExternalURLs;
 @property(nonatomic, assign) NSInteger externalLinkAction;
@@ -1057,6 +1189,99 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 
 @end
 
+@implementation NativeSdkCefDownload
+- (void)emit:(NativeSdkCefDownloadState)state {
+    if (self.host.didShutdown) return;
+    NSString *path = self.destination.path ?: @"";
+    [self.host emitEvent:(native_sdk_appkit_event_t){
+        .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_DOWNLOAD,
+        .window_id = self.windowId, .view_label = self.label.UTF8String, .view_label_len = strlen(self.label.UTF8String),
+        .download_id = self.identifier, .download_state = state,
+        .download_url = self.url.UTF8String, .download_url_len = strlen(self.url.UTF8String),
+        .download_path = path.UTF8String, .download_path_len = strlen(path.UTF8String),
+    }];
+}
+
+- (void)end:(NativeSdkCefDownloadState)state {
+    if (self.host.downloads[@(self.identifier)] != self) return;
+    [self.host.downloads removeObjectForKey:@(self.identifier)];
+    NSSavePanel *panel = self.panel;
+    self.panel = nil;
+    if (self.sheetParent && panel) [self.sheetParent endSheet:panel returnCode:NSModalResponseCancel];
+    else [panel cancel:nil];
+    self.sheetParent = nil;
+    self.choose = nullptr;
+    if (self.transfer && state != DownloadCompleted) self.transfer->Cancel();
+    self.transfer = nullptr;
+    if (self.deliveringStarted) dispatch_async(dispatch_get_main_queue(), ^{ [self emit:state]; });
+    else [self emit:state];
+}
+
+- (BOOL)inUse:(NSURL *)url {
+    for (NativeSdkCefDownload *entry in self.host.downloads.allValues) {
+        if ([entry.destination isEqual:url]) return YES;
+    }
+    return NO;
+}
+
+- (void)chooseDestination:(NSURL *)url {
+    if (!self.choose) return;
+    BOOL inUse = url && [self inUse:url];
+    if (url) {
+        self.destination = url;
+        self.deliveringStarted = YES;
+        [self emit:DownloadStarted];
+        self.deliveringStarted = NO;
+        // The runtime can synchronously close the view in the started handler.
+        if (!self.choose) return;
+    }
+    if (!url || inUse) {
+        [self end:DownloadFailed];
+        return;
+    }
+    auto callback = self.choose;
+    self.choose = nullptr;
+    callback->Continue(url.path.UTF8String, false);
+}
+
+- (void)beginWithName:(NSString *)name {
+    NSWindow *window = self.host.windows[@(self.windowId)];
+    if (!window || self.host.downloadPolicy == NativeSdkCefPolicy::Cancel) {
+        [self end:DownloadCancelled];
+        return;
+    }
+    NSURL *directory = [NSFileManager.defaultManager URLForDirectory:NSDownloadsDirectory inDomain:NSUserDomainMask
+                                                   appropriateForURL:nil create:YES error:NULL];
+    if (self.host.downloadPolicy == NativeSdkCefPolicy::DownloadsFolder) {
+        NSURL *url = [directory URLByAppendingPathComponent:name isDirectory:NO];
+        struct stat info;
+        for (NSUInteger i = 1; url; i++) {
+            if (lstat(url.fileSystemRepresentation, &info) != 0) {
+                if (errno != ENOENT) { url = nil; break; }
+                if (![self inUse:url]) break;
+            }
+            url = [directory URLByAppendingPathComponent:NativeSdkCefPolicy::numberedName(name, i) isDirectory:NO];
+        }
+        [self chooseDestination:url];
+        return;
+    }
+    self.panel = [NSSavePanel savePanel];
+    self.panel.directoryURL = directory;
+    self.panel.nameFieldStringValue = name;
+    self.sheetParent = NativeSdkSheetParent(window);
+    void (^done)(NSModalResponse) = ^(NSModalResponse result) {
+        if (!self.panel) return; // Already cancelled by the host.
+        NSURL *url = self.panel.URL;
+        self.panel = nil;
+        self.sheetParent = nil;
+        if (result == NSModalResponseOK) [self chooseDestination:url];
+        else [self end:DownloadCancelled];
+    };
+    if (self.sheetParent) [self.panel beginSheetModalForWindow:self.sheetParent completionHandler:done];
+    else [self.panel beginWithCompletionHandler:done];
+}
+@end
+
 @implementation NativeSdkChromiumHost
 
 - (instancetype)initWithAppName:(NSString *)appName displayName:(NSString *)displayName version:(NSString *)version bundleIdentifier:(NSString *)bundleIdentifier aboutDescription:(NSString *)aboutDescription dockVisible:(BOOL)dockVisible title:(NSString *)title x:(double)x y:(double)y width:(double)width height:(double)height restoreFrame:(BOOL)restoreFrame initialPlacement:(int)initialPlacement restorePolicy:(int)restorePolicy titlebarStyle:(int)titlebarStyle {
@@ -1102,6 +1327,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     self.webviewCefClients = new std::map<std::string, CefRefPtr<NativeSdkCefClient>>();
     self.webviewBrowsers = new std::map<std::string, CefRefPtr<CefBrowser>>();
     self.allowedNavigationOrigins = @[ @"zero://app", @"zero://inline" ];
+    self.downloads = [NSMutableDictionary dictionary];
     self.allowedExternalURLs = @[];
     self.externalLinkAction = 0;
     self.shortcuts = @[];
@@ -1556,6 +1782,8 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
         self.shortcutEventMonitor = nil;
     }
     [self stopApplicationActivationObservers];
+    for (auto &entry : *self.cefClients) entry.second->CancelPageRequests();
+    for (auto &entry : *self.webviewCefClients) entry.second->CancelPageRequests();
     if (self.browsers) {
         for (auto &entry : *self.browsers) {
             if (entry.second) entry.second->GetHost()->CloseBrowser(true);
@@ -1836,7 +2064,10 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     windowInfo.SetAsChild((__bridge void *)container, rect);
     CefBrowserSettings browserSettings;
     CefRefPtr<NativeSdkCefClient> client = (*self.cefClients)[windowId];
-    CefBrowserHost::CreateBrowser(windowInfo, client.get(), std::string(urlString.UTF8String), browserSettings, NativeSdkCefExtraInfo(true, [self.windowDragRegionWindows containsObject:@(windowId)]), nullptr);
+    int denied = windowId != 1 ? 3 : (self.permissions.camera == NativeSdkCefPolicy::Deny ? 1 : 0) |
+                                     (self.permissions.microphone == NativeSdkCefPolicy::Deny ? 2 : 0);
+    CefBrowserHost::CreateBrowser(windowInfo, client.get(), std::string(urlString.UTF8String), browserSettings,
+                                 NativeSdkCefExtraInfo(true, [self.windowDragRegionWindows containsObject:@(windowId)], denied), nullptr);
 }
 
 - (NSString *)webViewKeyForWindow:(uint64_t)windowId label:(NSString *)label {
@@ -1886,7 +2117,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     CefRect rect(0, 0, webview.bounds.size.width, webview.bounds.size.height);
     windowInfo.SetAsChild((__bridge void *)webview, rect);
     CefBrowserSettings browserSettings;
-    CefBrowserHost::CreateBrowser(windowInfo, client.get(), std::string(resolvedURL.UTF8String), browserSettings, NativeSdkCefExtraInfo(bridgeEnabled, windowDragRegions), nullptr);
+    CefBrowserHost::CreateBrowser(windowInfo, client.get(), std::string(resolvedURL.UTF8String), browserSettings, NativeSdkCefExtraInfo(bridgeEnabled, windowDragRegions, 3), nullptr);
     return YES;
 }
 
@@ -2029,12 +2260,16 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
             browser = browser_it->second;
         }
     }
+    auto client = self.webviewCefClients->find(keyString);
+    if (client != self.webviewCefClients->end()) client->second->CancelPageRequests();
     if (browser) browser->GetHost()->CloseBrowser(true);
     [self cleanupClosedWebViewWithKey:key];
     return YES;
 }
 
 - (void)closeWebViewsInWindow:(uint64_t)windowId {
+    auto client = self.cefClients->find(windowId);
+    if (client != self.cefClients->end()) client->second->CancelPageRequests();
     NSString *prefix = [NSString stringWithFormat:@"%llu:", windowId];
     NSArray<NSString *> *keys = [self.webviewViews.allKeys copy];
     for (NSString *key in keys) {
@@ -2580,7 +2815,209 @@ bool NativeSdkCefClient::HandleWindowDragPress(CefRefPtr<CefBrowser> browser, NS
     return true;
 }
 
+static NSString *CefText(const CefString& value) {
+    return [NSString stringWithUTF8String:value.ToString().c_str()] ?: @"";
+}
+
+// A file: security origin alone identifies no app. Bind it to the SDK's
+// actual main document and check its logical origin against the manifest.
+static NSString *PermissionRequester(NativeSdkChromiumHost *host, NSURL *page, NSURL *origin) {
+    if (page.isFileURL && origin.isFileURL && [host isInternalURL:page windowId:1]) {
+        NSString *logical = host.bridgeOrigins[@1];
+        if (!logical.length || !NativeSdkPolicyListMatches(host.allowedNavigationOrigins, [NSURL URLWithString:logical])) return nil;
+        return host.displayName.length ? host.displayName : host.appName;
+    }
+    if (![@[@"http", @"https"] containsObject:page.scheme] || !page.host.length ||
+        ![NativeSdkOriginForURL(page) isEqual:NativeSdkOriginForURL(origin)] || ![host allowsNavigationURL:page]) return nil;
+    return NativeSdkOriginForURL(page);
+}
+
+void NativeSdkCefClient::RequestPermission(CefRefPtr<CefBrowser> browser, NSNumber *promptId,
+                                          const CefString& origin, uint32_t types, void (^reply)(cef_permission_request_result_t)) {
+    using namespace NativeSdkCefPolicy;
+    NSWindow *window = host_.windows[@(window_id_)];
+    CefRefPtr<CefFrame> frame = browser->GetMainFrame();
+    Answer answer = host_.permissions.answer(types);
+    if (answer == Deny || !primaryView(window_id_, !webview_key_.empty()) || !window ||
+        !frame || !frame->IsValid() || host_.didShutdown || host_.stopRequested) {
+        reply(CEF_PERMISSION_RESULT_DENY);
+        return;
+    }
+    NSString *page = CefText(frame->GetURL());
+    NSString *requester = PermissionRequester(host_, [NSURL URLWithString:page], [NSURL URLWithString:CefText(origin)]);
+    if (!requester) {
+        reply(CEF_PERMISSION_RESULT_DENY);
+        return;
+    }
+    NativeSdkCefPermission *request = [NativeSdkCefPermission new];
+    request.promptId = promptId;
+    [prompts_ addObject:request];
+    __weak NativeSdkCefPermission *weakRequest = request;
+    NSMutableSet *prompts = prompts_;
+    request.reply = ^(cef_permission_request_result_t result) {
+        [prompts removeObject:weakRequest];
+        reply(result);
+    };
+    if (answer == Allow) {
+        [request authorizeDevices:types];
+        return;
+    }
+    BOOL zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+    NSMutableArray *names = [NSMutableArray array];
+    if (types & CEF_PERMISSION_TYPE_CAMERA_STREAM) [names addObject:zh ? @"摄像头" : @"camera"];
+    if (types & CEF_PERMISSION_TYPE_MIC_STREAM) [names addObject:zh ? @"麦克风" : @"microphone"];
+    if (types & CEF_PERMISSION_TYPE_GEOLOCATION) [names addObject:zh ? @"位置" : @"location"];
+    if (types & CEF_PERMISSION_TYPE_NOTIFICATIONS) [names addObject:zh ? @"通知" : @"notifications"];
+    if (types & CEF_PERMISSION_TYPE_CLIPBOARD) [names addObject:zh ? @"读取剪贴板" : @"clipboard read access"];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = zh ? [NSString stringWithFormat:@"允许 %@ 请求的权限吗？", requester]
+                           : [NSString stringWithFormat:@"Allow access for %@?", requester];
+    alert.informativeText = [names componentsJoinedByString:zh ? @"、" : @", "];
+    [alert addButtonWithTitle:zh ? @"不允许" : @"Deny"];
+    [alert addButtonWithTitle:zh ? @"允许" : @"Allow"];
+    alert.buttons.firstObject.keyEquivalent = @"\e";
+    request.alert = alert;
+    request.sheetParent = NativeSdkSheetParent(window);
+    void (^done)(NSModalResponse) = ^(NSModalResponse response) {
+        if (!request.reply) return;
+        request.alert = nil;
+        request.sheetParent = nil;
+        if (response == NSAlertSecondButtonReturn) [request authorizeDevices:types];
+        else [request finish:response == NSAlertFirstButtonReturn ? CEF_PERMISSION_RESULT_DENY : CEF_PERMISSION_RESULT_DISMISS];
+    };
+    if (request.sheetParent) {
+        [alert beginSheetModalForWindow:request.sheetParent completionHandler:done];
+    } else {
+        // Match AppKit's parentless alerts. Navigation or shutdown can
+        // dismiss the request before the modal loop starts.
+        NativeSdkNextModalTurn(^{
+            if (request.reply) done([alert runModal]);
+        });
+    }
+}
+
+bool NativeSdkCefClient::OnRequestMediaAccessPermission(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame,
+        const CefString& origin, uint32_t media, CefRefPtr<CefMediaAccessCallback> callback) {
+    uint32_t types = frame && frame->IsMain() ? NativeSdkCefPolicy::mediaTypes(media) : 0;
+    RequestPermission(browser, nil, origin, types, ^(cef_permission_request_result_t result) {
+        if (result == CEF_PERMISSION_RESULT_ACCEPT) callback->Continue(media);
+        else callback->Cancel();
+    });
+    return true;
+}
+
+bool NativeSdkCefClient::OnShowPermissionPrompt(CefRefPtr<CefBrowser> browser, uint64_t promptId,
+        const CefString& origin, uint32_t types, CefRefPtr<CefPermissionPromptCallback> callback) {
+    // This gate only lets Chromium deliver the individual items. Each
+    // destination and URL still goes through the normal download policy.
+    if (types == CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS) {
+        callback->Continue(NativeSdkCefPolicy::multipleDownloads(host_.downloadPolicy));
+        return true;
+    }
+    RequestPermission(browser, @(promptId), origin, types, ^(cef_permission_request_result_t result) {
+        callback->Continue(result);
+    });
+    return true;
+}
+
+void NativeSdkCefClient::OnDismissPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t promptId, cef_permission_request_result_t) {
+    for (NativeSdkCefPermission *request in prompts_.allObjects) {
+        if (![request.promptId isEqual:@(promptId)]) continue;
+        [prompts_ removeObject:request];
+        request.reply = nil; // Chromium already dismissed this continuation.
+        [request finish:CEF_PERMISSION_RESULT_DISMISS];
+    }
+}
+
+void NativeSdkCefClient::CancelPermissions() {
+    for (NativeSdkCefPermission *request in prompts_.allObjects) [request finish:CEF_PERMISSION_RESULT_DISMISS];
+}
+
+void NativeSdkCefClient::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType) {
+    if (!frame->IsMain()) return;
+    CancelPermissions();
+    // Chromium persists ACCEPT and DENY in the shared profile and skips
+    // OnShowPermissionPrompt on a subsequent visit. Re-evaluate the current
+    // manifest for every document, without clearing cookies or other sites.
+    if (!NativeSdkCefPolicy::primaryView(window_id_, !webview_key_.empty())) return;
+    NSString *origin = NativeSdkCefPolicy::permissionOrigin([NSURL URLWithString:CefText(frame->GetURL())]);
+    if (!origin.length) return;
+    CefString url(origin.UTF8String);
+    auto context = browser->GetHost()->GetRequestContext();
+    for (auto type : {CEF_CONTENT_SETTING_TYPE_GEOLOCATION, CEF_CONTENT_SETTING_TYPE_NOTIFICATIONS,
+                      CEF_CONTENT_SETTING_TYPE_CLIPBOARD_READ_WRITE, CEF_CONTENT_SETTING_TYPE_AUTOMATIC_DOWNLOADS}) {
+        context->SetContentSetting(url, url, type, CEF_CONTENT_SETTING_VALUE_DEFAULT);
+    }
+}
+
+static BOOL DownloadAllowed(NativeSdkChromiumHost *host, const CefString& value) {
+    NSString *text = CefText(value);
+    if ([text hasPrefix:@"data:"]) return YES;
+    if ([text hasPrefix:@"blob:"]) {
+        // Chromium uses file: origins for inline and bundled documents.
+        text = [text substringFromIndex:5];
+        if ([text hasPrefix:@"file:"] || [text hasPrefix:@"null/"]) {
+            return YES; // Blob access is scoped to the creator by Chromium.
+        }
+    }
+    NSURL *url = [NSURL URLWithString:text];
+    return url.scheme.length && [host allowsNavigationURL:url];
+}
+
+bool NativeSdkCefClient::CanDownload(CefRefPtr<CefBrowser>, const CefString& url, const CefString&) {
+    // A manifest denial still needs an item id for its cancelled event.
+    return DownloadAllowed(host_, url);
+}
+
+bool NativeSdkCefClient::OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
+        const CefString& suggestion, CefRefPtr<CefBeforeDownloadCallback> callback) {
+    uint32_t identifier = item->GetId();
+    NativeSdkCefDownload *entry = [NativeSdkCefDownload new];
+    entry.host = host_;
+    entry.identifier = identifier;
+    entry.browserId = browser_id_;
+    entry.windowId = window_id_;
+    entry.label = [NSString stringWithUTF8String:WebViewLabel().c_str()];
+    entry.url = NativeSdkCefPolicy::reportedURL(CefText(item->GetOriginalUrl()));
+    entry.choose = callback;
+    entry.transfer = pending_downloads_[identifier];
+    pending_downloads_.erase(identifier);
+    host_.downloads[@(identifier)] = entry;
+    if (!DownloadAllowed(host_, item->GetURL()) || host_.stopRequested || host_.didShutdown) {
+        [entry end:DownloadCancelled];
+        return false;
+    }
+    [entry beginWithName:NativeSdkCefPolicy::fileName(CefText(suggestion))];
+    return true;
+}
+
+void NativeSdkCefClient::OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
+        CefRefPtr<CefDownloadItemCallback> callback) {
+    uint32_t identifier = item->GetId();
+    NativeSdkCefDownload *entry = host_.downloads[@(identifier)];
+    if (item->IsInProgress()) {
+        // CEF can deliver the cancellation handle before OnBeforeDownload.
+        if (entry) entry.transfer = callback;
+        else pending_downloads_[identifier] = callback;
+        return;
+    }
+    pending_downloads_.erase(identifier);
+    entry.transfer = nullptr;
+    [entry end:item->IsComplete() ? DownloadCompleted : item->IsCanceled() ? DownloadCancelled : DownloadFailed];
+}
+
+void NativeSdkCefClient::CancelPageRequests() {
+    CancelPermissions();
+    auto pending = std::move(pending_downloads_);
+    for (auto &pair : pending) pair.second->Cancel();
+    for (NativeSdkCefDownload *entry in host_.downloads.allValues) {
+        if (entry.browserId == browser_id_)
+            [entry end:DownloadCancelled];
+    }
+}
+
 void NativeSdkCefClient::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
+    browser_id_ = browser->GetIdentifier();
     if (!webview_key_.empty()) {
         NSString *key = [[NSString alloc] initWithBytes:webview_key_.data() length:webview_key_.size() encoding:NSUTF8StringEncoding];
         [host_ setWebViewBrowser:browser key:key ?: @"" generation:webview_generation_];
@@ -2590,6 +3027,7 @@ void NativeSdkCefClient::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
 }
 
 void NativeSdkCefClient::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
+    CancelPageRequests();
     window_drag_regions_cache_.clear();
     (void)browser;
     if (webview_key_.empty()) return;
@@ -2598,6 +3036,8 @@ void NativeSdkCefClient::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
 }
 
 void NativeSdkCefClient::OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status, int error_code, const CefString&) {
+    // Downloads belong to the browser process and survive a renderer restart.
+    CancelPermissions();
     native_sdk_process_gone_reason_t reason;
     switch (status) {
         case TS_PROCESS_CRASHED:
@@ -2811,11 +3251,10 @@ void native_sdk_appkit_configure_updates(native_sdk_appkit_host_t *host, const c
     }
 }
 
-void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone) {
-    (void)host;
-    (void)downloads;
-    (void)camera;
-    (void)microphone;
+void native_sdk_appkit_set_webview_policies(native_sdk_appkit_host_t *host, int downloads, int camera, int microphone, int geolocation, int notifications, int clipboard_read) {
+    NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    object.downloadPolicy = downloads;
+    object.permissions = NativeSdkCefPolicy::Permissions{camera, microphone, geolocation, notifications, clipboard_read};
 }
 
 void native_sdk_appkit_set_webview_features(native_sdk_appkit_host_t *host, int zoom, int swipe_navigation) {

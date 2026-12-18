@@ -212,7 +212,7 @@ extern fn native_sdk_appkit_destroy(host: *AppKitHost) void;
 extern fn native_sdk_appkit_set_window_color_scheme(host: *AppKitHost, window_id: u64, color_scheme: c_int) c_int;
 extern fn native_sdk_appkit_set_dock_icon_rgba(host: *AppKitHost, pixels: [*]const u8, width: usize, height: usize) void;
 extern fn native_sdk_appkit_set_dock_icon_file(host: *AppKitHost, path: [*]const u8, path_len: usize) void;
-extern fn native_sdk_appkit_set_webview_policies(host: *AppKitHost, downloads: c_int, camera: c_int, microphone: c_int) void;
+extern fn native_sdk_appkit_set_webview_policies(host: *AppKitHost, downloads: c_int, camera: c_int, microphone: c_int, geolocation: c_int, notifications: c_int, clipboard_read: c_int) void;
 extern fn native_sdk_appkit_set_webview_features(host: *AppKitHost, zoom: c_int, swipe_navigation: c_int) void;
 extern fn native_sdk_appkit_configure_updates(host: *AppKitHost, feed_url: [*]const u8, feed_url_len: usize, public_key: [*]const u8, public_key_len: usize, check_on_start: c_int, target: [*]const u8, target_len: usize, channel: [*]const u8, channel_len: usize) void;
 extern fn native_sdk_appkit_set_web_profile(path: [*]const u8, path_len: usize, isolated: c_int, store_identifier: *const [16]u8) void;
@@ -758,7 +758,7 @@ pub const MacPlatform = struct {
         // The manifest's zoom and swipe settings ride right after the
         // create, before the first WebView.
         native_sdk_appkit_set_webview_features(host, if (app_info.webview_zoom) 1 else 0, if (app_info.webview_swipe_navigation) 1 else 0);
-        native_sdk_appkit_set_webview_policies(host, @intFromEnum(app_info.webview_downloads), @intFromEnum(app_info.webview_permissions.camera), @intFromEnum(app_info.webview_permissions.microphone));
+        native_sdk_appkit_set_webview_policies(host, @intFromEnum(app_info.webview_downloads), @intFromEnum(app_info.webview_permissions.camera), @intFromEnum(app_info.webview_permissions.microphone), @intFromEnum(app_info.webview_permissions.geolocation), @intFromEnum(app_info.webview_permissions.notifications), @intFromEnum(app_info.webview_permissions.clipboard_read));
         const update_target = comptime update_feed.currentTarget() orelse "macos-unsupported";
         var update_feed_url_buffer: [update_feed.max_feed_url_bytes]u8 = undefined;
         const channel = channel_store.load(app_info.update_channels, app_info.update_state_dir);
