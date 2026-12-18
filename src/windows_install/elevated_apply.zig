@@ -148,7 +148,8 @@ fn archiveDigestMatches(io: std.Io, root: std.Io.Dir, expected_hex: []const u8) 
 fn restoreCurrent(root: std.Io.Dir, io: std.Io) void {
     if (root.access(io, install_switch.current, .{})) |_| return else |_| {}
     install_switch.renameDirectory(root, io, install_switch.previous, install_switch.current) catch return;
-    root.deleteFile(io, install_switch.journal) catch {};
+    // Restore any older backup before clearing the switch journal.
+    install_switch.recover(root, io) catch {};
 }
 
 // ---------------------------------------------------------------------------
