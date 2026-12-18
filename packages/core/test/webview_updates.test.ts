@@ -3,16 +3,19 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
+const launches = readFileSync(new URL("../../../src/platform/webview_launches.js", import.meta.url), "utf8");
+
 function bridgeScript(host: string): string {
   const source = readFileSync(new URL(`../../../src/platform/${host}`, import.meta.url), "utf8");
   if (host.endsWith(".cpp")) {
     const marker = 'return LR"ZN(';
     const start = source.indexOf(marker, source.indexOf("static const wchar_t *nativeSdkBridgeScript() {")) + marker.length;
-    return source.slice(start, source.indexOf(')ZN"', start));
+    return source.slice(start, source.indexOf(')ZN";', start)).replace(')ZN" NATIVE_SDK_LAUNCHES_SOURCE LR"ZN(', () => launches);
   }
   const start = source.lastIndexOf('"(function(){"', source.indexOf("function selector(value)"));
   const end = source.indexOf('"})();";', start) + '"})();"'.length;
-  return Array.from(source.slice(start, end).matchAll(/"(?:[^"\\]|\\.)*"/g), match => JSON.parse(match[0])).join("");
+  const script = source.slice(start, end).replace("NATIVE_SDK_LAUNCHES_SOURCE", () => JSON.stringify(launches));
+  return Array.from(script.matchAll(/"(?:[^"\\]|\\.)*"/g), match => JSON.parse(match[0])).join("");
 }
 
 for (const host of ["macos/appkit_host.m", "macos/cef_host.mm", "linux/gtk_host.c", "windows/webview2_host.cpp"]) {
@@ -25,7 +28,7 @@ for (const host of ["macos/appkit_host.m", "macos/cef_host.mm", "linux/gtk_host.
       window.zero._complete({ id: request.id, ok: true, result: request.command.endsWith(".status") ? status : null });
     }};
     const window = { webkit: { messageHandlers: { nativeSdkBridge: transport } }, chrome: { webview: transport }, dispatchEvent() {} };
-    runInNewContext(bridgeScript(host), { window, crypto, CustomEvent });
+    runInNewContext(bridgeScript(host), { window, crypto, CustomEvent, TextDecoder });
     const { updates, windows } = window.zero;
     const snapshot = await updates.status();
     assert.deepEqual({ ...snapshot }, { state: "downloading", installed: "1.0.1", channel: "beta", downgrade: true, version: "1.0.0", size: 1000, received: 350, percent: 35, lastUpdated: "0.9.0 1.0.1" });

@@ -59,6 +59,7 @@ pub const archiveHashMatches = feed.archiveHashMatches;
 
 test {
     _ = linux;
+    _ = windows;
 }
 
 test "a Linux runner outside an AppImage reports not_installed, not platform" {
