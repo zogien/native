@@ -101,6 +101,23 @@ pub fn hasPending(root: std.Io.Dir, io: std.Io) bool {
     return exists(root, io, journal) or exists(root, io, staged ++ "/" ++ staged_marker);
 }
 
+/// Only a journal and a missing app directory identify app.prev as
+/// the installed version. A missing or unreadable config alone cannot.
+pub fn currentMoved(root: std.Io.Dir, io: std.Io) bool {
+    if (!exists(root, io, journal)) return false;
+    _ = root.statFile(io, current, .{ .follow_symlinks = false }) catch |err| return err == error.FileNotFound;
+    return false;
+}
+
+/// An elevated retry needs the installed keys before it can verify the
+/// user's release. Restore the original installation without promoting
+/// any leftover app.next, even one with a staging marker.
+pub fn restoreCurrent(root: std.Io.Dir, io: std.Io) !void {
+    if (!currentMoved(root, io)) return;
+    try renameDirectory(root, io, previous, current);
+    try restoreBackup(root, io, renameDirectory);
+}
+
 /// Completes or undoes a switch a crash interrupted. Only acts while the
 /// journal exists.
 pub fn recover(root: std.Io.Dir, io: std.Io) !void {

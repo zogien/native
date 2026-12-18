@@ -78,7 +78,7 @@ pub fn main(init: std.process.Init) u8 {
         return applyAfter(&context, own_path, args[1..]) catch |err| fail(&context, "The update could not be installed ({s}).", .{@errorName(err)});
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "--apply-elevated")) {
-        return applyElevated(&context, own_path, args[1..]) catch |err| fail(&context, "The update could not be installed ({s}).", .{@errorName(err)});
+        return applyElevated(&context, own_path, args[1..], ElevatedWindows) catch |err| fail(&context, "The update could not be installed ({s}).", .{@errorName(err)});
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "--uninstall-finish")) {
         return uninstallFinish(&context, args[1..]) catch |err| fail(&context, "The app could not be removed completely ({s}).", .{@errorName(err)});
@@ -141,11 +141,7 @@ fn applyAfter(context: *Context, own_path: []const u8, args: []const []const u8)
 /// (Windows would rename the directory under a running app), and records
 /// the outcome for the version that starts to report.
 fn applyPending(context: *Context, root: std.Io.Dir, root_path: []const u8) void {
-    // After an interrupted switch the installed version may be in app.prev.
-    const installed = readInstalledConfig(context, root) catch blk: {
-        root.access(context.io, install_switch.journal, .{}) catch break :blk null;
-        break :blk readImageConfig(context, root, install_switch.previous) catch null;
-    };
+    const installed = readSwitchConfig(context, root) catch null;
     // The user cannot write an installation for all users; its releases
     // switch in the elevated launcher.
     if (installed) |config| if (machine.isMachineInstall(config.bundle_id, root_path)) return;
@@ -203,42 +199,57 @@ fn startApp(context: *Context, root: std.Io.Dir, root_path: []const u8, argument
 /// installed for all users staged per user, with the administrator
 /// approval this process was started with. Refuses to run unelevated or
 /// from any root but the installation for all users the registry records.
-fn applyElevated(context: *Context, own_path: []const u8, args: []const []const u8) !u8 {
+fn applyElevated(context: *Context, own_path: []const u8, args: []const []const u8, comptime Host: type) !u8 {
     if (args.len < 2) return error.InvalidArguments;
     const pid = std.fmt.parseInt(win.DWORD, args[0], 10) catch return error.InvalidArguments;
     const staging_path = args[1];
     if (!std.fs.path.isAbsolute(staging_path)) return error.InvalidArguments;
-    if (!win.isElevated()) return error.NotElevated;
+    if (!Host.isElevated()) return error.NotElevated;
     const root_path = std.fs.path.dirname(own_path) orelse return error.InvalidInstallRoot;
     var root = try std.Io.Dir.cwd().openDir(context.io, root_path, .{});
     defer root.close(context.io);
-    const installed = try readInstalledConfig(context, root);
+    const installed = try readSwitchConfig(context, root);
     context.title = installed.display_name;
-    if (!machine.isMachineInstall(installed.bundle_id, root_path)) return error.NotInstalledForAllUsers;
-    const target = comptime feed.currentTarget() orelse @compileError("the launcher targets a Windows architecture the updater supports");
+    if (!Host.isMachineInstall(installed.bundle_id, root_path)) return error.NotInstalledForAllUsers;
+    const guard = Host.acquire(context, pid, root_path, installed.bundle_id) orelse return exit_app_running;
+    defer guard.release();
 
-    const app = win.OpenProcess(win.SYNCHRONIZE, 0, pid);
-    defer if (app) |handle| {
-        _ = win.CloseHandle(handle);
-    };
-    // An app that did not quit keeps running; its release stays staged.
-    if (!waitForExit(app, pid, 60_000)) return exit_app_running;
-    var waited: usize = 0;
-    while (waited < 40 and (appRunning(context, root_path) catch false)) : (waited += 1) win.Sleep(250);
-    // Someone (another user, too) still runs the app from app\.
-    if (appRunning(context, root_path) catch true) return exit_app_running;
-
-    const lock = switchLock(context.gpa, installed.bundle_id);
-    defer if (lock) |handle| {
-        _ = win.ReleaseMutex(handle);
-        _ = win.CloseHandle(handle);
-    };
     var staging = try std.Io.Dir.cwd().openDir(context.io, staging_path, .{});
     defer staging.close(context.io);
-    try elevated_apply.apply(context.gpa, context.io, root, staging, target);
-    refreshRunningLauncher(context, root, root_path, installed.name);
+    try elevated_apply.apply(context.gpa, context.io, root, staging, Host.target);
+    Host.refresh(context, root, root_path, installed.name);
     return exit_ok;
 }
+
+const ElevatedWindows = struct {
+    lock: ?win.HANDLE,
+
+    const isElevated = win.isElevated;
+    const isMachineInstall = machine.isMachineInstall;
+    const target = feed.currentTarget() orelse @compileError("the launcher targets a Windows architecture the updater supports");
+    const refresh = refreshRunningLauncher;
+
+    fn acquire(context: *Context, pid: win.DWORD, root_path: []const u8, bundle_id: []const u8) ?ElevatedWindows {
+        const app = win.OpenProcess(win.SYNCHRONIZE, 0, pid);
+        defer if (app) |handle| {
+            _ = win.CloseHandle(handle);
+        };
+        // An app that did not quit keeps running, and its release stays staged.
+        if (!waitForExit(app, pid, 60_000)) return null;
+        var waited: usize = 0;
+        while (waited < 40 and (appRunning(context, root_path) catch false)) : (waited += 1) win.Sleep(250);
+        // Someone (another user, too) still runs the app from app\.
+        if (appRunning(context, root_path) catch true) return null;
+        return .{ .lock = switchLock(context.gpa, bundle_id) };
+    }
+
+    fn release(self: ElevatedWindows) void {
+        if (self.lock) |handle| {
+            _ = win.ReleaseMutex(handle);
+            _ = win.CloseHandle(handle);
+        }
+    }
+};
 
 /// Waits up to `timeout_ms` for process `pid`, opened as `handle`, to
 /// exit; true once it has. A process this one may not open (an elevated
@@ -666,6 +677,15 @@ fn scheduleSelfDelete(allocator: std.mem.Allocator) void {
 
 // ---------------------------------------------------------------------------
 // Shared
+
+/// Identify the installation before the scope, process and lock checks.
+/// Moving any files must wait until those checks have succeeded.
+fn readSwitchConfig(context: *Context, root: std.Io.Dir) !InstallConfig {
+    return readInstalledConfig(context, root) catch |err| {
+        if (!install_switch.currentMoved(root, context.io)) return err;
+        return readImageConfig(context, root, install_switch.previous);
+    };
+}
 
 fn readInstalledConfig(context: *Context, root: std.Io.Dir) !InstallConfig {
     return readImageConfig(context, root, install_switch.current);
@@ -1303,6 +1323,74 @@ test "installer helper verbs take absolute paths and exact arguments" {
     try std.testing.expectEqual(Scope.user, parseHelper(&.{ "clean-up", "C:\\A", "id", "user" }).?.clean_up.scope);
     try std.testing.expect(parseHelper(&.{ "clean-up", "C:\\A", "id", "everyone" }) == null);
     try std.testing.expect(parseHelper(&.{ "clean-up", "C:\\A", "id" }) == null);
+}
+
+// Substitute only Win32 operations. The launcher still parses the arguments,
+// checks the installation and runs the real signed installer on disk.
+fn TestElevatedHost(comptime state: enum { unelevated, unregistered, running, ready }) type {
+    return struct {
+        const target = "windows-x86_64";
+
+        fn isElevated() bool {
+            return state != .unelevated;
+        }
+
+        fn isMachineInstall(bundle_id: []const u8, root_path: []const u8) bool {
+            return state != .unregistered and std.mem.eql(u8, bundle_id, "dev.example.notes") and
+                std.mem.eql(u8, std.fs.path.basename(root_path), "root");
+        }
+
+        fn acquire(_: *Context, _: win.DWORD, _: []const u8, _: []const u8) ?@This() {
+            return if (state == .running) null else .{};
+        }
+
+        fn release(_: @This()) void {}
+        fn refresh(_: *Context, _: std.Io.Dir, _: []const u8, _: []const u8) void {}
+    };
+}
+
+test "a backup alone or an invalid current config cannot supply the install identity" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+
+    try tmp.dir.createDirPath(io, install_switch.previous);
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.previous ++ "/" ++ install_config.file_name, .data = notes_config });
+    try std.testing.expectError(error.FileNotFound, readSwitchConfig(&context, tmp.dir));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.journal, .data = "switching\n" });
+    try tmp.dir.createDirPath(io, install_switch.current);
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.current ++ "/" ++ install_config.file_name, .data = "{}" });
+    try std.testing.expectError(error.InvalidInstallConfig, readSwitchConfig(&context, tmp.dir));
+}
+
+test "the elevated launcher checks permissions and process exit before recovering a moved installation" {
+    const io = std.testing.io;
+    var install = try elevated_apply.testInterruptedInstall();
+    defer install.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    const root = try install.root.realPathFileAlloc(io, ".", context.gpa);
+    const launcher = try std.fs.path.join(context.gpa, &.{ root, "notes.exe" });
+    const staging = try install.staging.realPathFileAlloc(io, ".", context.gpa);
+    const args = &[_][]const u8{ "42", staging };
+
+    try std.testing.expectError(error.NotElevated, applyElevated(&context, launcher, args, TestElevatedHost(.unelevated)));
+    try std.testing.expectError(error.NotInstalledForAllUsers, applyElevated(&context, launcher, args, TestElevatedHost(.unregistered)));
+    try std.testing.expectEqual(exit_app_running, try applyElevated(&context, launcher, args, TestElevatedHost(.running)));
+    try std.testing.expectError(error.FileNotFound, install.root.access(io, install_switch.current, .{}));
+    try install.root.access(io, install_switch.journal, .{});
+    try install.root.access(io, install_switch.previous ++ "/" ++ install_config.file_name, .{});
+
+    try std.testing.expectEqual(exit_ok, try applyElevated(&context, launcher, args, TestElevatedHost(.ready)));
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("1.1.0", try install.installedVersion(&buffer));
+    try std.testing.expectEqualStrings("updated 1.0.0 1.1.0\n", try install.root.readFile(io, install_switch.update_result, &buffer));
+    try std.testing.expectError(error.FileNotFound, install.root.access(io, install_switch.journal, .{}));
 }
 
 test "the launcher records a busy switch with the staged target version" {
