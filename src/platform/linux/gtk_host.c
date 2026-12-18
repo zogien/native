@@ -2327,6 +2327,7 @@ static const char *native_sdk_bridge_script(void) {
         "text.split('\\n').forEach(function(line){"
         "if(line==='downgrade'){status.downgrade=true;return;}"
         "if(line.indexOf('last updated ')===0){status.lastUpdated=line.slice(13);return;}"
+        "if(line.indexOf('install failed ')===0){status.installFailed=line.slice(15);return;}"
         "var i=line.indexOf(' '),key=line.slice(0,i),value=line.slice(i+1);"
         "switch(key){case 'size':case 'received':case 'percent':status[key]=Number(value);break;"
         "case 'state':case 'installed':case 'channel':case 'version':case 'reason':case 'error':case 'authorization':status[key]=value;break;}"

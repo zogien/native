@@ -21,7 +21,7 @@ function bridgeScript(host: string): string {
 for (const host of ["macos/appkit_host.m", "macos/cef_host.mm", "linux/gtk_host.c", "windows/webview2_host.cpp"]) {
   test(`${host} exposes window actions and parses update responses and events`, async () => {
     const requests = [];
-    const status = "state downloading\ninstalled 1.0.1\nchannel beta\ndowngrade\nversion 1.0.0\nsize 1000\nreceived 350\npercent 35\nlast updated 0.9.0 1.0.1\n";
+    let status = "state downloading\ninstalled 1.0.1\nchannel beta\ndowngrade\nversion 1.0.0\nsize 1000\nreceived 350\npercent 35\nlast updated 0.9.0 1.0.1\n";
     const transport = { postMessage(message) {
       const request = JSON.parse(message);
       requests.push(request);
@@ -41,6 +41,14 @@ for (const host of ["macos/appkit_host.m", "macos/cef_host.mm", "linux/gtk_host.
     unsubscribe();
     window.zero._emit("updates:status", status);
     assert.equal(calls, 1);
+    status = "state ready\ninstalled 1.0.1\nversion 1.1.0\ninstall failed 1.0.1 1.1.0\n";
+    const failed = { state: "ready", downgrade: false, installed: "1.0.1", version: "1.1.0", installFailed: "1.0.1 1.1.0" };
+    assert.deepEqual({ ...await updates.status() }, failed);
+    let event;
+    const stop = updates.onStatus(value => { event = value; });
+    window.zero._emit("updates:status", status);
+    stop();
+    assert.deepEqual({ ...event }, failed);
     for (const verb of ["check", "download", "cancel", "discard", "notes", "restart"]) {
       await updates[verb]();
       assert.equal(requests.at(-1).command, `native-sdk.updates.${verb}`);
