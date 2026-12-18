@@ -262,7 +262,9 @@ downloadButton.onclick = () => updates.download();
 restartButton.onclick = () => updates.restart();
 ```
 
-`status()` and `onStatus` expose the same complete snapshot. It includes `state`, `installed`, a boolean `downgrade`, and any available `channel`, `version`, `size`, `received`, `percent`, `reason`, `error`, `authorization`, and `lastUpdated` fields. Byte counts and percentages are numbers. A busy page may receive only the latest snapshot. Call `unsubscribe()` when removing the UI. To expose release notes, cancellation, staged-release removal, or channel selection, allow the matching `notes`, `cancel`, `discard`, or `channel` command and use `notes()`, `cancel()`, `discard()`, or `setChannel(name)`.
+`status()` and `onStatus` expose the same complete snapshot. It includes `state`, `installed`, a boolean `downgrade`, and any available `channel`, `version`, `size`, `received`, `percent`, `reason`, `error`, `authorization`, `lastUpdated`, and `installFailed` fields. Byte counts and percentages are numbers. A busy page may receive only the latest snapshot. Call `unsubscribe()` when removing the UI. To expose release notes, cancellation, staged-release removal, or channel selection, allow the matching `notes`, `cancel`, `discard`, or `channel` command and use `notes()`, `cancel()`, `discard()`, or `setChannel(name)`.
+
+On a per-user Windows install, another program can block a restart update by holding a file open in `app\`, `app.next\`, or `app.prev\`. The launcher restarts the installed version and keeps the new release staged in `ready`. For that launch, `installFailed` contains the installed and target versions, for example `"1.0.0 1.1.0"`. The app can prompt the user to close the other program and restart again. Once the file is free, the next restart installs the release and reports `lastUpdated`. Opening the app while another instance is running simply defers the switch and produces no failure record.
 
 ## Drive updates from the app
 
@@ -366,6 +368,10 @@ The `native-sdk.updates` channel source, opened with empty arguments, delivers t
     <tr>
       <td><code>last updated</code></td>
       <td><code>&lt;from&gt; &lt;to&gt;</code>, in the launch that moved a staged release into place</td>
+    </tr>
+    <tr>
+      <td><code>install failed</code></td>
+      <td><code>&lt;from&gt; &lt;to&gt;</code>, on the first launch after a blocked per-user Windows update. The staged release stays <code>ready</code>. JavaScript exposes this pair as <code>installFailed</code>.</td>
     </tr>
   </tbody>
 </table>

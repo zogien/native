@@ -209,7 +209,9 @@ Rules:
 
 ## App updates from JavaScript
 
-The app-driven updater (an `updates` manifest block; `"mode": "app"` on macOS) is reachable from a page through `window.zero.updates`. Grant `updates` and allow each command the page uses for its origin. `status()` and `onStatus` deliver a parsed snapshot (`state`, `installed`, `downgrade`, and when present `version`, `percent`, `reason`, `error`, `lastUpdated`, ...). A refused request rejects with `handler_failed` and the updater's reason, such as `busy` or `unsupported`. `restart()` replies, then the app quits and the staged release relaunches.
+The app-driven updater (an `updates` manifest block; `"mode": "app"` on macOS) is reachable from a page through `window.zero.updates`. Grant `updates` and allow each command the page uses for its origin. `status()` and `onStatus` deliver a parsed snapshot (`state`, `installed`, `downgrade`, and when present `version`, `percent`, `reason`, `error`, `lastUpdated`, `installFailed`, ...). A refused request rejects with `handler_failed` and the updater's reason, such as `busy` or `unsupported`. `restart()` replies before the app quits and the launcher attempts to install the staged release.
+
+On per-user Windows installs, a file held open during the switch can cause the installed version to reopen. The release stays `ready` and `installFailed` gives the version pair `"<from> <to>"` for that launch only. Offer another restart after the file is released. A successful switch reports `lastUpdated` instead.
 
 ```javascript
 const unsubscribe = window.zero.updates.onStatus(render);
