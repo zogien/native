@@ -139,9 +139,13 @@ fn applyAfter(context: *Context, own_path: []const u8, args: []const []const u8)
 
 /// Moves a staged version into place while nothing runs from app\
 /// (Windows would rename the directory under a running app), and records
-/// the switch for the new version's updater to report.
+/// the outcome for the version that starts to report.
 fn applyPending(context: *Context, root: std.Io.Dir, root_path: []const u8) void {
-    const installed = readInstalledConfig(context, root) catch null;
+    // After an interrupted switch the installed version may be in app.prev.
+    const installed = readInstalledConfig(context, root) catch blk: {
+        root.access(context.io, install_switch.journal, .{}) catch break :blk null;
+        break :blk readImageConfig(context, root, install_switch.previous) catch null;
+    };
     // The user cannot write an installation for all users; its releases
     // switch in the elevated launcher.
     if (installed) |config| if (machine.isMachineInstall(config.bundle_id, root_path)) return;
@@ -158,9 +162,17 @@ fn applyPending(context: *Context, root: std.Io.Dir, root_path: []const u8) void
     if (appRunning(context, root_path) catch true) return;
     const before = if (installed) |config| config.version else "";
     const outcome = install_switch.applyStaged(root, context.io) catch return;
-    if (outcome != .switched) return;
-    const after = (readInstalledConfig(context, root) catch return).version;
-    const record = std.fmt.allocPrint(context.gpa, "updated {s} {s}\n", .{ before, after }) catch return;
+    recordSwitch(context, root, before, outcome);
+}
+
+fn recordSwitch(context: *Context, root: std.Io.Dir, before: []const u8, outcome: install_switch.Outcome) void {
+    const after = switch (outcome) {
+        .nothing_staged => return,
+        .switched => readInstalledConfig(context, root),
+        .busy => readImageConfig(context, root, install_switch.staged),
+    } catch return;
+    const action = if (outcome == .busy) "failed" else "updated";
+    const record = std.fmt.allocPrint(context.gpa, "{s} {s} {s}\n", .{ action, before, after.version }) catch return;
     root.writeFile(context.io, .{ .sub_path = install_switch.update_result, .data = record }) catch {};
 }
 
@@ -656,7 +668,11 @@ fn scheduleSelfDelete(allocator: std.mem.Allocator) void {
 // Shared
 
 fn readInstalledConfig(context: *Context, root: std.Io.Dir) !InstallConfig {
-    const bytes = try root.readFileAlloc(context.io, install_switch.current ++ "/" ++ install_config.file_name, context.gpa, .limited(install_config.max_config_bytes));
+    return readImageConfig(context, root, install_switch.current);
+}
+
+fn readImageConfig(context: *Context, root: std.Io.Dir, comptime image: []const u8) !InstallConfig {
+    const bytes = try root.readFileAlloc(context.io, image ++ "/" ++ install_config.file_name, context.gpa, .limited(install_config.max_config_bytes));
     const parsed = try install_config.parse(context.gpa, bytes);
     return parsed.value;
 }
@@ -1287,6 +1303,22 @@ test "installer helper verbs take absolute paths and exact arguments" {
     try std.testing.expectEqual(Scope.user, parseHelper(&.{ "clean-up", "C:\\A", "id", "user" }).?.clean_up.scope);
     try std.testing.expect(parseHelper(&.{ "clean-up", "C:\\A", "id", "everyone" }) == null);
     try std.testing.expect(parseHelper(&.{ "clean-up", "C:\\A", "id" }) == null);
+}
+
+test "the launcher records a busy switch with the staged target version" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try tmp.dir.createDirPath(io, install_switch.staged);
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.staged ++ "/" ++ install_config.file_name, .data = notes_config });
+    recordSwitch(&context, tmp.dir, "1.0.0", .nothing_staged);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+    recordSwitch(&context, tmp.dir, "1.0.0", .busy);
+    var buffer: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("failed 1.0.0 1.2.3\n", try tmp.dir.readFile(io, install_switch.update_result, &buffer));
 }
 
 test "a folder belongs to another app when its install image names another bundle id" {
