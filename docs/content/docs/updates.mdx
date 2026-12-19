@@ -504,6 +504,8 @@ On Windows it then:
 6. Unpacks the archive into `app.next\` beside the installed `app\`, and requires its install configuration to name this app, the signed version, and the same executable, built for this architecture.
 7. Marks the staged copy complete. With nothing running from `app\`, the launcher renames `app\` to `app.prev\` and `app.next\` to `app\`. On a per-user install, the next launch finishes or reverts an interrupted switch.
 
+On Windows, `lastUpdated` reports only an installation the launcher completes on that launch. After a crash or power loss during installation, the recovered app may start without `lastUpdated`. Check `installed` for the version that is running.
+
 An install for all users runs steps 6 and 7 in a folder of the current user, `%LOCALAPPDATA%\native-sdk-updates\<bundle-id>\`, and keeps the signed feed there with the archive. On `restart`, the launcher it starts through the UAC prompt waits for the app to exit and copies the feed and the archive into the install folder. From those copies it verifies the feed again with the keys of the installed version, matches bundle ID, target, the signed version policy, size, and SHA-256, and repeats step 6 before the switch. The user's own launcher then starts the new version, without administrator rights.
 
 On Linux it then:
