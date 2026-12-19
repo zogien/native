@@ -330,6 +330,20 @@ test "a signed, newer release for this app switches in and is recorded" {
     try install.root.access(std.testing.io, install_switch.previous ++ "/bin/version.txt", .{});
 }
 
+test "a parked backup without a journal does not block a signed elevated update" {
+    const keys = try testKeys();
+    var key_buffer: [44]u8 = undefined;
+    var install = try TestInstall.init(feed.testPublicKey(keys.trusted, &key_buffer));
+    defer install.deinit();
+    const io = std.testing.io;
+    try install.root.createDirPath(io, install_switch.parked ++ "/bin");
+    try install.stage(.{ .signer = keys.trusted });
+    try apply(std.testing.allocator, io, install.root, install.staging, test_target);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("1.1.0", try install.installedVersion(&buffer));
+    try std.testing.expectError(error.FileNotFound, install.root.access(io, install_switch.parked, .{}));
+}
+
 test "the elevated installer accepts a signed rollback" {
     const keys = try testKeys();
     var key_buffer: [44]u8 = undefined;

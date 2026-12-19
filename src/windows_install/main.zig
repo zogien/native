@@ -306,7 +306,7 @@ fn refreshRunningLauncher(context: *Context, root: std.Io.Dir, root_path: []cons
 /// answers with its exit code, and 3 for arguments it does not accept.
 pub const Helper = union(enum) {
     /// `running <root>`: exits 1 while any process runs an executable
-    /// from <root>\app\, app.next\ or app.prev\, 0 otherwise. Files are
+    /// from any image folder under <root>, 0 otherwise. Files are
     /// compared as Windows resolves them, so a junction, a subst drive or
     /// a short name on either side does not hide the app.
     running: []const u8,
@@ -315,8 +315,8 @@ pub const Helper = union(enum) {
     /// running after ten seconds. Never touches another program's
     /// process. Exits 0 once none runs, 1 otherwise.
     close: []const u8,
-    /// `set-aside <root> <launcher file> <list file>`: moves app.next\,
-    /// app.prev\, app\ and the launcher into <root>\.native-old\, all or
+    /// `set-aside <root> <launcher file> <list file>`: moves the image
+    /// folders and the launcher into <root>\.native-old\, all or
     /// nothing, retrying for five seconds, and deletes what it can of
     /// them there (set_aside.zig). Exits 0 when nothing of the old version
     /// is left in place; 1 when something could not move, with everything
@@ -439,7 +439,7 @@ fn folderOwner(context: *Context, root_path: []const u8, bundle_id: []const u8, 
     defer root.close(io);
 
     var owner: FolderOwner = .free;
-    for ([_][]const u8{ install_switch.current, install_switch.staged, install_switch.previous }) |name| {
+    for (image_folders) |name| {
         // Opening a junction without following it can expose an empty
         // directory on Windows. Check the entry itself first. Zig reports
         // reparse points as symlinks or unknown, never plain directories.
@@ -707,10 +707,11 @@ fn appRunning(context: *Context, root_path: []const u8) !bool {
     return (try ownProcesses(context, root_path)).len > 0;
 }
 
-const image_folders = [_][]const u8{ install_switch.current, install_switch.staged, install_switch.previous };
+// Move the current image last when setting aside an installation.
+const image_folders = [_][]const u8{ install_switch.staged, install_switch.previous, install_switch.parked, install_switch.current };
 
-/// The processes running an executable from <root>\app\, app.next\ or
-/// app.prev\, this one aside (`OwnProcesses`). A process this one may not
+/// The processes running an executable from an image folder, this
+/// one aside (`OwnProcesses`). A process this one may not
 /// query is not listed; Restart Manager still reports it while it holds a
 /// file.
 fn ownProcesses(context: *Context, root_path: []const u8) ![]win.DWORD {
@@ -882,10 +883,14 @@ fn shutDownPolitely(allocator: std.mem.Allocator, pids: []const win.DWORD) void 
     _ = win.RmShutdown(session, 0, null);
 }
 
+fn setAsideEntries(launcher: []const u8, old_launcher: []const u8) [image_folders.len + 2][]const u8 {
+    return image_folders ++ [_][]const u8{ launcher, old_launcher };
+}
+
 /// `set-aside`: see `Helper`.
 fn setAsideInstalled(context: *Context, root_path: []const u8, launcher: []const u8, list_path: []const u8) u8 {
     const old_launcher = std.fmt.allocPrint(context.gpa, "{s}.old", .{launcher}) catch return helper_failed;
-    const entries = [_][]const u8{ install_switch.staged, install_switch.previous, install_switch.current, launcher, old_launcher };
+    const entries = setAsideEntries(launcher, old_launcher);
     // What an earlier run left there goes first.
     _ = set_aside.clearStaging(context.io, root_path);
     var attempt: usize = 1;
@@ -1472,13 +1477,11 @@ test "image directories cannot be symbolic links, even to this app" {
     try tmp.dir.createDirPath(io, "target");
     try tmp.dir.writeFile(io, .{ .sub_path = "target/" ++ install_config.file_name, .data = notes_config });
     try tmp.dir.writeFile(io, .{ .sub_path = "image.files", .data = test_manifest });
-    var owners: [3]FolderOwner = undefined;
-    for ([_][]const u8{ install_switch.current, install_switch.staged, install_switch.previous }, &owners) |name, *owner| {
+    for (image_folders) |name| {
         try tmp.dir.symLink(io, "target", name, .{ .is_directory = true });
-        owner.* = try notesOwner(tmp.dir);
+        try expectNotesOwner(tmp.dir, .other_app);
         try tmp.dir.deleteFile(io, name);
     }
-    try std.testing.expectEqualSlices(FolderOwner, &.{ .other_app, .other_app, .other_app }, &owners);
 }
 
 test "an empty app tree still checks staged and previous images" {
@@ -1493,7 +1496,7 @@ test "an empty app tree still checks staged and previous images" {
     try expectNotesOwner(tmp.dir, .free);
     try tmp.dir.createDirPath(io, "app/bin/empty/nested");
     try expectNotesOwner(tmp.dir, .free);
-    for ([_][]const u8{ install_switch.staged, install_switch.previous }) |name| {
+    for ([_][]const u8{ install_switch.staged, install_switch.previous, install_switch.parked }) |name| {
         const image = try tmp.dir.createDirPathOpen(io, name, .{});
         defer image.close(io);
         try image.writeFile(io, .{ .sub_path = install_config.file_name, .data = other_config });
@@ -1528,6 +1531,32 @@ fn expectForeignImageRejected(name: []const u8, current: enum { configured, remn
     defer sibling.close(io);
     try sibling.writeFile(io, .{ .sub_path = install_config.file_name, .data = other_config });
     try expectNotesOwner(tmp.dir, .other_app);
+}
+
+test "a configured app cannot override a foreign parked backup" {
+    try expectForeignImageRejected(install_switch.parked, .configured);
+}
+
+test "uninstall moves a parked backup aside and removes leftover directories" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    const dir = "root/" ++ install_switch.parked;
+    try tmp.dir.createDirPath(io, dir ++ "/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/bin/notes.exe", .data = "old" });
+    const root = try tmp.dir.realPathFileAlloc(io, "root", arena.allocator());
+    const entries = setAsideEntries("notes.exe", "notes.exe.old");
+    var mover: set_aside.TestMover = .{ .io = io };
+    const result = try set_aside.setAside(arena.allocator(), io, root, &entries, mover.mover());
+    try std.testing.expect(set_aside.deleteTree(io, result.moved));
+    try std.testing.expect(set_aside.clearStaging(io, root));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, dir, .{}));
+    try tmp.dir.createDirPath(io, dir ++ "/bin/empty");
+    const left = try set_aside.leftoverDirectories(arena.allocator(), io, root, &image_folders);
+    try std.testing.expectEqual(0, left.len);
+    try tmp.dir.deleteDir(io, "root");
 }
 
 test "a configured app cannot override a foreign app.next" {

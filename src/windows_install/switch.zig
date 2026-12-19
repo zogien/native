@@ -22,7 +22,7 @@ pub const staged = "app.next";
 pub const previous = "app.prev";
 pub const journal = ".native-switch";
 /// The older backup while app.prev holds the current version.
-const parked = ".native-switch-prev";
+pub const parked = ".native-switch-prev";
 /// Written into app.next last, after every file of the staged version.
 pub const staged_marker = ".native-staged";
 /// `updated <from> <to>` or `failed <from> <to>`, read once at startup.
@@ -48,8 +48,6 @@ fn applyStagedWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outc
     const recovered = try recoverWith(root, io, rename);
     if (recovered != .nothing_staged) return recovered;
     if (!exists(root, io, staged ++ "/" ++ staged_marker)) return .nothing_staged;
-    // Never overwrite or clean up an unrelated directory without a journal.
-    if (exists(root, io, parked)) return .busy;
 
     try root.writeFile(io, .{ .sub_path = journal, .data = "switching\n" });
     if (exists(root, io, current)) {
@@ -95,10 +93,9 @@ fn finishSwitch(root: std.Io.Dir, io: std.Io) !void {
     try root.deleteFile(io, journal);
 }
 
-/// Whether `applyStaged` has anything to do: a complete staged version, or
-/// a switch a crash interrupted.
+/// A complete staged version, an interrupted switch or a leftover backup.
 pub fn hasPending(root: std.Io.Dir, io: std.Io) bool {
-    return exists(root, io, journal) or exists(root, io, staged ++ "/" ++ staged_marker);
+    return exists(root, io, journal) or exists(root, io, parked) or exists(root, io, staged ++ "/" ++ staged_marker);
 }
 
 /// Only a journal and a missing app directory identify app.prev as
@@ -118,14 +115,24 @@ pub fn restoreCurrent(root: std.Io.Dir, io: std.Io) !void {
     try restoreBackup(root, io, renameDirectory);
 }
 
-/// Completes or undoes a switch a crash interrupted. Only acts while the
-/// journal exists.
+/// Completes or undoes an interrupted switch and reconciles old backups.
 pub fn recover(root: std.Io.Dir, io: std.Io) !void {
     _ = try recoverWith(root, io, renameDirectory);
 }
 
 fn recoverWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outcome {
-    if (!exists(root, io, journal)) return .nothing_staged;
+    if (!exists(root, io, journal)) {
+        // A reinstall or an older launcher may have removed the journal
+        // before the older backup could be deleted. Keep one backup.
+        if (exists(root, io, parked)) {
+            if (exists(root, io, previous)) {
+                try root.deleteTree(io, parked);
+            } else {
+                try rename(root, io, parked, previous);
+            }
+        }
+        return .nothing_staged;
+    }
     if (!exists(root, io, current)) {
         if (exists(root, io, staged ++ "/" ++ staged_marker)) return moveStaged(root, io, rename);
         try rename(root, io, previous, current);
@@ -249,7 +256,7 @@ test "recovery restores the previous version when the staged copy is gone" {
     try std.testing.expectEqualStrings("1.0.0", version);
 }
 
-test "only a complete staged copy or a journal is pending" {
+test "a complete staged copy and a journal each count as pending" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -448,4 +455,42 @@ test "a newer staged release can switch after earlier backup cleanup was deferre
     try std.testing.expect(!exists(tmp.dir, io, staged));
     try std.testing.expect(!exists(tmp.dir, io, parked));
     try std.testing.expect(!exists(tmp.dir, io, journal));
+}
+
+test "a parked backup without a journal does not block the next update" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try prepareSwitch(tmp.dir);
+    try renameDirectory(tmp.dir, io, previous, parked);
+    try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, io));
+    try expectVersion(tmp.dir, current, "1.1.0");
+    try expectVersion(tmp.dir, previous, "1.0.0");
+    try std.testing.expect(!exists(tmp.dir, io, parked));
+    try std.testing.expect(!hasPending(tmp.dir, io));
+}
+
+test "without a journal the only backup returns to app.prev" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try writeVersion(tmp.dir, io, current, "1.0.0");
+    try writeVersion(tmp.dir, io, parked, "0.9.0");
+    try std.testing.expect(hasPending(tmp.dir, io));
+    try std.testing.expectEqual(Outcome.nothing_staged, try applyStaged(tmp.dir, io));
+    try expectVersion(tmp.dir, previous, "0.9.0");
+    try std.testing.expect(!exists(tmp.dir, io, parked));
+    try std.testing.expect(!hasPending(tmp.dir, io));
+}
+
+test "without a journal app.prev takes precedence over the parked backup" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try writeVersion(tmp.dir, io, current, "1.1.0");
+    try writeVersion(tmp.dir, io, previous, "1.0.0");
+    try writeVersion(tmp.dir, io, parked, "0.9.0");
+    try recover(tmp.dir, io);
+    try expectVersion(tmp.dir, previous, "1.0.0");
+    try std.testing.expect(!exists(tmp.dir, io, parked));
 }
