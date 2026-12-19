@@ -182,7 +182,11 @@ fn recordSwitch(context: *Context, root: std.Io.Dir, before: []const u8, result:
     if (from.len == 0) return;
     const action = if (outcome == .busy) "failed" else "updated";
     const record = std.fmt.allocPrint(context.gpa, "{s} {s} {s}\n", .{ action, from, after.version }) catch return;
-    root.writeFile(context.io, .{ .sub_path = install_switch.update_result, .data = record }) catch {};
+    if (outcome == .switched) {
+        install_switch.finishSwitch(root, context.io, record) catch {};
+    } else {
+        root.writeFile(context.io, .{ .sub_path = install_switch.update_result, .data = record }) catch {};
+    }
 }
 
 /// The per-app mutex a version switch holds, owned once this returns; null
@@ -1485,24 +1489,66 @@ test "the launcher records failure when neither the current image nor its backup
 }
 
 test "recovery after promotion reports the update from app.prev exactly once" {
+    try expectPromotedUpdate(false);
+}
+
+test "a crash after removing the promoted marker still reports success" {
+    try expectPromotedUpdate(true);
+}
+
+fn expectPromotedUpdate(remove_marker: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const io = std.testing.io;
     var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
-    try writeTestImage(tmp.dir, install_switch.previous, "1.0.0");
+
+    try writeTestImage(tmp.dir, install_switch.current, "1.0.0");
     try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try writeTestImage(tmp.dir, install_switch.parked, "0.9.0");
     try install_switch.markStaged(tmp.dir, io);
     try tmp.dir.writeFile(io, .{ .sub_path = install_switch.journal, .data = "switching\n" });
+    try install_switch.renameDirectory(tmp.dir, io, install_switch.current, install_switch.previous);
     try install_switch.renameDirectory(tmp.dir, io, install_switch.staged, install_switch.current);
+    // Stop on either side of finishSwitch's first step, before publishing
+    // the result or deleting the parked backup.
+    if (remove_marker) try tmp.dir.deleteFile(io, install_switch.current ++ "/" ++ install_switch.staged_marker);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+
     const before = (try readSwitchConfig(&context, tmp.dir)).version;
     recordSwitch(&context, tmp.dir, before, install_switch.applyStaged(tmp.dir, io));
+    try std.testing.expectEqualStrings("1.2.3", (try readInstalledConfig(&context, tmp.dir)).version);
+    try std.testing.expectEqualStrings("1.0.0", (try readImageConfig(&context, tmp.dir, install_switch.previous)).version);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.parked, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.journal, .{}));
     var buffer: [64]u8 = undefined;
     try std.testing.expectEqualStrings("updated 1.0.0 1.2.3\n", try tmp.dir.readFile(io, install_switch.update_result, &buffer));
     try tmp.dir.deleteFile(io, install_switch.update_result);
     recordSwitch(&context, tmp.dir, before, install_switch.applyStaged(tmp.dir, io));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+}
+
+test "an interrupted result publication can be retried without switching twice" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try writeTestImage(tmp.dir, install_switch.current, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try install_switch.markStaged(tmp.dir, io);
+    // A directory at the result path prevents replacing it with a file.
+    try tmp.dir.createDirPath(io, install_switch.update_result);
+    recordSwitch(&context, tmp.dir, "1.0.0", install_switch.applyStaged(tmp.dir, io));
+    try std.testing.expectEqualStrings("1.2.3", (try readInstalledConfig(&context, tmp.dir)).version);
+    try tmp.dir.access(io, install_switch.journal, .{});
+    try tmp.dir.deleteDir(io, install_switch.update_result);
+    recordSwitch(&context, tmp.dir, "1.2.3", install_switch.applyStaged(tmp.dir, io));
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("updated 1.0.0 1.2.3\n", try tmp.dir.readFile(io, install_switch.update_result, &buffer));
+    try std.testing.expect(!install_switch.hasPending(tmp.dir, io));
 }
 
 test "an unknown installed version never produces a partial failure record" {
