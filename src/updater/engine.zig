@@ -36,6 +36,7 @@
 //!                                    archive_size, archive_digest, archive_invalid, disk
 //!   authorization <required|pending> when installation needs administrator approval
 //!   last updated <from> <to>         in the launch that applied a staged release
+//!   install failed <from> <to>       when a blocked Windows switch left it staged
 //!
 //! A record fits one channel post (`max_status_bytes`); release notes,
 //! up to 16 KiB, come from the `notes` request instead.
@@ -153,6 +154,12 @@ pub const Authorization = struct {
     release: *const fn (*anyopaque) void,
 };
 
+/// The previous switch's version pair, stored in the caller's buffer.
+pub const InstallResult = union(enum) {
+    updated: []const u8,
+    failed: []const u8,
+};
+
 /// The platform half of the updater.
 pub const Backend = struct {
     context: *anyopaque,
@@ -161,8 +168,8 @@ pub const Backend = struct {
     eligibility: *const fn (context: *anyopaque) ?Unsupported,
     /// The version staged for the next launch, if a complete one is.
     staged_version: *const fn (context: *anyopaque, output: []u8) ?[]const u8,
-    /// The previous launch's switch, `<from> <to>`, reported once.
-    take_last_update: *const fn (context: *anyopaque, output: []u8) ?[]const u8,
+    /// Consume the switch record once and return `<from> <to>` in output.
+    take_last_update: *const fn (context: *anyopaque, output: []u8) ?InstallResult,
     /// GET `url` into `output`.
     fetch: *const fn (context: *anyopaque, url: []const u8, policy: feed.UrlPolicy, output: []u8) FetchError![]const u8,
     /// Download the release's archive, check its size and SHA-256,
@@ -251,7 +258,7 @@ const Engine = struct {
     has_release: bool = false,
     received: u64 = 0,
     last_update_buffer: [2 * max_version_bytes + 1]u8 = undefined,
-    last_update_len: usize = 0,
+    last_update: ?InstallResult = null,
     restart_prepared: bool = false,
     authorization_pending: bool = false,
     authorizer: ?std.Thread = null,
@@ -311,7 +318,7 @@ fn configureState(config: Config) void {
     }
     engine.keys_len = copyInto(&engine.keys_buffer, config.public_keys);
     engine.target_len = copyInto(&engine.target_buffer, target);
-    if (backend.take_last_update(backend.context, &engine.last_update_buffer)) |last| engine.last_update_len = last.len;
+    engine.last_update = backend.take_last_update(backend.context, &engine.last_update_buffer);
     if (backend.eligibility(backend.context)) |reason| {
         engine.unsupported = reason;
         return;
@@ -802,7 +809,10 @@ fn renderTo(writer: *std.Io.Writer) !void {
     if (engine.state != .unsupported and engine.backend.?.authorization != null) {
         try writer.print("authorization {s}\n", .{if (engine.authorization_pending) "pending" else "required"});
     }
-    if (engine.last_update_len > 0) try writer.print("last updated {s}\n", .{engine.last_update_buffer[0..engine.last_update_len]});
+    if (engine.last_update) |result| switch (result) {
+        .updated => |versions| try writer.print("last updated {s}\n", .{versions}),
+        .failed => |versions| try writer.print("install failed {s}\n", .{versions}),
+    };
 }
 
 fn stateName(state: State) []const u8 {
@@ -908,9 +918,9 @@ const FakeBackend = struct {
         const staged = get(context).staged orelse return null;
         return output[0..copyInto(output, staged)];
     }
-    fn takeLastUpdate(context: *anyopaque, output: []u8) ?[]const u8 {
+    fn takeLastUpdate(context: *anyopaque, output: []u8) ?InstallResult {
         const last = get(context).last_update orelse return null;
-        return output[0..copyInto(output, last)];
+        return .{ .updated = output[0..copyInto(output, last)] };
     }
     fn fetch(context: *anyopaque, url: []const u8, policy: feed.UrlPolicy, output: []u8) FetchError![]const u8 {
         _ = url;

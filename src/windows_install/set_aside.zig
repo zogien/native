@@ -361,7 +361,7 @@ pub fn cleanupCommand(arena: Allocator, cmd_exe: []const u8, root_path: []const 
 const testing = std.testing;
 
 /// Renames like the Win32 move, refusing the paths in `refuse`.
-const TestMover = struct {
+pub const TestMover = struct {
     io: Io,
     refuse: []const []const u8 = &.{},
     /// Refuses whole directories, as a working directory inside them does.
@@ -373,7 +373,7 @@ const TestMover = struct {
     obstruct: ?[]const u8 = null,
     calls: usize = 0,
 
-    fn mover(self: *TestMover) Mover {
+    pub fn mover(self: *TestMover) Mover {
         return .{ .context = self, .move = moveFn };
     }
 

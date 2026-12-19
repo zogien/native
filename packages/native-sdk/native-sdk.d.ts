@@ -649,6 +649,8 @@ export interface NativeSdkUpdateStatus {
   authorization?: string;
   /** `"<from> <to>"` on the first launch after an update. */
   lastUpdated?: string;
+  /** `"<from> <to>"` on the first launch after a blocked per-user Windows update. The release stays ready. */
+  installFailed?: string;
 }
 
 /** Valid UTF-8 is a string. Any other field retains all its original bytes. */

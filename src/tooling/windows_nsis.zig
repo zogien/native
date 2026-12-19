@@ -253,7 +253,8 @@ const manifest_suffix = ".files";
 /// (switch.zig), the copies an elevated update makes (machine.zig), the
 /// earlier setup program's archive, and a launcher an update moved aside.
 const transient_files = [_][]const u8{ ".native-switch", ".native-update-result", ".native-update-feed.json", ".native-update.zip", ".native-setup.zip", ".native-write-probe" };
-const image_folders = [_][]const u8{ "app.next", "app.prev", "app" };
+const parked_backup = ".native-switch-prev";
+const image_folders = [_][]const u8{ "app.next", "app.prev", parked_backup, "app" };
 
 pub const ScriptError = error{InvalidInstallerPath} || std.Io.Writer.Error;
 
@@ -707,7 +708,7 @@ fn writeWebView2(w: *std.Io.Writer, webview2: Script.WebView2) !void {
 }
 
 /// NativeSetAside (un.NativeSetAside for the uninstaller): the helper
-/// moves app.next, app.prev, app and the launcher into .native-old, all or
+/// moves the image folders and the launcher into .native-old, all or
 /// nothing. While a program holds a file, Retry/Cancel lists the programs
 /// Restart Manager names, with the installed version untouched; a silent
 /// run exits with code 4. A helper that cannot start, or an installed
@@ -723,6 +724,7 @@ fn writeSetAside(w: *std.Io.Writer, script: Script, uninstall: bool) !void {
         \\      ${If} ${FileExists} "$INSTDIR\app\*.*"
         \\      ${OrIf} ${FileExists} "$INSTDIR\app.next\*.*"
         \\      ${OrIf} ${FileExists} "$INSTDIR\app.prev\*.*"
+        \\      ${OrIf} ${FileExists} "$INSTDIR\.native-switch-prev\*.*"
         \\        MessageBox MB_OK|MB_ICONSTOP "$(native_remove_failed)" /SD IDOK
         \\        SetErrorLevel 1
         \\        Abort
@@ -970,23 +972,50 @@ fn writeUninstaller(w: *std.Io.Writer, script: Script, key: []const u8) !void {
     try writeLauncherPath(w, script);
     try w.writeByte('\n');
     try writeTransientDeletes(w, script);
+    // A downgraded launcher may omit the backup from set-aside. Retry
+    // transient sharing violations, then hand it to the older helper
+    // under the staging name it already cleans up and schedules.
+    try w.writeAll(
+        \\  StrCpy $R2 8
+        \\  ${DoWhile} ${FileExists} "$INSTDIR\.native-switch-prev\*.*"
+        \\    ClearErrors
+        \\    RMDir /r "$INSTDIR\.native-switch-prev"
+        \\    ${IfNot} ${Errors}
+        \\      ${ExitDo}
+        \\    ${EndIf}
+        \\    ${If} $R2 == 0
+        \\      Rename "$INSTDIR\.native-switch-prev" "$INSTDIR\.native-old"
+        \\      ${ExitDo}
+        \\    ${EndIf}
+        \\    Sleep 250
+        \\    IntOp $R2 $R2 - 1
+        \\  ${Loop}
+        \\
+    );
     // Out of the folder before removing it: it may be the working one.
     try w.writeAll("  Delete \"$INSTDIR\\uninstall.exe\"\n  SetOutPath \"$TEMP\"\n  ClearErrors\n  ExecWait '\"" ++ helper ++ "\" --installer-helper clean-up \"$INSTDIR\" \"");
     try writeEscaped(w, script.bundle_id);
     try w.writeAll(
         \\" "$NativeScope"' $0
-        \\  ${IfNot} ${Errors}
-        \\    ${If} $0 == 1
-        \\      ${If} $NativeScope == machine
-        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_restart)" /SD IDOK
-        \\      ${Else}
-        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_sign_in)" /SD IDOK
-        \\      ${EndIf}
-        \\      SetErrorLevel 3010
-        \\    ${ElseIf} $0 == 2
-        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
-        \\      SetErrorLevel 3010
+        \\  ${If} ${Errors}
+        \\    StrCpy $0 0
+        \\  ${EndIf}
+        \\  ${If} ${FileExists} "$INSTDIR\.native-switch-prev\*.*"
+        \\    StrCpy $0 2
+        \\  ${ElseIf} $0 != 1
+        \\  ${AndIf} ${FileExists} "$INSTDIR\.native-old\*.*"
+        \\    StrCpy $0 2
+        \\  ${EndIf}
+        \\  ${If} $0 == 1
+        \\    ${If} $NativeScope == machine
+        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_restart)" /SD IDOK
+        \\    ${Else}
+        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_sign_in)" /SD IDOK
         \\    ${EndIf}
+        \\    SetErrorLevel 3010
+        \\  ${ElseIf} $0 == 2
+        \\    MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
+        \\    SetErrorLevel 3010
         \\  ${EndIf}
         \\  RMDir "$INSTDIR"
         \\
@@ -1939,6 +1968,65 @@ test "the app is closed only with the user's consent, and never when silent" {
     try expectLine(text, "LangString native_running ${LANG_SIMPCHINESE} \"$(^Name) 正在运行。点击“确定”将其关闭并继续。\"");
 }
 
+test "setup and uninstall clean up the parked backup even with an older launcher" {
+    const text = try render(testScript(.{}));
+    defer std.testing.allocator.free(text);
+    const remove = "RMDir /r \"$INSTDIR\\.native-switch-prev\"";
+    inline for (.{ "NativeSetAside", "un.NativeSetAside" }) |name| {
+        try expectLine(functionBody(text, name), remove);
+    }
+    try expectLine(functionBody(text, "NativeSetAside"), "${OrIf} ${FileExists} \"$INSTDIR\\.native-switch-prev\\*.*\"");
+    const uninstall = sectionBody(text, "Section \"Uninstall\"");
+    try expectLine(uninstall, remove);
+    try std.testing.expect(std.mem.indexOf(u8, uninstall, "Call un.NativeSetAside").? < std.mem.indexOf(u8, uninstall, remove).?);
+}
+
+test "a downgraded helper cannot hide a failed parked backup deletion" {
+    inline for (.{ InstallMode.current_user, InstallMode.per_machine }) |mode| {
+        const text = try render(testScript(.{ .install_mode = mode }));
+        defer std.testing.allocator.free(text);
+        const uninstall = sectionBody(text, "Section \"Uninstall\"");
+        const after_move = uninstall[std.mem.indexOf(u8, uninstall, "Call un.NativeSetAside").?..];
+        const cleanup = std.mem.indexOf(u8, after_move, "--installer-helper clean-up").?;
+        const before = after_move[0..cleanup];
+        const after = after_move[cleanup..];
+        try std.testing.expect(std.mem.indexOf(u8, before,
+            \\  StrCpy $R2 8
+            \\  ${DoWhile} ${FileExists} "$INSTDIR\.native-switch-prev\*.*"
+            \\    ClearErrors
+            \\    RMDir /r "$INSTDIR\.native-switch-prev"
+            \\    ${IfNot} ${Errors}
+            \\      ${ExitDo}
+            \\    ${EndIf}
+            \\    ${If} $R2 == 0
+            \\      Rename "$INSTDIR\.native-switch-prev" "$INSTDIR\.native-old"
+            \\      ${ExitDo}
+            \\    ${EndIf}
+            \\    Sleep 250
+            \\    IntOp $R2 $R2 - 1
+            \\  ${Loop}
+        ) != null);
+        // A helper may be missing, or may return success without ever
+        // looking at the parked folder. Only exit 1 confirms scheduling.
+        try std.testing.expect(std.mem.indexOf(u8, after,
+            \\  ${If} ${Errors}
+            \\    StrCpy $0 0
+            \\  ${EndIf}
+            \\  ${If} ${FileExists} "$INSTDIR\.native-switch-prev\*.*"
+            \\    StrCpy $0 2
+            \\  ${ElseIf} $0 != 1
+            \\  ${AndIf} ${FileExists} "$INSTDIR\.native-old\*.*"
+            \\    StrCpy $0 2
+            \\  ${EndIf}
+        ) != null);
+        try std.testing.expect(std.mem.indexOf(u8, after,
+            \\  ${ElseIf} $0 == 2
+            \\    MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
+            \\    SetErrorLevel 3010
+        ) != null);
+    }
+}
+
 test "the installed version moves aside, and a held file lists its programs with Retry and Cancel" {
     const text = try render(testScript(.{}));
     defer std.testing.allocator.free(text);
@@ -1968,14 +2056,14 @@ test "the installed version moves aside, and a held file lists its programs with
         // start or does not know the verb.
         const fallback = body[std.mem.indexOf(u8, body, "${If} ${Errors}\n    ${OrIf} $0 == 3\n").?..std.mem.indexOf(u8, body, "${If} $0 == 0").?];
         try expectLine(fallback, "RMDir /r \"$INSTDIR\\app\"");
-        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, "RMDir /r"));
+        try std.testing.expectEqual(image_folders.len, std.mem.count(u8, body, "RMDir /r"));
     }
     // Only the installer checks the fallback's result: a version left in
     // place would be overwritten in part.
     try expectLine(functionBody(text, "NativeSetAside"), "MessageBox MB_OK|MB_ICONSTOP \"$(native_remove_failed)\" /SD IDOK");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, functionBody(text, "un.NativeSetAside"), "remove_failed"));
-    // Nothing else removes the image folders.
-    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, text, "RMDir /r"));
+    // The uninstaller also covers an older helper that skipped the backup.
+    try std.testing.expectEqual(2 * image_folders.len + 1, std.mem.count(u8, text, "RMDir /r"));
     const install = sectionBody(text, "Section \"-Install\"");
     try expectNoText(install, "RMDir /r");
     try std.testing.expect(std.mem.indexOf(u8, install, "Call NativeWaitUntilClosed").? < std.mem.indexOf(u8, install, "Call NativeSetAside").?);
@@ -2002,18 +2090,18 @@ test "the uninstaller removes nothing before the app has moved aside and reports
         \\  SetOutPath "$TEMP"
         \\  ClearErrors
         \\  ExecWait '"$PLUGINSDIR\native-setup-helper.exe" --installer-helper clean-up "$INSTDIR" "dev.example.notes" "$NativeScope"' $0
-        \\  ${IfNot} ${Errors}
-        \\    ${If} $0 == 1
-        \\      ${If} $NativeScope == machine
-        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_restart)" /SD IDOK
-        \\      ${Else}
-        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_sign_in)" /SD IDOK
-        \\      ${EndIf}
-        \\      SetErrorLevel 3010
-        \\    ${ElseIf} $0 == 2
-        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
-        \\      SetErrorLevel 3010
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, uninstall,
+        \\  ${If} $0 == 1
+        \\    ${If} $NativeScope == machine
+        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_restart)" /SD IDOK
+        \\    ${Else}
+        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_sign_in)" /SD IDOK
         \\    ${EndIf}
+        \\    SetErrorLevel 3010
+        \\  ${ElseIf} $0 == 2
+        \\    MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
+        \\    SetErrorLevel 3010
         \\  ${EndIf}
         \\  RMDir "$INSTDIR"
     ) != null);

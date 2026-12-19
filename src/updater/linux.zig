@@ -270,11 +270,11 @@ pub fn discardIn(io: std.Io, self: *const Install) void {
     removeStaged(io, parent, &names);
 }
 
-fn takeLastUpdate(context: *anyopaque, output: []u8) ?[]const u8 {
+fn takeLastUpdate(context: *anyopaque, output: []u8) ?engine.InstallResult {
     const self = get(context);
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
-    return takeLastUpdateIn(threaded.io(), self, output);
+    return .{ .updated = takeLastUpdateIn(threaded.io(), self, output) orelse return null };
 }
 
 /// The update the previous launch applied, `<from> <to>`, reported once.
