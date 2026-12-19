@@ -972,25 +972,50 @@ fn writeUninstaller(w: *std.Io.Writer, script: Script, key: []const u8) !void {
     try writeLauncherPath(w, script);
     try w.writeByte('\n');
     try writeTransientDeletes(w, script);
-    // A downgraded launcher may support set-aside but omit this backup.
-    try w.writeAll("  RMDir /r \"$INSTDIR\\" ++ parked_backup ++ "\"\n");
+    // A downgraded launcher may omit the backup from set-aside. Retry
+    // transient sharing violations, then hand it to the older helper
+    // under the staging name it already cleans up and schedules.
+    try w.writeAll(
+        \\  StrCpy $R2 8
+        \\  ${DoWhile} ${FileExists} "$INSTDIR\.native-switch-prev\*.*"
+        \\    ClearErrors
+        \\    RMDir /r "$INSTDIR\.native-switch-prev"
+        \\    ${IfNot} ${Errors}
+        \\      ${ExitDo}
+        \\    ${EndIf}
+        \\    ${If} $R2 == 0
+        \\      Rename "$INSTDIR\.native-switch-prev" "$INSTDIR\.native-old"
+        \\      ${ExitDo}
+        \\    ${EndIf}
+        \\    Sleep 250
+        \\    IntOp $R2 $R2 - 1
+        \\  ${Loop}
+        \\
+    );
     // Out of the folder before removing it: it may be the working one.
     try w.writeAll("  Delete \"$INSTDIR\\uninstall.exe\"\n  SetOutPath \"$TEMP\"\n  ClearErrors\n  ExecWait '\"" ++ helper ++ "\" --installer-helper clean-up \"$INSTDIR\" \"");
     try writeEscaped(w, script.bundle_id);
     try w.writeAll(
         \\" "$NativeScope"' $0
-        \\  ${IfNot} ${Errors}
-        \\    ${If} $0 == 1
-        \\      ${If} $NativeScope == machine
-        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_restart)" /SD IDOK
-        \\      ${Else}
-        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_sign_in)" /SD IDOK
-        \\      ${EndIf}
-        \\      SetErrorLevel 3010
-        \\    ${ElseIf} $0 == 2
-        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
-        \\      SetErrorLevel 3010
+        \\  ${If} ${Errors}
+        \\    StrCpy $0 0
+        \\  ${EndIf}
+        \\  ${If} ${FileExists} "$INSTDIR\.native-switch-prev\*.*"
+        \\    StrCpy $0 2
+        \\  ${ElseIf} $0 != 1
+        \\  ${AndIf} ${FileExists} "$INSTDIR\.native-old\*.*"
+        \\    StrCpy $0 2
+        \\  ${EndIf}
+        \\  ${If} $0 == 1
+        \\    ${If} $NativeScope == machine
+        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_restart)" /SD IDOK
+        \\    ${Else}
+        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_sign_in)" /SD IDOK
         \\    ${EndIf}
+        \\    SetErrorLevel 3010
+        \\  ${ElseIf} $0 == 2
+        \\    MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
+        \\    SetErrorLevel 3010
         \\  ${EndIf}
         \\  RMDir "$INSTDIR"
         \\
@@ -1956,6 +1981,52 @@ test "setup and uninstall clean up the parked backup even with an older launcher
     try std.testing.expect(std.mem.indexOf(u8, uninstall, "Call un.NativeSetAside").? < std.mem.indexOf(u8, uninstall, remove).?);
 }
 
+test "a downgraded helper cannot hide a failed parked backup deletion" {
+    inline for (.{ InstallMode.current_user, InstallMode.per_machine }) |mode| {
+        const text = try render(testScript(.{ .install_mode = mode }));
+        defer std.testing.allocator.free(text);
+        const uninstall = sectionBody(text, "Section \"Uninstall\"");
+        const after_move = uninstall[std.mem.indexOf(u8, uninstall, "Call un.NativeSetAside").?..];
+        const cleanup = std.mem.indexOf(u8, after_move, "--installer-helper clean-up").?;
+        const before = after_move[0..cleanup];
+        const after = after_move[cleanup..];
+        try std.testing.expect(std.mem.indexOf(u8, before,
+            \\  StrCpy $R2 8
+            \\  ${DoWhile} ${FileExists} "$INSTDIR\.native-switch-prev\*.*"
+            \\    ClearErrors
+            \\    RMDir /r "$INSTDIR\.native-switch-prev"
+            \\    ${IfNot} ${Errors}
+            \\      ${ExitDo}
+            \\    ${EndIf}
+            \\    ${If} $R2 == 0
+            \\      Rename "$INSTDIR\.native-switch-prev" "$INSTDIR\.native-old"
+            \\      ${ExitDo}
+            \\    ${EndIf}
+            \\    Sleep 250
+            \\    IntOp $R2 $R2 - 1
+            \\  ${Loop}
+        ) != null);
+        // A helper may be missing, or may return success without ever
+        // looking at the parked folder. Only exit 1 confirms scheduling.
+        try std.testing.expect(std.mem.indexOf(u8, after,
+            \\  ${If} ${Errors}
+            \\    StrCpy $0 0
+            \\  ${EndIf}
+            \\  ${If} ${FileExists} "$INSTDIR\.native-switch-prev\*.*"
+            \\    StrCpy $0 2
+            \\  ${ElseIf} $0 != 1
+            \\  ${AndIf} ${FileExists} "$INSTDIR\.native-old\*.*"
+            \\    StrCpy $0 2
+            \\  ${EndIf}
+        ) != null);
+        try std.testing.expect(std.mem.indexOf(u8, after,
+            \\  ${ElseIf} $0 == 2
+            \\    MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
+            \\    SetErrorLevel 3010
+        ) != null);
+    }
+}
+
 test "the installed version moves aside, and a held file lists its programs with Retry and Cancel" {
     const text = try render(testScript(.{}));
     defer std.testing.allocator.free(text);
@@ -2019,18 +2090,18 @@ test "the uninstaller removes nothing before the app has moved aside and reports
         \\  SetOutPath "$TEMP"
         \\  ClearErrors
         \\  ExecWait '"$PLUGINSDIR\native-setup-helper.exe" --installer-helper clean-up "$INSTDIR" "dev.example.notes" "$NativeScope"' $0
-        \\  ${IfNot} ${Errors}
-        \\    ${If} $0 == 1
-        \\      ${If} $NativeScope == machine
-        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_restart)" /SD IDOK
-        \\      ${Else}
-        \\        MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_sign_in)" /SD IDOK
-        \\      ${EndIf}
-        \\      SetErrorLevel 3010
-        \\    ${ElseIf} $0 == 2
-        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
-        \\      SetErrorLevel 3010
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, uninstall,
+        \\  ${If} $0 == 1
+        \\    ${If} $NativeScope == machine
+        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_restart)" /SD IDOK
+        \\    ${Else}
+        \\      MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_sign_in)" /SD IDOK
         \\    ${EndIf}
+        \\    SetErrorLevel 3010
+        \\  ${ElseIf} $0 == 2
+        \\    MessageBox MB_OK|MB_ICONINFORMATION "$(native_uninstall_left_manual)" /SD IDOK
+        \\    SetErrorLevel 3010
         \\  ${EndIf}
         \\  RMDir "$INSTDIR"
     ) != null);
