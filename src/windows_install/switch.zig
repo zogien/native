@@ -44,7 +44,7 @@ pub fn applyStaged(root: std.Io.Dir, io: std.Io) !Outcome {
     return applyStagedWith(root, io, renameDirectory);
 }
 
-fn applyStagedWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outcome {
+pub fn applyStagedWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outcome {
     const recovered = try recoverWith(root, io, rename);
     if (recovered != .nothing_staged) return recovered;
     if (!exists(root, io, staged ++ "/" ++ staged_marker)) return .nothing_staged;
@@ -137,6 +137,12 @@ fn recoverWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outcome 
         if (exists(root, io, staged ++ "/" ++ staged_marker)) return moveStaged(root, io, rename);
         try rename(root, io, previous, current);
     } else if (exists(root, io, previous)) {
+        // The marker moved with app.next. Until cleanup removes it the
+        // promotion still needs reporting, even if backup deletion fails.
+        if (exists(root, io, current ++ "/" ++ staged_marker)) {
+            finishSwitch(root, io) catch {};
+            return .switched;
+        }
         // Both installed versions are in place. Any parked backup is
         // obsolete, even if the new app has already staged another release.
         finishSwitch(root, io) catch |err| {
@@ -352,7 +358,7 @@ test "recovery rolls back when the staged version is still busy" {
     try writeVersion(tmp.dir, io, staged, "1.1.0");
     try markStaged(tmp.dir, io);
     try tmp.dir.writeFile(io, .{ .sub_path = journal, .data = "switching\n" });
-    _ = try recoverWith(tmp.dir, io, blockRename(staged, current));
+    try std.testing.expectEqual(Outcome.busy, try recoverWith(tmp.dir, io, blockRename(staged, current)));
     try expectVersion(tmp.dir, current, "1.0.0");
     try expectVersion(tmp.dir, staged, "1.1.0");
     try std.testing.expect(exists(tmp.dir, io, staged ++ "/" ++ staged_marker));
@@ -493,4 +499,16 @@ test "without a journal app.prev takes precedence over the parked backup" {
     try recover(tmp.dir, io);
     try expectVersion(tmp.dir, previous, "1.0.0");
     try std.testing.expect(!exists(tmp.dir, io, parked));
+}
+
+test "retrying deferred cleanup does not report a completed update again" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try writeVersion(tmp.dir, io, current, "1.1.0");
+    try writeVersion(tmp.dir, io, previous, "1.0.0");
+    try writeVersion(tmp.dir, io, parked, "0.9.0");
+    try tmp.dir.writeFile(io, .{ .sub_path = journal, .data = "switching\n" });
+    try std.testing.expectEqual(Outcome.nothing_staged, try applyStaged(tmp.dir, io));
+    try std.testing.expect(!hasPending(tmp.dir, io));
 }

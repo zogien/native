@@ -157,18 +157,31 @@ fn applyPending(context: *Context, root: std.Io.Dir, root_path: []const u8) void
     if (!install_switch.hasPending(root, context.io)) return;
     if (appRunning(context, root_path) catch true) return;
     const before = if (installed) |config| config.version else "";
-    const outcome = install_switch.applyStaged(root, context.io) catch return;
-    recordSwitch(context, root, before, outcome);
+    recordSwitch(context, root, before, install_switch.applyStaged(root, context.io));
 }
 
-fn recordSwitch(context: *Context, root: std.Io.Dir, before: []const u8, outcome: install_switch.Outcome) void {
+fn recordSwitch(context: *Context, root: std.Io.Dir, before: []const u8, result: anyerror!install_switch.Outcome) void {
+    // Rolling back the backup can fail even though the installed app is
+    // back in place. It can still start and report the failed attempt.
+    const outcome = result catch blk: {
+        root.access(context.io, install_switch.current, .{}) catch return;
+        root.access(context.io, install_switch.staged ++ "/" ++ install_switch.staged_marker, .{}) catch return;
+        break :blk install_switch.Outcome.busy;
+    };
     const after = switch (outcome) {
         .nothing_staged => return,
         .switched => readInstalledConfig(context, root),
         .busy => readImageConfig(context, root, install_switch.staged),
     } catch return;
+    // Recovery may have started after the new app was already in place.
+    // On rollback app.prev may instead hold an even older backup.
+    const from = if (outcome == .switched)
+        (readImageConfig(context, root, install_switch.previous) catch return).version
+    else
+        before;
+    if (from.len == 0) return;
     const action = if (outcome == .busy) "failed" else "updated";
-    const record = std.fmt.allocPrint(context.gpa, "{s} {s} {s}\n", .{ action, before, after.version }) catch return;
+    const record = std.fmt.allocPrint(context.gpa, "{s} {s} {s}\n", .{ action, from, after.version }) catch return;
     root.writeFile(context.io, .{ .sub_path = install_switch.update_result, .data = record }) catch {};
 }
 
@@ -1396,6 +1409,113 @@ test "the elevated launcher checks permissions and process exit before recoverin
     try std.testing.expectEqualStrings("1.1.0", try install.installedVersion(&buffer));
     try std.testing.expectEqualStrings("updated 1.0.0 1.1.0\n", try install.root.readFile(io, install_switch.update_result, &buffer));
     try std.testing.expectError(error.FileNotFound, install.root.access(io, install_switch.journal, .{}));
+}
+
+fn writeTestImage(root: std.Io.Dir, comptime image: []const u8, comptime version: []const u8) !void {
+    const config = try std.mem.replaceOwned(u8, std.testing.allocator, notes_config, "1.2.3", version);
+    defer std.testing.allocator.free(config);
+    try root.createDirPath(std.testing.io, image);
+    try root.writeFile(std.testing.io, .{ .sub_path = image ++ "/" ++ install_config.file_name, .data = config });
+}
+
+fn denyPromotion(root: std.Io.Dir, io: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+    if (std.mem.eql(u8, from, install_switch.staged)) return error.AccessDenied;
+    return install_switch.renameDirectory(root, io, from, to);
+}
+
+fn denyPromotionAndBackup(root: std.Io.Dir, io: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+    if (std.mem.eql(u8, from, install_switch.parked)) return error.AccessDenied;
+    return denyPromotion(root, io, from, to);
+}
+
+fn expectRecoveryRecord(comptime rename: anytype, expected: []const u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try writeTestImage(tmp.dir, install_switch.parked, "0.9.0");
+    try writeTestImage(tmp.dir, install_switch.previous, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try install_switch.markStaged(tmp.dir, io);
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.journal, .data = "switching\n" });
+    const before = (try readSwitchConfig(&context, tmp.dir)).version;
+    const result = install_switch.applyStagedWith(tmp.dir, io, rename);
+    recordSwitch(&context, tmp.dir, before, result);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(expected, try tmp.dir.readFile(io, install_switch.update_result, &buffer));
+}
+
+test "recovery reports the version from app.prev when the switch succeeds" {
+    try expectRecoveryRecord(install_switch.renameDirectory, "updated 1.0.0 1.2.3\n");
+}
+
+test "recovery reports the version from app.prev when the switch is busy" {
+    try expectRecoveryRecord(denyPromotion, "failed 1.0.0 1.2.3\n");
+}
+
+test "the launcher records failure when app is restored but its backup cannot move back" {
+    try expectRecoveryRecord(denyPromotionAndBackup, "failed 1.0.0 1.2.3\n");
+}
+
+test "the launcher records failure when neither the current image nor its backup can move" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try writeTestImage(tmp.dir, install_switch.previous, "0.9.0");
+    try writeTestImage(tmp.dir, install_switch.current, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try install_switch.markStaged(tmp.dir, io);
+    const blocked = struct {
+        fn move(root: std.Io.Dir, clock: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+            if (std.mem.eql(u8, to, install_switch.previous)) return error.AccessDenied;
+            return install_switch.renameDirectory(root, clock, from, to);
+        }
+    };
+    const before = (try readSwitchConfig(&context, tmp.dir)).version;
+    const result = install_switch.applyStagedWith(tmp.dir, io, blocked.move);
+    try std.testing.expectError(error.AccessDenied, result);
+    recordSwitch(&context, tmp.dir, before, result);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("failed 1.0.0 1.2.3\n", try tmp.dir.readFile(io, install_switch.update_result, &buffer));
+}
+
+test "recovery after promotion reports the update from app.prev exactly once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try writeTestImage(tmp.dir, install_switch.previous, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try install_switch.markStaged(tmp.dir, io);
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.journal, .data = "switching\n" });
+    try install_switch.renameDirectory(tmp.dir, io, install_switch.staged, install_switch.current);
+    const before = (try readSwitchConfig(&context, tmp.dir)).version;
+    recordSwitch(&context, tmp.dir, before, install_switch.applyStaged(tmp.dir, io));
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("updated 1.0.0 1.2.3\n", try tmp.dir.readFile(io, install_switch.update_result, &buffer));
+    try tmp.dir.deleteFile(io, install_switch.update_result);
+    recordSwitch(&context, tmp.dir, before, install_switch.applyStaged(tmp.dir, io));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+}
+
+test "an unknown installed version never produces a partial failure record" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try install_switch.markStaged(tmp.dir, io);
+    recordSwitch(&context, tmp.dir, "", .busy);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
 }
 
 test "the launcher records a busy switch with the staged target version" {
