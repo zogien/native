@@ -29,10 +29,9 @@ pub const staged_marker = ".native-staged";
 pub const update_result = ".native-update-result";
 
 pub const Outcome = enum {
-    /// No complete staged version.
+    /// No fresh switch, including a completed recovery.
     nothing_staged,
-    /// The new image is in place. The caller must publish its result
-    /// with finishSwitch before the journal can be retired.
+    /// This launch installed a staged release outside recovery.
     switched,
     /// A rename was blocked. The staged release is still ready to retry.
     busy,
@@ -47,8 +46,7 @@ pub fn applyStaged(root: std.Io.Dir, io: std.Io) !Outcome {
 }
 
 pub fn applyStagedWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outcome {
-    const recovered = try recoverWith(root, io, rename);
-    if (recovered != .nothing_staged) return recovered;
+    if (try recoverWith(root, io, rename) == .busy) return .busy;
     if (!exists(root, io, staged ++ "/" ++ staged_marker)) return .nothing_staged;
 
     try root.writeFile(io, .{ .sub_path = journal, .data = "switching\n" });
@@ -64,19 +62,22 @@ pub fn applyStagedWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !
             return .busy;
         };
     }
-    return moveStaged(root, io, rename);
+    return moveStaged(root, io, rename, .switched);
 }
 
 /// Both a new switch and recovery reach this point with app vacant.
 /// If even the rollback fails, leave the journal for the next launch.
-fn moveStaged(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outcome {
+fn moveStaged(root: std.Io.Dir, io: std.Io, comptime rename: anytype, success: Outcome) !Outcome {
     rename(root, io, staged, current) catch |err| {
         if (!exists(root, io, previous)) return err;
         try rename(root, io, previous, current);
         try restoreBackup(root, io, rename);
         return .busy;
     };
-    return .switched;
+    // The new image is already in place. Retry any leftover cleanup on
+    // the next launch without changing the result of this switch.
+    finishSwitch(root, io) catch {};
+    return success;
 }
 
 /// app is back at its original name. If restoring the backup is itself
@@ -86,24 +87,10 @@ fn restoreBackup(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !void {
     try root.deleteFile(io, journal);
 }
 
-/// Publish success and retire the journal in the same rename. Until
-/// then a crash can still be recovered using app and app.prev, even
-/// after removing the marker. A blocked backup deletion leaves only an
-/// orphan for the next launch, so it cannot replay the notification.
-/// Pass null when retiring a journal without a launch result.
-pub fn finishSwitch(root: std.Io.Dir, io: std.Io, record: ?[]const u8) !void {
-    return finishSwitchWith(root, io, record, std.Io.Dir.deleteTree);
-}
-
-fn finishSwitchWith(root: std.Io.Dir, io: std.Io, record: ?[]const u8, comptime remove: anytype) !void {
+fn finishSwitch(root: std.Io.Dir, io: std.Io) !void {
     root.deleteFile(io, current ++ "/" ++ staged_marker) catch {};
-    if (record) |line| {
-        try root.writeFile(io, .{ .sub_path = journal, .data = line });
-        try root.rename(journal, root, update_result, io);
-    } else {
-        try root.deleteFile(io, journal);
-    }
-    if (exists(root, io, parked)) try remove(root, io, parked);
+    try root.deleteFile(io, journal);
+    if (exists(root, io, parked)) try root.deleteTree(io, parked);
 }
 
 /// A complete staged version, an interrupted switch or a leftover backup.
@@ -130,7 +117,7 @@ pub fn restoreCurrent(root: std.Io.Dir, io: std.Io) !void {
 
 /// Completes or undoes an interrupted switch and reconciles old backups.
 pub fn recover(root: std.Io.Dir, io: std.Io) !void {
-    if (try recoverWith(root, io, renameDirectory) == .switched) try finishSwitch(root, io, null);
+    _ = try recoverWith(root, io, renameDirectory);
 }
 
 fn recoverWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outcome {
@@ -147,17 +134,14 @@ fn recoverWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outcome 
         return .nothing_staged;
     }
     if (!exists(root, io, current)) {
-        if (exists(root, io, staged ++ "/" ++ staged_marker)) return moveStaged(root, io, rename);
+        // Completing an interrupted promotion restores a launchable app.
+        // Only a blocked attempt needs a result for the app to report.
+        if (exists(root, io, staged ++ "/" ++ staged_marker)) return moveStaged(root, io, rename, .nothing_staged);
         try rename(root, io, previous, current);
     } else if (exists(root, io, previous)) {
-        // Promotion consumes app.next. The journal remains until the
-        // launcher publishes the result. If app.next is still present,
-        // the switch stopped before promotion or a newer release arrived.
-        _ = root.statFile(io, staged, .{ .follow_symlinks = false }) catch |err| {
-            if (err == error.FileNotFound) return .switched;
-            return err;
-        };
-        finishSwitch(root, io, null) catch |err| {
+        // Both a rollback and a completed promotion can leave these
+        // directories and a journal. Clean up without inferring success.
+        finishSwitch(root, io) catch |err| {
             if (exists(root, io, staged ++ "/" ++ staged_marker)) return .busy;
             return err;
         };
@@ -213,11 +197,6 @@ fn readVersion(root: std.Io.Dir, io: std.Io, dir: []const u8) ![]u8 {
     return root.readFileAlloc(io, path, std.testing.allocator, .limited(64));
 }
 
-fn switchAndFinish(root: std.Io.Dir) !void {
-    try std.testing.expectEqual(Outcome.switched, try applyStaged(root, std.testing.io));
-    try finishSwitch(root, std.testing.io, null);
-}
-
 test "a first install moves the staged version into place" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -225,7 +204,7 @@ test "a first install moves the staged version into place" {
     try writeVersion(tmp.dir, io, staged, "1.0.0");
     try std.testing.expectEqual(Outcome.nothing_staged, try applyStaged(tmp.dir, io));
     try markStaged(tmp.dir, io);
-    try switchAndFinish(tmp.dir);
+    try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, io));
     const version = try readVersion(tmp.dir, io, current);
     defer std.testing.allocator.free(version);
     try std.testing.expectEqualStrings("1.0.0", version);
@@ -242,7 +221,7 @@ test "a switch keeps the previous version and replaces an older one" {
     try writeVersion(tmp.dir, io, current, "1.0.0");
     try writeVersion(tmp.dir, io, staged, "1.1.0");
     try markStaged(tmp.dir, io);
-    try switchAndFinish(tmp.dir);
+    try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, io));
     const now = try readVersion(tmp.dir, io, current);
     defer std.testing.allocator.free(now);
     const before = try readVersion(tmp.dir, io, previous);
@@ -350,7 +329,7 @@ fn expectBusy(comptime source: []const u8) !void {
     try prepareSwitch(tmp.dir);
     try std.testing.expectEqual(Outcome.busy, try applyStagedWith(tmp.dir, std.testing.io, blockRename(source, null)));
     try expectUnchanged(tmp.dir);
-    try switchAndFinish(tmp.dir);
+    try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, std.testing.io));
     try expectVersion(tmp.dir, current, "1.1.0");
     try expectVersion(tmp.dir, previous, "1.0.0");
 }
@@ -428,7 +407,7 @@ test "recovery completes an interrupted switch and retires the older backup" {
     try tmp.dir.writeFile(io, .{ .sub_path = journal, .data = "switching\n" });
     try renameDirectory(tmp.dir, io, previous, parked);
     try renameDirectory(tmp.dir, io, current, previous);
-    try switchAndFinish(tmp.dir);
+    try std.testing.expectEqual(Outcome.nothing_staged, try applyStaged(tmp.dir, io));
     try expectVersion(tmp.dir, current, "1.1.0");
     try expectVersion(tmp.dir, previous, "1.0.0");
     try std.testing.expect(!exists(tmp.dir, io, staged));
@@ -472,7 +451,7 @@ test "a newer staged release can switch after earlier backup cleanup was deferre
     // The running 1.1.0 app is allowed to stage another release.
     try writeVersion(tmp.dir, io, staged, "1.2.0");
     try markStaged(tmp.dir, io);
-    try switchAndFinish(tmp.dir);
+    try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, io));
     try expectVersion(tmp.dir, current, "1.2.0");
     try expectVersion(tmp.dir, previous, "1.1.0");
     try std.testing.expect(!exists(tmp.dir, io, staged));
@@ -486,7 +465,7 @@ test "a parked backup without a journal does not block the next update" {
     const io = std.testing.io;
     try prepareSwitch(tmp.dir);
     try renameDirectory(tmp.dir, io, previous, parked);
-    try switchAndFinish(tmp.dir);
+    try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, io));
     try expectVersion(tmp.dir, current, "1.1.0");
     try expectVersion(tmp.dir, previous, "1.0.0");
     try std.testing.expect(!exists(tmp.dir, io, parked));
@@ -523,26 +502,19 @@ test "retrying deferred cleanup does not report a completed update again" {
     defer tmp.cleanup();
     const io = std.testing.io;
     try prepareSwitch(tmp.dir);
-    try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, io));
-    try std.testing.expect(exists(tmp.dir, io, journal));
-    const record = "updated 1.0.0 1.1.0\n";
-    const blocked = struct {
-        fn remove(_: std.Io.Dir, _: std.Io, path: []const u8) !void {
-            try std.testing.expectEqualStrings(parked, path);
-            return error.AccessDenied;
+    const BlockedBackup = struct {
+        fn delete(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8) std.Io.Dir.DeleteFileError!void {
+            if (std.mem.eql(u8, path, "version.txt")) return error.AccessDenied;
+            return std.testing.io.vtable.dirDeleteFile(userdata, dir, path);
         }
     };
-    try std.testing.expectError(error.AccessDenied, finishSwitchWith(tmp.dir, io, record, blocked.remove));
+    var table = io.vtable.*;
+    table.dirDeleteFile = BlockedBackup.delete;
+    const blocked_io: std.Io = .{ .userdata = io.userdata, .vtable = &table };
+    try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, blocked_io));
     try expectVersion(tmp.dir, parked, "0.9.0");
-    var buffer: [64]u8 = undefined;
-    try std.testing.expectEqualStrings(record, try tmp.dir.readFile(io, update_result, &buffer));
-
-    // Model the app consuming the record while the older backup is
-    // still in use. Cleanup on the next launch must not recreate it.
-    try tmp.dir.deleteFile(io, update_result);
     try std.testing.expect(!exists(tmp.dir, io, journal));
     try std.testing.expectEqual(Outcome.nothing_staged, try applyStaged(tmp.dir, io));
     try std.testing.expect(!exists(tmp.dir, io, parked));
-    try std.testing.expect(!exists(tmp.dir, io, update_result));
     try std.testing.expect(!hasPending(tmp.dir, io));
 }

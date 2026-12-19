@@ -100,7 +100,7 @@ pub fn apply(gpa: std.mem.Allocator, io: std.Io, root: std.Io.Dir, staging: std.
         },
     }
     const record = try std.fmt.allocPrint(arena, "updated {s} {s}\n", .{ installed.version, release.version });
-    install_switch.finishSwitch(root, io, record) catch {};
+    root.writeFile(io, .{ .sub_path = install_switch.update_result, .data = record }) catch {};
 }
 
 /// Copies the staged archive into the root, refusing one whose size is
