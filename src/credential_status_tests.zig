@@ -145,3 +145,47 @@ test "live Keychain round trip and miss clear the last native error" {
     try testing.expectError(error.CredentialNotFound, services.getCredential(temporary, &buffer));
     try testing.expect(platform.lastCredentialStatus() == null);
 }
+
+test "credential status clears when WebView set, get or delete omits account" {
+    if (os != .macos) return error.SkipZigTest;
+    const harness = try sdk.TestHarness().createWithCredentials(testing.allocator, .{});
+    defer harness.destroy(testing.allocator);
+    const origins = [_][]const u8{"zero://inline"};
+    const grants = [_][]const u8{sdk.security.permission_credentials};
+    const commands = [_]sdk.bridge.CommandPolicy{
+        .{ .name = "native-sdk.platform.supports", .origins = &origins },
+        .{ .name = "native-sdk.credentials.set", .permissions = &grants, .origins = &origins },
+        .{ .name = "native-sdk.credentials.get", .permissions = &grants, .origins = &origins },
+        .{ .name = "native-sdk.credentials.delete", .permissions = &grants, .origins = &origins },
+    };
+    harness.runtime.options.builtin_bridge = .{ .enabled = true, .commands = &commands };
+    var state: u8 = 0;
+    const app: sdk.App = .{ .context = &state, .name = "credential-bridge-probe", .source = platform.WebViewSource.html("<p>Credentials</p>") };
+    const services = desktop.platform().services;
+    native_sdk_test_keychain_status(-128);
+    defer native_sdk_test_keychain_status(0);
+
+    // A validation error in another bridge command must leave the diagnostic intact.
+    try testing.expectError(error.AccessDenied, services.setCredential(entry));
+    try harness.runtime.dispatchPlatformEvent(app, .{ .bridge_message = .{
+        .bytes = "{\"id\":\"other\",\"command\":\"native-sdk.platform.supports\",\"payload\":{}}",
+        .origin = "zero://inline",
+    } });
+    try testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "\"code\":\"invalid_request\"") != null);
+    try expectStatus(-128, null);
+
+    inline for (.{ "set", "get", "delete" }) |verb| {
+        try testing.expectError(error.AccessDenied, services.setCredential(entry));
+        try expectStatus(-128, null);
+        try harness.runtime.dispatchPlatformEvent(app, .{ .bridge_message = .{
+            .bytes = "{\"id\":\"" ++ verb ++ "\",\"command\":\"native-sdk.credentials." ++ verb ++ "\",\"payload\":{\"service\":\"dev.native-sdk.credential-test\",\"secret\":\"test\"}}",
+            .origin = "zero://inline",
+        } });
+        var expected: [256]u8 = undefined;
+        try testing.expectEqualStrings(
+            sdk.bridge.writeErrorResponse(&expected, verb, .invalid_request, "Credential options are invalid"),
+            harness.null_platform.lastBridgeResponse(),
+        );
+        try testing.expect(platform.lastCredentialStatus() == null);
+    }
+}

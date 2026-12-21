@@ -409,6 +409,7 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
         }
 
         pub fn setCredentialFromJson(self: *Runtime, payload: []const u8, output: []u8) ![]const u8 {
+            credential_status.last = null;
             var storage = json.StringStorage.init(output);
             const service = jsonStringField(payload, "service", &storage) orelse return error.InvalidCredentialOptions;
             const account = jsonStringField(payload, "account", &storage) orelse return error.InvalidCredentialOptions;
@@ -418,6 +419,7 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
         }
 
         pub fn getCredentialFromJson(self: *Runtime, payload: []const u8, output: []u8) ![]const u8 {
+            credential_status.last = null;
             var storage = json.StringStorage.init(output);
             const service = jsonStringField(payload, "service", &storage) orelse return error.InvalidCredentialOptions;
             const account = jsonStringField(payload, "account", &storage) orelse return error.InvalidCredentialOptions;
@@ -433,6 +435,7 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
         }
 
         pub fn deleteCredentialFromJson(self: *Runtime, payload: []const u8, output: []u8) ![]const u8 {
+            credential_status.last = null;
             var storage = json.StringStorage.init(output);
             const service = jsonStringField(payload, "service", &storage) orelse return error.InvalidCredentialOptions;
             const account = jsonStringField(payload, "account", &storage) orelse return error.InvalidCredentialOptions;
