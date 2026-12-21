@@ -522,6 +522,9 @@ pub fn build(b: *std.Build) void {
         desktop_mod.linkFramework("ImageIO", .{});
         desktop_mod.linkSystemLibrary("objc", .{});
     }
+    addTestStep(b, "test-credentials", "Run credential store, effect, bridge and embed tests", filteredTestArtifact(b, desktop_mod, "credential-tests", &.{
+        "credential", "runtime validates native OS actions before platform dispatch",
+    }));
     addTestStep(b, "test-single-instance", "Run single-instance ownership and handoff tests", filteredTestArtifact(b, desktop_mod, "single-instance-tests", &.{"runtime.single_instance.test"}));
     const desktop_tests = testArtifact(b, desktop_mod);
     const desktop_test_shards = desktopTestShardArtifacts(b, desktop_mod);
@@ -3403,27 +3406,45 @@ pub fn build(b: *std.Build) void {
 
     const build_webview_system = b.addSystemCommand(&.{ "zig", "build", b.fmt("-Dplatform={s}", .{platform_arg}), "-Dweb-engine=system" });
     build_webview_system.setCwd(b.path("examples/webview"));
-    const webview_system_link_step = b.step("test-webview-system-link", "Build the system WebView example and test the native desktop image codec");
+    const webview_system_link_step = b.step("test-webview-system-link", "Build the system WebView example and test the desktop image codec and credential diagnostics");
     webview_system_link_step.dependOn(&build_webview_system.step);
     switch (target.result.os.tag) {
         .macos, .linux, .windows => |os| {
             const mod = module(b, target, optimize, "src/image_decoder_tests.zig");
             mod.addImport("native_sdk", desktop_mod);
             const tests = filteredTestArtifact(b, mod, "desktop-image-decode-tests", &.{ "concurrent image decode", "image decode turns EXIF orientations upright" });
+            const status_mod = module(b, target, optimize, "src/credential_status_tests.zig");
+            status_mod.addImport("native_sdk", desktop_mod);
+            status_mod.addCMacro("NATIVE_SDK_CREDENTIAL_TEST", "1");
+            const status_tests = filteredTestArtifact(b, status_mod, "credential-status-tests", &.{"credential status"});
+
             // LazyPath retains this dependency until the compile step resolves its sources.
             const sdk = b.allocator.create(std.Build.Dependency) catch @panic("OOM");
             sdk.* = .{ .builder = b };
-            @import("build/app.zig").linkPlatform(b, sdk, target, mod, tests, switch (os) {
-                .macos => .macos,
-                .linux => .linux,
-                .windows => .windows,
-                else => unreachable,
-            }, .system, false, "", false);
+            for ([_]*std.Build.Step.Compile{ tests, status_tests }) |probe| {
+                @import("build/app.zig").linkPlatform(b, sdk, target, probe.root_module, probe, switch (os) {
+                    .macos => .macos,
+                    .linux => .linux,
+                    .windows => .windows,
+                    else => unreachable,
+                }, .system, false, "", false);
+            }
             const run = b.addRunArtifact(tests);
             b.step("test-platform-image-decode", "Check the native desktop codec: concurrent decodes and EXIF orientation").dependOn(&run.step);
+            const status_run = b.addRunArtifact(status_tests);
+            b.step("test-credential-status", "Check desktop credential diagnostics with injected failures").dependOn(&status_run.step);
+            if (os == .macos) {
+                // Keep live Keychain access opt-in, outside the CI probes.
+                const live = filteredTestArtifact(b, status_mod, "keychain-tests", &.{"live Keychain"});
+                const live_run = b.addRunArtifact(live);
+                live_run.has_side_effects = true;
+                b.step("test-macos-keychain", "Round-trip a temporary credential in the login Keychain").dependOn(&live_run.step);
+            }
             // All three native desktop CI jobs exercise the system host here.
-            if (os == b.graph.host.result.os.tag and target.result.cpu.arch == b.graph.host.result.cpu.arch)
+            if (os == b.graph.host.result.os.tag and target.result.cpu.arch == b.graph.host.result.cpu.arch) {
                 webview_system_link_step.dependOn(&run.step);
+                webview_system_link_step.dependOn(&status_run.step);
+            }
         },
         else => {},
     }

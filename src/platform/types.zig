@@ -1,4 +1,5 @@
 const std = @import("std");
+const credential_status = @import("credential_status.zig");
 const geometry = @import("geometry");
 const canvas = @import("canvas");
 const security = @import("../security/root.zig");
@@ -3882,16 +3883,19 @@ pub const PlatformServices = struct {
     }
 
     pub fn setCredential(self: PlatformServices, credential: Credential) anyerror!void {
+        credential_status.last = null;
         const set_fn = self.set_credential_fn orelse return error.UnsupportedService;
         return set_fn(self.context, credential);
     }
 
     pub fn getCredential(self: PlatformServices, key: CredentialKey, buffer: []u8) anyerror![]const u8 {
+        credential_status.last = null;
         const get_fn = self.get_credential_fn orelse return error.UnsupportedService;
         return get_fn(self.context, key, buffer);
     }
 
     pub fn deleteCredential(self: PlatformServices, key: CredentialKey) anyerror!void {
+        credential_status.last = null;
         const delete_fn = self.delete_credential_fn orelse return error.UnsupportedService;
         return delete_fn(self.context, key);
     }

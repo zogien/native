@@ -1,5 +1,6 @@
 const authorization = @import("authorization_policy.zig");
 const std = @import("std");
+const credential_status = @import("../platform/credential_status.zig");
 const credentials_store = @import("credentials_store.zig");
 const json = @import("json");
 const validation = @import("validation.zig");
@@ -143,6 +144,7 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
         }
 
         pub fn setCredential(self: *Runtime, credential: platform.Credential) anyerror!void {
+            credential_status.last = null;
             try validateCredential(credential);
             const execution = credentials_store.execute(.{
                 .services = &self.options.platform.services,
@@ -153,6 +155,7 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
         }
 
         pub fn getCredential(self: *Runtime, key: platform.CredentialKey, buffer: []u8) anyerror!?[]const u8 {
+            credential_status.last = null;
             try validateCredentialKey(key);
             const execution = credentials_store.execute(.{
                 .services = &self.options.platform.services,
@@ -165,6 +168,7 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
         }
 
         pub fn deleteCredential(self: *Runtime, key: platform.CredentialKey) anyerror!bool {
+            credential_status.last = null;
             try validateCredentialKey(key);
             const execution = credentials_store.execute(.{
                 .services = &self.options.platform.services,
@@ -405,6 +409,7 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
         }
 
         pub fn setCredentialFromJson(self: *Runtime, payload: []const u8, output: []u8) ![]const u8 {
+            credential_status.last = null;
             var storage = json.StringStorage.init(output);
             const service = jsonStringField(payload, "service", &storage) orelse return error.InvalidCredentialOptions;
             const account = jsonStringField(payload, "account", &storage) orelse return error.InvalidCredentialOptions;
@@ -414,6 +419,7 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
         }
 
         pub fn getCredentialFromJson(self: *Runtime, payload: []const u8, output: []u8) ![]const u8 {
+            credential_status.last = null;
             var storage = json.StringStorage.init(output);
             const service = jsonStringField(payload, "service", &storage) orelse return error.InvalidCredentialOptions;
             const account = jsonStringField(payload, "account", &storage) orelse return error.InvalidCredentialOptions;
@@ -429,6 +435,7 @@ pub fn RuntimeSystemServices(comptime Runtime: type) type {
         }
 
         pub fn deleteCredentialFromJson(self: *Runtime, payload: []const u8, output: []u8) ![]const u8 {
+            credential_status.last = null;
             var storage = json.StringStorage.init(output);
             const service = jsonStringField(payload, "service", &storage) orelse return error.InvalidCredentialOptions;
             const account = jsonStringField(payload, "account", &storage) orelse return error.InvalidCredentialOptions;

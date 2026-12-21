@@ -172,6 +172,16 @@ pub const NotificationCommandEvent = types.NotificationCommandEvent;
 pub const notification_records = @import("notification_records.zig");
 pub const CredentialKey = types.CredentialKey;
 pub const Credential = types.Credential;
+const credential_status = @import("credential_status.zig");
+pub const CredentialStatus = credential_status.CredentialStatus;
+
+/// Returns the native error from the last credential call on this thread,
+/// until the next call. Success, misses and failures without a native code
+/// leave no status. Only desktop credential stores report one.
+pub fn lastCredentialStatus() ?CredentialStatus {
+    return credential_status.last;
+}
+
 pub const LocalTimeStyle = types.LocalTimeStyle;
 pub const KeyChord = types.KeyChord;
 pub const KeyboardInputAccess = types.KeyboardInputAccess;

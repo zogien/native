@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include "../credential_status.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -604,8 +605,9 @@ int native_sdk_gtk_credentials_available(Host *host) {
     return 0;
 }
 
-int native_sdk_gtk_set_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len) {
+int native_sdk_gtk_set_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len, native_sdk_credential_status_t *out_status) {
     (void)host;
+    (void)out_status;
     (void)service;
     (void)service_len;
     (void)account;
@@ -615,8 +617,9 @@ int native_sdk_gtk_set_credential(Host *host, const char *service, size_t servic
     return 0;
 }
 
-size_t native_sdk_gtk_get_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, char *buffer, size_t buffer_len) {
+size_t native_sdk_gtk_get_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, char *buffer, size_t buffer_len, native_sdk_credential_status_t *out_status) {
     (void)host;
+    (void)out_status;
     (void)service;
     (void)service_len;
     (void)account;
@@ -626,8 +629,9 @@ size_t native_sdk_gtk_get_credential(Host *host, const char *service, size_t ser
     return SIZE_MAX - 1;
 }
 
-int native_sdk_gtk_delete_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len) {
+int native_sdk_gtk_delete_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, native_sdk_credential_status_t *out_status) {
     (void)host;
+    (void)out_status;
     (void)service;
     (void)service_len;
     (void)account;

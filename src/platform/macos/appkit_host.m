@@ -14465,7 +14465,20 @@ int native_sdk_appkit_clear_recent_documents(native_sdk_appkit_host_t *host) {
     return 1;
 }
 
-int native_sdk_appkit_set_credential(native_sdk_appkit_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len) {
+#ifdef NATIVE_SDK_CREDENTIAL_TEST
+// Force the update miss as well, so the write test observes SecItemAdd's
+// final status. Zero restores the real Keychain calls.
+static _Thread_local OSStatus testCredentialStatus;
+void native_sdk_test_keychain_status(int32_t status) {
+    testCredentialStatus = status;
+}
+#define SecItemUpdate(...) (testCredentialStatus ? errSecItemNotFound : SecItemUpdate(__VA_ARGS__))
+#define SecItemAdd(...) (testCredentialStatus ? testCredentialStatus : SecItemAdd(__VA_ARGS__))
+#define SecItemCopyMatching(...) (testCredentialStatus ? testCredentialStatus : SecItemCopyMatching(__VA_ARGS__))
+#define SecItemDelete(...) (testCredentialStatus ? testCredentialStatus : SecItemDelete(__VA_ARGS__))
+#endif
+
+int native_sdk_appkit_set_credential(native_sdk_appkit_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     @autoreleasepool {
         NSString *serviceString = NativeSdkStringFromBytes(service, service_len);
@@ -14479,11 +14492,12 @@ int native_sdk_appkit_set_credential(native_sdk_appkit_host_t *host, const char 
             query[(__bridge id)kSecValueData] = secretData;
             status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
         }
+        out_status->code = status;
         return NativeSdkCredentialStatus(status, -1);
     }
 }
 
-size_t native_sdk_appkit_get_credential(native_sdk_appkit_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, char *buffer, size_t buffer_len) {
+size_t native_sdk_appkit_get_credential(native_sdk_appkit_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, char *buffer, size_t buffer_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     @autoreleasepool {
         NSString *serviceString = NativeSdkStringFromBytes(service, service_len);
@@ -14494,6 +14508,7 @@ size_t native_sdk_appkit_get_credential(native_sdk_appkit_host_t *host, const ch
         query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
         CFTypeRef result = NULL;
         OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        out_status->code = status;
         if (status == errSecItemNotFound) return SIZE_MAX;
         if (status == errSecInteractionNotAllowed || status == errSecNotAvailable) return SIZE_MAX - 2;
         if (status == errSecAuthFailed || status == errSecUserCanceled || status == errSecMissingEntitlement) return SIZE_MAX - 3;
@@ -14505,7 +14520,7 @@ size_t native_sdk_appkit_get_credential(native_sdk_appkit_host_t *host, const ch
     }
 }
 
-int native_sdk_appkit_delete_credential(native_sdk_appkit_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len) {
+int native_sdk_appkit_delete_credential(native_sdk_appkit_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     @autoreleasepool {
         NSString *serviceString = NativeSdkStringFromBytes(service, service_len);
@@ -14513,6 +14528,7 @@ int native_sdk_appkit_delete_credential(native_sdk_appkit_host_t *host, const ch
         if (serviceString.length == 0 || accountString.length == 0) return 0;
         NSMutableDictionary *query = NativeSdkCredentialQuery(serviceString, accountString);
         OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+        out_status->code = status;
         return NativeSdkCredentialStatus(status, 0);
     }
 }

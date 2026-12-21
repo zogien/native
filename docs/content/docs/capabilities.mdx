@@ -414,6 +414,12 @@ case "token_loaded":
 }),
 ```
 
+When `PlatformServices.setCredential`, `getCredential`, or `deleteCredential` returns `CredentialStoreLocked`, `AccessDenied`, or `CredentialStoreFailed`, Zig hosts can call `sdk.platform.lastCredentialStatus()` for details. Read it on the calling thread before the next credential call on that thread.
+
+The returned `CredentialStatus` identifies the platform. Its `code` is the macOS Keychain `OSStatus`, the Windows `GetLastError()` value from the failed `Cred*` call, or the Linux libsecret `GError` code. Only Linux sets `domain` to the `GError` domain name.
+
+The status is `null` before the first call, after success or a missing entry, and when a failure has no native code, including validation errors and unavailable libraries. The null platform and embedded hosts always return `null`. TypeScript credential effects and WebView bridge responses do not expose this diagnostic.
+
 Credential results still cross the effect boundary, but recording never writes secret bytes to the journal or blob store. A successful recorded get keeps only its length, a per-session salt, and a placeholder digest that is deliberately independent of the secret (so the artifact is not a password-guessing oracle). Replay supplies deterministic placeholder bytes of the same length and never opens the live keychain. Consequently, replay is suitable for control-flow verification but cannot perform a new authenticated exchange with the original token. The core devhost also stores credentials only in process memory and prints `<redacted, N bytes>`.
 
 See also: [Builtin Commands](/docs/bridge/builtin-commands) and [Security](/docs/security).

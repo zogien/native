@@ -4,6 +4,7 @@
 //! neither caller grows its own interpretation of keychain errors.
 
 const std = @import("std");
+const credential_status = @import("../platform/credential_status.zig");
 const platform = @import("../platform/root.zig");
 
 pub const max_key_bytes: usize = 256;
@@ -52,6 +53,7 @@ pub fn outcomeFromName(name: []const u8) ?Outcome {
 }
 
 pub fn execute(binding: Binding, operation: Operation, key: []const u8, secret: []const u8, output: []u8) Execution {
+    credential_status.last = null;
     if (!binding.permitted) return .{ .outcome = .denied };
     if (!validKey(key) or binding.service.len == 0 or binding.service.len > platform.max_credential_service_bytes or
         std.mem.indexOfScalar(u8, binding.service, 0) != null or

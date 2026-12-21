@@ -16,6 +16,7 @@
 #include <dwmapi.h>
 
 #include <stdint.h>
+#include "../credential_status.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -11800,7 +11801,14 @@ int native_sdk_windows_clear_recent_documents(Host *host) {
     return 1;
 }
 
-int native_sdk_windows_set_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len) {
+#ifdef NATIVE_SDK_CREDENTIAL_TEST
+static BOOL WINAPI testCredentialWrite(PCREDENTIALW, DWORD) {
+    SetLastError(0x80000001u); // Exercise unsigned DWORD widening.
+    return FALSE;
+}
+#endif
+
+int native_sdk_windows_set_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     if (!service || service_len == 0 || !account || account_len == 0 || (!secret && secret_len > 0) || secret_len > UINT32_MAX) return 0;
     if (secret_len > CRED_MAX_CREDENTIAL_BLOB_SIZE) return -4;
@@ -11824,14 +11832,18 @@ int native_sdk_windows_set_credential(Host *host, const char *service, size_t se
     credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
     credential.UserName = const_cast<LPWSTR>(user_name.c_str());
 
+#ifdef NATIVE_SDK_CREDENTIAL_TEST
+    cred_write = testCredentialWrite;
+#endif
     BOOL ok = cred_write(&credential, 0);
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    out_status->code = error;
     FreeLibrary(advapi);
     if (ok) return 1;
     return error == ERROR_ACCESS_DENIED ? -3 : -1;
 }
 
-size_t native_sdk_windows_get_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, char *buffer, size_t buffer_len) {
+size_t native_sdk_windows_get_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, char *buffer, size_t buffer_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     if (!service || service_len == 0 || !account || account_len == 0 || (!buffer && buffer_len > 0)) return SIZE_MAX - 1;
     HMODULE advapi = LoadLibraryW(L"advapi32.dll");
@@ -11848,6 +11860,7 @@ size_t native_sdk_windows_get_credential(Host *host, const char *service, size_t
     BOOL ok = cred_read(target.c_str(), CRED_TYPE_GENERIC, 0, &credential);
     if (!ok || !credential) {
         DWORD error = GetLastError();
+        if (!ok) out_status->code = error;
         FreeLibrary(advapi);
         if (error == ERROR_NOT_FOUND) return SIZE_MAX;
         return error == ERROR_ACCESS_DENIED ? SIZE_MAX - 3 : SIZE_MAX - 1;
@@ -11865,7 +11878,7 @@ size_t native_sdk_windows_get_credential(Host *host, const char *service, size_t
     return secret_len;
 }
 
-int native_sdk_windows_delete_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len) {
+int native_sdk_windows_delete_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     if (!service || service_len == 0 || !account || account_len == 0) return 0;
     HMODULE advapi = LoadLibraryW(L"advapi32.dll");
@@ -11879,6 +11892,7 @@ int native_sdk_windows_delete_credential(Host *host, const char *service, size_t
     std::wstring target = credentialTarget(slice(service, service_len), slice(account, account_len));
     BOOL ok = cred_delete(target.c_str(), CRED_TYPE_GENERIC, 0);
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    out_status->code = error;
     FreeLibrary(advapi);
     if (ok) return 1;
     if (error == ERROR_NOT_FOUND) return 0;
