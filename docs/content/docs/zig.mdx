@@ -189,7 +189,7 @@ pub fn main(init: std.process.Init) !void {
 
 The `start` hook binds the platform services while the runtime is live. Each channel and outstanding request has a distinct key. The `.effects_wake` handler takes messages within one drain boundary and encodes their bytes as JSON before reading the next message. Copy any bytes you want to retain. The example sends to its single main window; a multi-window app should track the intended window for each result. The page can also listen for the DOM event `native-sdk:updates` and read `event.detail`.
 
-Follow the update channel from `checking` to `available`, then from `downloading` to `ready`. When the user requests a restart, effects handles quitting after the host accepts installation. In the updated version the status includes `last updated <from> <to>` for that launch. The `stop` hook deinitializes effects while the platform services are still available. [Update requests and status fields](/docs/updates#drive-updates-from-the-app)
+Follow the update channel from `checking` to `available`, then from `downloading` to `ready`. When the user requests a restart, effects handles quitting after the host accepts installation. In the updated version the status includes `last updated <from> <to>` for that launch. If a file in the installation folder blocks a per-user Windows update, the installed version reports `install failed <from> <to>` for that launch and the release stays `ready` for another restart. The `stop` hook deinitializes effects while the platform services are still available. [Update requests and status fields](/docs/updates#drive-updates-from-the-app)
 
 ### Confirm a second launch
 

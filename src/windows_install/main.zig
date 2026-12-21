@@ -78,7 +78,7 @@ pub fn main(init: std.process.Init) u8 {
         return applyAfter(&context, own_path, args[1..]) catch |err| fail(&context, "The update could not be installed ({s}).", .{@errorName(err)});
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "--apply-elevated")) {
-        return applyElevated(&context, own_path, args[1..]) catch |err| fail(&context, "The update could not be installed ({s}).", .{@errorName(err)});
+        return applyElevated(&context, own_path, args[1..], ElevatedWindows) catch |err| fail(&context, "The update could not be installed ({s}).", .{@errorName(err)});
     }
     if (args.len >= 1 and std.mem.eql(u8, args[0], "--uninstall-finish")) {
         return uninstallFinish(&context, args[1..]) catch |err| fail(&context, "The app could not be removed completely ({s}).", .{@errorName(err)});
@@ -139,9 +139,9 @@ fn applyAfter(context: *Context, own_path: []const u8, args: []const []const u8)
 
 /// Moves a staged version into place while nothing runs from app\
 /// (Windows would rename the directory under a running app), and records
-/// the switch for the new version's updater to report.
+/// the outcome for the version that starts to report.
 fn applyPending(context: *Context, root: std.Io.Dir, root_path: []const u8) void {
-    const installed = readInstalledConfig(context, root) catch null;
+    const installed = readSwitchConfig(context, root) catch null;
     // The user cannot write an installation for all users; its releases
     // switch in the elevated launcher.
     if (installed) |config| if (machine.isMachineInstall(config.bundle_id, root_path)) return;
@@ -157,10 +157,25 @@ fn applyPending(context: *Context, root: std.Io.Dir, root_path: []const u8) void
     if (!install_switch.hasPending(root, context.io)) return;
     if (appRunning(context, root_path) catch true) return;
     const before = if (installed) |config| config.version else "";
-    const outcome = install_switch.applyStaged(root, context.io) catch return;
-    if (outcome != .switched) return;
-    const after = (readInstalledConfig(context, root) catch return).version;
-    const record = std.fmt.allocPrint(context.gpa, "updated {s} {s}\n", .{ before, after }) catch return;
+    recordSwitch(context, root, before, install_switch.applyStaged(root, context.io));
+}
+
+fn recordSwitch(context: *Context, root: std.Io.Dir, before: []const u8, result: anyerror!install_switch.Outcome) void {
+    if (before.len == 0) return;
+    // Rolling back the backup can fail even though the installed app is
+    // back in place. It can still start and report the failed attempt.
+    const outcome = result catch blk: {
+        root.access(context.io, install_switch.current, .{}) catch return;
+        root.access(context.io, install_switch.staged ++ "/" ++ install_switch.staged_marker, .{}) catch return;
+        break :blk install_switch.Outcome.busy;
+    };
+    const after = switch (outcome) {
+        .nothing_staged => return,
+        .switched => readInstalledConfig(context, root),
+        .busy => readImageConfig(context, root, install_switch.staged),
+    } catch return;
+    const action = if (outcome == .busy) "failed" else "updated";
+    const record = std.fmt.allocPrint(context.gpa, "{s} {s} {s}\n", .{ action, before, after.version }) catch return;
     root.writeFile(context.io, .{ .sub_path = install_switch.update_result, .data = record }) catch {};
 }
 
@@ -191,42 +206,57 @@ fn startApp(context: *Context, root: std.Io.Dir, root_path: []const u8, argument
 /// installed for all users staged per user, with the administrator
 /// approval this process was started with. Refuses to run unelevated or
 /// from any root but the installation for all users the registry records.
-fn applyElevated(context: *Context, own_path: []const u8, args: []const []const u8) !u8 {
+fn applyElevated(context: *Context, own_path: []const u8, args: []const []const u8, comptime Host: type) !u8 {
     if (args.len < 2) return error.InvalidArguments;
     const pid = std.fmt.parseInt(win.DWORD, args[0], 10) catch return error.InvalidArguments;
     const staging_path = args[1];
     if (!std.fs.path.isAbsolute(staging_path)) return error.InvalidArguments;
-    if (!win.isElevated()) return error.NotElevated;
+    if (!Host.isElevated()) return error.NotElevated;
     const root_path = std.fs.path.dirname(own_path) orelse return error.InvalidInstallRoot;
     var root = try std.Io.Dir.cwd().openDir(context.io, root_path, .{});
     defer root.close(context.io);
-    const installed = try readInstalledConfig(context, root);
+    const installed = try readSwitchConfig(context, root);
     context.title = installed.display_name;
-    if (!machine.isMachineInstall(installed.bundle_id, root_path)) return error.NotInstalledForAllUsers;
-    const target = comptime feed.currentTarget() orelse @compileError("the launcher targets a Windows architecture the updater supports");
+    if (!Host.isMachineInstall(installed.bundle_id, root_path)) return error.NotInstalledForAllUsers;
+    const guard = Host.acquire(context, pid, root_path, installed.bundle_id) orelse return exit_app_running;
+    defer guard.release();
 
-    const app = win.OpenProcess(win.SYNCHRONIZE, 0, pid);
-    defer if (app) |handle| {
-        _ = win.CloseHandle(handle);
-    };
-    // An app that did not quit keeps running; its release stays staged.
-    if (!waitForExit(app, pid, 60_000)) return exit_app_running;
-    var waited: usize = 0;
-    while (waited < 40 and (appRunning(context, root_path) catch false)) : (waited += 1) win.Sleep(250);
-    // Someone (another user, too) still runs the app from app\.
-    if (appRunning(context, root_path) catch true) return exit_app_running;
-
-    const lock = switchLock(context.gpa, installed.bundle_id);
-    defer if (lock) |handle| {
-        _ = win.ReleaseMutex(handle);
-        _ = win.CloseHandle(handle);
-    };
     var staging = try std.Io.Dir.cwd().openDir(context.io, staging_path, .{});
     defer staging.close(context.io);
-    try elevated_apply.apply(context.gpa, context.io, root, staging, target);
-    refreshRunningLauncher(context, root, root_path, installed.name);
+    try elevated_apply.apply(context.gpa, context.io, root, staging, Host.target);
+    Host.refresh(context, root, root_path, installed.name);
     return exit_ok;
 }
+
+const ElevatedWindows = struct {
+    lock: ?win.HANDLE,
+
+    const isElevated = win.isElevated;
+    const isMachineInstall = machine.isMachineInstall;
+    const target = feed.currentTarget() orelse @compileError("the launcher targets a Windows architecture the updater supports");
+    const refresh = refreshRunningLauncher;
+
+    fn acquire(context: *Context, pid: win.DWORD, root_path: []const u8, bundle_id: []const u8) ?ElevatedWindows {
+        const app = win.OpenProcess(win.SYNCHRONIZE, 0, pid);
+        defer if (app) |handle| {
+            _ = win.CloseHandle(handle);
+        };
+        // An app that did not quit keeps running, and its release stays staged.
+        if (!waitForExit(app, pid, 60_000)) return null;
+        var waited: usize = 0;
+        while (waited < 40 and (appRunning(context, root_path) catch false)) : (waited += 1) win.Sleep(250);
+        // Someone (another user, too) still runs the app from app\.
+        if (appRunning(context, root_path) catch true) return null;
+        return .{ .lock = switchLock(context.gpa, bundle_id) };
+    }
+
+    fn release(self: ElevatedWindows) void {
+        if (self.lock) |handle| {
+            _ = win.ReleaseMutex(handle);
+            _ = win.CloseHandle(handle);
+        }
+    }
+};
 
 /// Waits up to `timeout_ms` for process `pid`, opened as `handle`, to
 /// exit; true once it has. A process this one may not open (an elevated
@@ -283,7 +313,7 @@ fn refreshRunningLauncher(context: *Context, root: std.Io.Dir, root_path: []cons
 /// answers with its exit code, and 3 for arguments it does not accept.
 pub const Helper = union(enum) {
     /// `running <root>`: exits 1 while any process runs an executable
-    /// from <root>\app\, app.next\ or app.prev\, 0 otherwise. Files are
+    /// from any image folder under <root>, 0 otherwise. Files are
     /// compared as Windows resolves them, so a junction, a subst drive or
     /// a short name on either side does not hide the app.
     running: []const u8,
@@ -292,8 +322,8 @@ pub const Helper = union(enum) {
     /// running after ten seconds. Never touches another program's
     /// process. Exits 0 once none runs, 1 otherwise.
     close: []const u8,
-    /// `set-aside <root> <launcher file> <list file>`: moves app.next\,
-    /// app.prev\, app\ and the launcher into <root>\.native-old\, all or
+    /// `set-aside <root> <launcher file> <list file>`: moves the image
+    /// folders and the launcher into <root>\.native-old\, all or
     /// nothing, retrying for five seconds, and deletes what it can of
     /// them there (set_aside.zig). Exits 0 when nothing of the old version
     /// is left in place; 1 when something could not move, with everything
@@ -416,7 +446,7 @@ fn folderOwner(context: *Context, root_path: []const u8, bundle_id: []const u8, 
     defer root.close(io);
 
     var owner: FolderOwner = .free;
-    for ([_][]const u8{ install_switch.current, install_switch.staged, install_switch.previous }) |name| {
+    for (image_folders) |name| {
         // Opening a junction without following it can expose an empty
         // directory on Windows. Check the entry itself first. Zig reports
         // reparse points as symlinks or unknown, never plain directories.
@@ -655,8 +685,21 @@ fn scheduleSelfDelete(allocator: std.mem.Allocator) void {
 // ---------------------------------------------------------------------------
 // Shared
 
+/// Identify the installation before the scope, process and lock checks.
+/// Moving any files must wait until those checks have succeeded.
+fn readSwitchConfig(context: *Context, root: std.Io.Dir) !InstallConfig {
+    return readInstalledConfig(context, root) catch |err| {
+        if (!install_switch.currentMoved(root, context.io)) return err;
+        return readImageConfig(context, root, install_switch.previous);
+    };
+}
+
 fn readInstalledConfig(context: *Context, root: std.Io.Dir) !InstallConfig {
-    const bytes = try root.readFileAlloc(context.io, install_switch.current ++ "/" ++ install_config.file_name, context.gpa, .limited(install_config.max_config_bytes));
+    return readImageConfig(context, root, install_switch.current);
+}
+
+fn readImageConfig(context: *Context, root: std.Io.Dir, comptime image: []const u8) !InstallConfig {
+    const bytes = try root.readFileAlloc(context.io, image ++ "/" ++ install_config.file_name, context.gpa, .limited(install_config.max_config_bytes));
     const parsed = try install_config.parse(context.gpa, bytes);
     return parsed.value;
 }
@@ -671,10 +714,11 @@ fn appRunning(context: *Context, root_path: []const u8) !bool {
     return (try ownProcesses(context, root_path)).len > 0;
 }
 
-const image_folders = [_][]const u8{ install_switch.current, install_switch.staged, install_switch.previous };
+// Move the current image last when setting aside an installation.
+const image_folders = [_][]const u8{ install_switch.staged, install_switch.previous, install_switch.parked, install_switch.current };
 
-/// The processes running an executable from <root>\app\, app.next\ or
-/// app.prev\, this one aside (`OwnProcesses`). A process this one may not
+/// The processes running an executable from an image folder, this
+/// one aside (`OwnProcesses`). A process this one may not
 /// query is not listed; Restart Manager still reports it while it holds a
 /// file.
 fn ownProcesses(context: *Context, root_path: []const u8) ![]win.DWORD {
@@ -846,10 +890,14 @@ fn shutDownPolitely(allocator: std.mem.Allocator, pids: []const win.DWORD) void 
     _ = win.RmShutdown(session, 0, null);
 }
 
+fn setAsideEntries(launcher: []const u8, old_launcher: []const u8) [image_folders.len + 2][]const u8 {
+    return image_folders ++ [_][]const u8{ launcher, old_launcher };
+}
+
 /// `set-aside`: see `Helper`.
 fn setAsideInstalled(context: *Context, root_path: []const u8, launcher: []const u8, list_path: []const u8) u8 {
     const old_launcher = std.fmt.allocPrint(context.gpa, "{s}.old", .{launcher}) catch return helper_failed;
-    const entries = [_][]const u8{ install_switch.staged, install_switch.previous, install_switch.current, launcher, old_launcher };
+    const entries = setAsideEntries(launcher, old_launcher);
     // What an earlier run left there goes first.
     _ = set_aside.clearStaging(context.io, root_path);
     var attempt: usize = 1;
@@ -1289,6 +1337,305 @@ test "installer helper verbs take absolute paths and exact arguments" {
     try std.testing.expect(parseHelper(&.{ "clean-up", "C:\\A", "id" }) == null);
 }
 
+// Substitute only Win32 operations. The launcher still parses the arguments,
+// checks the installation and runs the real signed installer on disk.
+fn TestElevatedHost(comptime state: enum { unelevated, unregistered, running, ready }) type {
+    return struct {
+        const target = "windows-x86_64";
+
+        fn isElevated() bool {
+            return state != .unelevated;
+        }
+
+        fn isMachineInstall(bundle_id: []const u8, root_path: []const u8) bool {
+            return state != .unregistered and std.mem.eql(u8, bundle_id, "dev.example.notes") and
+                std.mem.eql(u8, std.fs.path.basename(root_path), "root");
+        }
+
+        fn acquire(_: *Context, _: win.DWORD, _: []const u8, _: []const u8) ?@This() {
+            return if (state == .running) null else .{};
+        }
+
+        fn release(_: @This()) void {}
+        fn refresh(_: *Context, _: std.Io.Dir, _: []const u8, _: []const u8) void {}
+    };
+}
+
+test "a backup alone or an invalid current config cannot supply the install identity" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+
+    try tmp.dir.createDirPath(io, install_switch.previous);
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.previous ++ "/" ++ install_config.file_name, .data = notes_config });
+    try std.testing.expectError(error.FileNotFound, readSwitchConfig(&context, tmp.dir));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.journal, .data = "switching\n" });
+    try tmp.dir.createDirPath(io, install_switch.current);
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.current ++ "/" ++ install_config.file_name, .data = "{}" });
+    try std.testing.expectError(error.InvalidInstallConfig, readSwitchConfig(&context, tmp.dir));
+}
+
+test "the elevated launcher checks permissions and process exit before recovering a moved installation" {
+    const io = std.testing.io;
+    var install = try elevated_apply.testInterruptedInstall();
+    defer install.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    const root = try install.root.realPathFileAlloc(io, ".", context.gpa);
+    const launcher = try std.fs.path.join(context.gpa, &.{ root, "notes.exe" });
+    const staging = try install.staging.realPathFileAlloc(io, ".", context.gpa);
+    const args = &[_][]const u8{ "42", staging };
+
+    try std.testing.expectError(error.NotElevated, applyElevated(&context, launcher, args, TestElevatedHost(.unelevated)));
+    try std.testing.expectError(error.NotInstalledForAllUsers, applyElevated(&context, launcher, args, TestElevatedHost(.unregistered)));
+    try std.testing.expectEqual(exit_app_running, try applyElevated(&context, launcher, args, TestElevatedHost(.running)));
+    try std.testing.expectError(error.FileNotFound, install.root.access(io, install_switch.current, .{}));
+    try install.root.access(io, install_switch.journal, .{});
+    try install.root.access(io, install_switch.previous ++ "/" ++ install_config.file_name, .{});
+
+    try std.testing.expectEqual(exit_ok, try applyElevated(&context, launcher, args, TestElevatedHost(.ready)));
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("1.1.0", try install.installedVersion(&buffer));
+    try std.testing.expectEqualStrings("updated 1.0.0 1.1.0\n", try install.root.readFile(io, install_switch.update_result, &buffer));
+    try std.testing.expectError(error.FileNotFound, install.root.access(io, install_switch.journal, .{}));
+}
+
+fn writeTestImage(root: std.Io.Dir, comptime image: []const u8, comptime version: []const u8) !void {
+    const config = try std.mem.replaceOwned(u8, std.testing.allocator, notes_config, "1.2.3", version);
+    defer std.testing.allocator.free(config);
+    try root.createDirPath(std.testing.io, image);
+    try root.writeFile(std.testing.io, .{ .sub_path = image ++ "/" ++ install_config.file_name, .data = config });
+}
+
+fn denyPromotion(root: std.Io.Dir, io: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+    if (std.mem.eql(u8, from, install_switch.staged)) return error.AccessDenied;
+    return install_switch.renameDirectory(root, io, from, to);
+}
+
+fn denyPromotionAndBackup(root: std.Io.Dir, io: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+    if (std.mem.eql(u8, from, install_switch.parked)) return error.AccessDenied;
+    return denyPromotion(root, io, from, to);
+}
+
+fn expectRecoveryRecord(comptime rename: anytype, expected: []const u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try writeTestImage(tmp.dir, install_switch.parked, "0.9.0");
+    try writeTestImage(tmp.dir, install_switch.previous, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try install_switch.markStaged(tmp.dir, io);
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.journal, .data = "switching\n" });
+    const before = (try readSwitchConfig(&context, tmp.dir)).version;
+    const result = install_switch.applyStagedWith(tmp.dir, io, rename);
+    recordSwitch(&context, tmp.dir, before, result);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(expected, try tmp.dir.readFile(io, install_switch.update_result, &buffer));
+}
+
+test "recovery reports the version from app.prev when the switch is busy" {
+    try expectRecoveryRecord(denyPromotion, "failed 1.0.0 1.2.3\n");
+}
+
+test "the launcher records failure when app is restored but its backup cannot move back" {
+    try expectRecoveryRecord(denyPromotionAndBackup, "failed 1.0.0 1.2.3\n");
+}
+
+test "the launcher records failure when neither the current image nor its backup can move" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try writeTestImage(tmp.dir, install_switch.previous, "0.9.0");
+    try writeTestImage(tmp.dir, install_switch.current, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try install_switch.markStaged(tmp.dir, io);
+    const blocked = struct {
+        fn move(root: std.Io.Dir, clock: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+            if (std.mem.eql(u8, to, install_switch.previous)) return error.AccessDenied;
+            return install_switch.renameDirectory(root, clock, from, to);
+        }
+    };
+    const before = (try readSwitchConfig(&context, tmp.dir)).version;
+    const result = install_switch.applyStagedWith(tmp.dir, io, blocked.move);
+    try std.testing.expectError(error.AccessDenied, result);
+    recordSwitch(&context, tmp.dir, before, result);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("failed 1.0.0 1.2.3\n", try tmp.dir.readFile(io, install_switch.update_result, &buffer));
+}
+
+test "a fresh switch reports the update once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try writeTestImage(tmp.dir, install_switch.current, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try install_switch.markStaged(tmp.dir, io);
+    const before = (try readSwitchConfig(&context, tmp.dir)).version;
+    recordSwitch(&context, tmp.dir, before, install_switch.applyStaged(tmp.dir, io));
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("updated 1.0.0 1.2.3\n", try tmp.dir.readFile(io, install_switch.update_result, &buffer));
+    try tmp.dir.deleteFile(io, install_switch.update_result);
+    recordSwitch(&context, tmp.dir, "1.2.3", install_switch.applyStaged(tmp.dir, io));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+}
+
+test "finishing an interrupted promotion does not report an update" {
+    try expectSilentRecovery(.between_renames);
+}
+
+test "cleanup after promotion does not report an update with or without the marker" {
+    try expectSilentRecovery(.promoted);
+    try expectSilentRecovery(.marker_removed);
+}
+
+fn expectSilentRecovery(point: enum { between_renames, promoted, marker_removed }) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+
+    try writeTestImage(tmp.dir, install_switch.current, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try writeTestImage(tmp.dir, install_switch.parked, "0.9.0");
+    try install_switch.markStaged(tmp.dir, io);
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.journal, .data = "switching\n" });
+    try install_switch.renameDirectory(tmp.dir, io, install_switch.current, install_switch.previous);
+    if (point != .between_renames) try install_switch.renameDirectory(tmp.dir, io, install_switch.staged, install_switch.current);
+    if (point == .marker_removed) try tmp.dir.deleteFile(io, install_switch.current ++ "/" ++ install_switch.staged_marker);
+
+    const before = (try readSwitchConfig(&context, tmp.dir)).version;
+    recordSwitch(&context, tmp.dir, before, install_switch.applyStaged(tmp.dir, io));
+    try std.testing.expectEqualStrings("1.2.3", (try readInstalledConfig(&context, tmp.dir)).version);
+    try std.testing.expectEqualStrings("1.0.0", (try readImageConfig(&context, tmp.dir, install_switch.previous)).version);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.parked, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.journal, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.current ++ "/" ++ install_switch.staged_marker, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+}
+
+test "an unwritable result is not saved for a later launch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try writeTestImage(tmp.dir, install_switch.current, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try install_switch.markStaged(tmp.dir, io);
+    try tmp.dir.createDirPath(io, install_switch.update_result);
+    recordSwitch(&context, tmp.dir, "1.0.0", install_switch.applyStaged(tmp.dir, io));
+    try std.testing.expectEqualStrings("1.2.3", (try readInstalledConfig(&context, tmp.dir)).version);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.journal, .{}));
+    try tmp.dir.deleteDir(io, install_switch.update_result);
+    recordSwitch(&context, tmp.dir, "1.2.3", install_switch.applyStaged(tmp.dir, io));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+    try std.testing.expect(!install_switch.hasPending(tmp.dir, io));
+}
+
+test "an incomplete next release leaves the installed version in place without replaying an old journal" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    // A previous launcher could leave the result in the journal when
+    // publication failed. Unpacking 1.3.0 then stopped before markStaged.
+    try writeTestImage(tmp.dir, install_switch.previous, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.current, "1.2.3");
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.journal, .data = "updated 1.0.0 1.2.3\n" });
+    try writeTestImage(tmp.dir, install_switch.staged, "1.3.0");
+    recordSwitch(&context, tmp.dir, "1.2.3", install_switch.applyStaged(tmp.dir, io));
+    try std.testing.expectEqualStrings("1.2.3", (try readInstalledConfig(&context, tmp.dir)).version);
+    try std.testing.expectEqualStrings("1.3.0", (try readImageConfig(&context, tmp.dir, install_switch.staged)).version);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+    try std.testing.expect(!install_switch.hasPending(tmp.dir, io));
+}
+
+test "discarding after a failed rollback cleanup does not report success" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+
+    try writeTestImage(tmp.dir, install_switch.current, "1.2.3");
+    try writeTestImage(tmp.dir, install_switch.previous, "1.0.0");
+    try writeTestImage(tmp.dir, install_switch.staged, "1.3.0");
+    try install_switch.markStaged(tmp.dir, io);
+    const BlockedDelete = struct {
+        fn delete(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8) std.Io.Dir.DeleteFileError!void {
+            if (std.mem.eql(u8, path, install_switch.journal)) return error.AccessDenied;
+            return std.testing.io.vtable.dirDeleteFile(userdata, dir, path);
+        }
+    };
+    var table = io.vtable.*;
+    table.dirDeleteFile = BlockedDelete.delete;
+    const blocked_io: std.Io = .{ .userdata = io.userdata, .vtable = &table };
+    const outcome = install_switch.applyStagedWith(tmp.dir, blocked_io, denyPromotion);
+    try std.testing.expectError(error.AccessDenied, outcome);
+    try tmp.dir.access(io, install_switch.journal, .{});
+    try std.testing.expectEqualStrings("1.0.0", (try readImageConfig(&context, tmp.dir, install_switch.previous)).version);
+    recordSwitch(&context, tmp.dir, "1.2.3", outcome);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("failed 1.2.3 1.3.0\n", try tmp.dir.readFile(io, install_switch.update_result, &buffer));
+    try tmp.dir.deleteFile(io, install_switch.update_result);
+
+    // This is the per-user updater's discard operation.
+    try install_switch.clearStaged(tmp.dir, io);
+    recordSwitch(&context, tmp.dir, "1.2.3", install_switch.applyStaged(tmp.dir, io));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.journal, .{}));
+    try std.testing.expectEqualStrings("1.2.3", (try readInstalledConfig(&context, tmp.dir)).version);
+}
+
+test "an unknown installed version never produces a partial failure record" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try writeTestImage(tmp.dir, install_switch.staged, "1.2.3");
+    try install_switch.markStaged(tmp.dir, io);
+    recordSwitch(&context, tmp.dir, "", .busy);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+}
+
+test "the launcher records a busy switch with the staged target version" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    var context: Context = .{ .gpa = arena.allocator(), .io = io, .silent = true, .title = "test" };
+    try tmp.dir.createDirPath(io, install_switch.staged);
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.staged ++ "/" ++ install_config.file_name, .data = notes_config });
+    recordSwitch(&context, tmp.dir, "1.0.0", .nothing_staged);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, install_switch.update_result, .{}));
+    recordSwitch(&context, tmp.dir, "1.0.0", .busy);
+    var buffer: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("failed 1.0.0 1.2.3\n", try tmp.dir.readFile(io, install_switch.update_result, &buffer));
+}
+
 test "a folder belongs to another app when its install image names another bundle id" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1352,13 +1699,11 @@ test "image directories cannot be symbolic links, even to this app" {
     try tmp.dir.createDirPath(io, "target");
     try tmp.dir.writeFile(io, .{ .sub_path = "target/" ++ install_config.file_name, .data = notes_config });
     try tmp.dir.writeFile(io, .{ .sub_path = "image.files", .data = test_manifest });
-    var owners: [3]FolderOwner = undefined;
-    for ([_][]const u8{ install_switch.current, install_switch.staged, install_switch.previous }, &owners) |name, *owner| {
+    for (image_folders) |name| {
         try tmp.dir.symLink(io, "target", name, .{ .is_directory = true });
-        owner.* = try notesOwner(tmp.dir);
+        try expectNotesOwner(tmp.dir, .other_app);
         try tmp.dir.deleteFile(io, name);
     }
-    try std.testing.expectEqualSlices(FolderOwner, &.{ .other_app, .other_app, .other_app }, &owners);
 }
 
 test "an empty app tree still checks staged and previous images" {
@@ -1373,7 +1718,7 @@ test "an empty app tree still checks staged and previous images" {
     try expectNotesOwner(tmp.dir, .free);
     try tmp.dir.createDirPath(io, "app/bin/empty/nested");
     try expectNotesOwner(tmp.dir, .free);
-    for ([_][]const u8{ install_switch.staged, install_switch.previous }) |name| {
+    for ([_][]const u8{ install_switch.staged, install_switch.previous, install_switch.parked }) |name| {
         const image = try tmp.dir.createDirPathOpen(io, name, .{});
         defer image.close(io);
         try image.writeFile(io, .{ .sub_path = install_config.file_name, .data = other_config });
@@ -1408,6 +1753,32 @@ fn expectForeignImageRejected(name: []const u8, current: enum { configured, remn
     defer sibling.close(io);
     try sibling.writeFile(io, .{ .sub_path = install_config.file_name, .data = other_config });
     try expectNotesOwner(tmp.dir, .other_app);
+}
+
+test "a configured app cannot override a foreign parked backup" {
+    try expectForeignImageRejected(install_switch.parked, .configured);
+}
+
+test "uninstall moves a parked backup aside and removes leftover directories" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const io = std.testing.io;
+    const dir = "root/" ++ install_switch.parked;
+    try tmp.dir.createDirPath(io, dir ++ "/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = dir ++ "/bin/notes.exe", .data = "old" });
+    const root = try tmp.dir.realPathFileAlloc(io, "root", arena.allocator());
+    const entries = setAsideEntries("notes.exe", "notes.exe.old");
+    var mover: set_aside.TestMover = .{ .io = io };
+    const result = try set_aside.setAside(arena.allocator(), io, root, &entries, mover.mover());
+    try std.testing.expect(set_aside.deleteTree(io, result.moved));
+    try std.testing.expect(set_aside.clearStaging(io, root));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, dir, .{}));
+    try tmp.dir.createDirPath(io, dir ++ "/bin/empty");
+    const left = try set_aside.leftoverDirectories(arena.allocator(), io, root, &image_folders);
+    try std.testing.expectEqual(0, left.len);
+    try tmp.dir.deleteDir(io, "root");
 }
 
 test "a configured app cannot override a foreign app.next" {

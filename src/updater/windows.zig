@@ -198,9 +198,9 @@ fn stagedVersion(context: *anyopaque, output: []u8) ?[]const u8 {
     const io = threaded.io();
     var dir = (if (self.for_all_users) openStaging(io, self, false) else std.Io.Dir.cwd().openDir(io, self.root(), .{})) catch return null;
     defer dir.close(io);
-    dir.access(io, install_switch.staged ++ "\\" ++ install_switch.staged_marker, .{}) catch return null;
+    dir.access(io, install_switch.staged ++ std.fs.path.sep_str ++ install_switch.staged_marker, .{}) catch return null;
     var config_buffer: [install_config.max_config_bytes]u8 = undefined;
-    const config_bytes = dir.readFile(io, install_switch.staged ++ "\\" ++ install_config.file_name, &config_buffer) catch return null;
+    const config_bytes = dir.readFile(io, install_switch.staged ++ std.fs.path.sep_str ++ install_config.file_name, &config_buffer) catch return null;
     var parsed = install_config.parse(std.heap.page_allocator, config_bytes) catch return null;
     defer parsed.deinit();
     if (!std.mem.eql(u8, parsed.value.bundle_id, self.bundleId())) return null;
@@ -227,7 +227,7 @@ fn stagedFeedApplies(io: std.Io, staging: std.Io.Dir, self: *const Layout, versi
 /// users, the elevated launcher) leaves it in the root; a root the user
 /// can write loses it once read, and for all users a per-user note of
 /// the record last reported keeps it from being reported again.
-fn takeLastUpdate(context: *anyopaque, output: []u8) ?[]const u8 {
+fn takeLastUpdate(context: *anyopaque, output: []u8) ?engine.InstallResult {
     const self: *Layout = @ptrCast(@alignCast(context));
     if (self.root_len == 0) return null;
     var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
@@ -250,9 +250,13 @@ fn takeLastUpdate(context: *anyopaque, output: []u8) ?[]const u8 {
     } else {
         root_dir.deleteFile(io, install_switch.update_result) catch {};
     }
-    const prefix = "updated ";
-    if (!std.mem.startsWith(u8, line, prefix)) return null;
-    return output[0..copyInto(output, line[prefix.len..])];
+    if (std.mem.startsWith(u8, line, "updated ")) {
+        return .{ .updated = output[0..copyInto(output, line["updated ".len..])] };
+    }
+    if (std.mem.startsWith(u8, line, "failed ")) {
+        return .{ .failed = output[0..copyInto(output, line["failed ".len..])] };
+    }
+    return null;
 }
 
 fn discard(context: *anyopaque) void {
@@ -576,4 +580,60 @@ fn copyInto(buffer: []u8, value: []const u8) usize {
 
 test "the backend compiles for every Windows build" {
     if (comptime builtin.os.tag == .windows) _ = &backend;
+}
+
+fn expectLaunchResult(record: []const u8, result: []const u8, staged: bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var install: Layout = .{ .unsupported = null };
+    install.root_len = try tmp.dir.realPath(io, &install.root_buffer);
+    install.bundle_len = copyInto(&install.bundle_buffer, "dev.example.notes");
+    if (staged) {
+        try tmp.dir.createDirPath(io, install_switch.staged);
+        try tmp.dir.writeFile(io, .{
+            .sub_path = install_switch.staged ++ "/" ++ install_config.file_name,
+            .data =
+            \\{"bundle_id":"dev.example.notes","name":"notes","display_name":"Notes","version":"1.1.0","executable":"notes.exe"}
+            ,
+        });
+        try install_switch.markStaged(tmp.dir, io);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = install_switch.update_result, .data = record });
+    // Exercise startup and status without linking the Win32 transport.
+    const config: engine.Config = .{
+        .feed_url = "https://example.com/{target}/native-update.json",
+        .public_keys = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+        .bundle_id = install.bundleId(),
+        .version = "1.0.0",
+        .target = "windows-x86_64",
+        .backend = .{
+            .context = &install,
+            .eligibility = eligibility,
+            .staged_version = stagedVersion,
+            .take_last_update = takeLastUpdate,
+            .fetch = undefined,
+            .stage = undefined,
+            .discard = undefined,
+            .prepare_restart = undefined,
+        },
+    };
+    defer engine.configure(.{});
+    var output: [engine.max_status_bytes]u8 = undefined;
+    const status = if (staged) "state ready\ninstalled 1.0.0\nversion 1.1.0\n" else "state idle\ninstalled 1.0.0\n";
+    const expected = try std.mem.concat(std.testing.allocator, u8, &.{ status, result });
+    defer std.testing.allocator.free(expected);
+    engine.configure(config);
+    try std.testing.expectEqualStrings(expected, engine.handleRequest("native-sdk.updates.status", "", &output).bytes);
+    try std.testing.expect(!exists(io, tmp.dir, install_switch.update_result));
+    engine.configure(config);
+    try std.testing.expectEqualStrings(status, engine.handleRequest("native-sdk.updates.status", "", &output).bytes);
+}
+
+test "a failed Windows switch reports install failed for one launch and stays ready" {
+    try expectLaunchResult("failed 1.0.0 1.1.0\n", "install failed 1.0.0 1.1.0\n", true);
+}
+
+test "a successful Windows switch still reports last updated for one launch" {
+    try expectLaunchResult("updated 0.9.0 1.0.0\n", "last updated 0.9.0 1.0.0\n", false);
 }

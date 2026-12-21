@@ -39,6 +39,7 @@ pub fn apply(gpa: std.mem.Allocator, io: std.Io, root: std.Io.Dir, staging: std.
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    try install_switch.restoreCurrent(root, io);
     const installed_bytes = try root.readFileAlloc(io, install_switch.current ++ "/" ++ install_config.file_name, arena, .limited(install_config.max_config_bytes));
     const installed = (try install_config.parse(arena, installed_bytes)).value;
     if (installed.update_public_keys.len == 0) return error.NoUpdateKeys;
@@ -87,7 +88,7 @@ pub fn apply(gpa: std.mem.Allocator, io: std.Io, root: std.Io.Dir, staging: std.
     };
     try install_switch.markStaged(root, io);
     const outcome = install_switch.applyStaged(root, io) catch |err| {
-        restoreCurrent(root, io);
+        install_switch.restoreCurrent(root, io) catch {};
         install_switch.clearStaged(root, io) catch {};
         return err;
     };
@@ -141,14 +142,6 @@ fn archiveDigestMatches(io: std.Io, root: std.Io.Dir, expected_hex: []const u8) 
     hasher.final(&digest);
     const actual = std.fmt.bytesToHex(digest, .lower);
     return expected_hex.len == actual.len and std.crypto.timing_safe.eql([64]u8, actual, expected_hex[0..64].*);
-}
-
-/// After a switch that failed between its renames, puts the previous
-/// version back.
-fn restoreCurrent(root: std.Io.Dir, io: std.Io) void {
-    if (root.access(io, install_switch.current, .{})) |_| return else |_| {}
-    install_switch.renameDirectory(root, io, install_switch.previous, install_switch.current) catch return;
-    root.deleteFile(io, install_switch.journal) catch {};
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +256,7 @@ const TestInstall = struct {
         };
     }
 
-    fn deinit(self: *TestInstall) void {
+    pub fn deinit(self: *TestInstall) void {
         self.root.close(std.testing.io);
         self.staging.close(std.testing.io);
         self.tmp.cleanup();
@@ -298,7 +291,7 @@ const TestInstall = struct {
         try self.staging.writeFile(io, .{ .sub_path = machine.staging_feed, .data = envelope });
     }
 
-    fn installedVersion(self: *TestInstall, buffer: []u8) ![]const u8 {
+    pub fn installedVersion(self: *TestInstall, buffer: []u8) ![]const u8 {
         return self.root.readFile(std.testing.io, install_switch.current ++ "/bin/version.txt", buffer);
     }
 
@@ -335,6 +328,20 @@ test "a signed, newer release for this app switches in and is recorded" {
     try std.testing.expectError(error.FileNotFound, install.root.access(std.testing.io, machine.root_feed_copy, .{}));
     try std.testing.expectError(error.FileNotFound, install.root.access(std.testing.io, machine.root_archive_copy, .{}));
     try install.root.access(std.testing.io, install_switch.previous ++ "/bin/version.txt", .{});
+}
+
+test "a parked backup without a journal does not block a signed elevated update" {
+    const keys = try testKeys();
+    var key_buffer: [44]u8 = undefined;
+    var install = try TestInstall.init(feed.testPublicKey(keys.trusted, &key_buffer));
+    defer install.deinit();
+    const io = std.testing.io;
+    try install.root.createDirPath(io, install_switch.parked ++ "/bin");
+    try install.stage(.{ .signer = keys.trusted });
+    try apply(std.testing.allocator, io, install.root, install.staging, test_target);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("1.1.0", try install.installedVersion(&buffer));
+    try std.testing.expectError(error.FileNotFound, install.root.access(io, install_switch.parked, .{}));
 }
 
 test "the elevated installer accepts a signed rollback" {
@@ -392,4 +399,51 @@ test "an installation without update keys, or a staged archive of another size, 
         try std.testing.expectError(error.ArchiveSize, apply(std.testing.allocator, std.testing.io, install.root, install.staging, test_target));
         try install.expectUnchanged();
     }
+}
+
+/// Also used by the launcher test so it enters through --apply-elevated
+/// with a real signed feed and archive.
+pub fn testInterruptedInstall() !TestInstall {
+    const io = std.testing.io;
+    const keys = try testKeys();
+    var key_buffer: [44]u8 = undefined;
+    var install = try TestInstall.init(feed.testPublicKey(keys.trusted, &key_buffer));
+    errdefer install.deinit();
+    try install.stage(.{ .signer = keys.trusted });
+    try install.root.writeFile(io, .{ .sub_path = install_switch.journal, .data = "switching\n" });
+    try install_switch.renameDirectory(install.root, io, install_switch.current, install_switch.previous);
+    return install;
+}
+
+test "elevated retry recovers a journal when app was already moved" {
+    const io = std.testing.io;
+    var install = try testInterruptedInstall();
+    defer install.deinit();
+    try apply(std.testing.allocator, io, install.root, install.staging, test_target);
+
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("1.1.0", try install.installedVersion(&buffer));
+    try std.testing.expectEqualStrings("1.0.0", try install.root.readFile(io, install_switch.previous ++ "/bin/version.txt", &buffer));
+    try std.testing.expectEqualStrings("updated 1.0.0 1.1.0\n", try install.root.readFile(io, install_switch.update_result, &buffer));
+    try std.testing.expectError(error.FileNotFound, install.root.access(io, install_switch.journal, .{}));
+}
+
+test "an elevated retry trusts the moved installation even when app.next has different keys" {
+    const io = std.testing.io;
+    const keys = try testKeys();
+    var install = try testInterruptedInstall();
+    defer install.deinit();
+    var key_buffer: [44]u8 = undefined;
+    const config = try testConfigBytes(std.testing.allocator, "1.0.0", feed.testPublicKey(keys.other, &key_buffer));
+    defer std.testing.allocator.free(config);
+    try install.root.createDirPath(io, install_switch.staged);
+    try install.root.writeFile(io, .{ .sub_path = install_switch.staged ++ "/" ++ install_config.file_name, .data = config });
+    try install_switch.markStaged(install.root, io);
+    try install.stage(.{ .signer = keys.other });
+
+    try std.testing.expectError(error.InvalidUpdateSignature, apply(std.testing.allocator, io, install.root, install.staging, test_target));
+    var buffer: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("1.0.0", try install.installedVersion(&buffer));
+    try std.testing.expectError(error.FileNotFound, install.root.access(io, install_switch.journal, .{}));
+    try std.testing.expectError(error.FileNotFound, install.root.access(io, install_switch.update_result, .{}));
 }

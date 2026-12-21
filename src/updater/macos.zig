@@ -91,10 +91,10 @@ fn stagedVersion(context: *anyopaque, output: []u8) ?[]const u8 {
     return if (length == 0) null else output[0..length];
 }
 
-fn takeLastUpdate(context: *anyopaque, output: []u8) ?[]const u8 {
+fn takeLastUpdate(context: *anyopaque, output: []u8) ?engine.InstallResult {
     const bundle_id = get(context).bundleId();
     const length = native_sdk_macos_updates_take_last(bundle_id.ptr, bundle_id.len, output.ptr, output.len);
-    return if (length == 0) null else output[0..length];
+    return if (length == 0) null else .{ .updated = output[0..length] };
 }
 
 fn fetch(context: *anyopaque, url: []const u8, policy: feed.UrlPolicy, output: []u8) engine.FetchError![]const u8 {

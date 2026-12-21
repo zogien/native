@@ -3243,6 +3243,8 @@ pub fn build(b: *std.Build) void {
     addTestStep(b, "test-app-dirs", "Run app directory module tests", app_dirs_tests);
     addTestStep(b, "test-trace", "Run trace module tests", trace_tests);
     addTestStep(b, "test-app-manifest", "Run app manifest module tests", app_manifest_tests);
+    addTestStep(b, "test-updater", "Run the app-driven updater tests", filteredTestArtifact(b, desktop_mod, "updater-tests", &.{"updater."}));
+    addTestStep(b, "test-windows-switch", "Run the Windows launcher and update switch tests", filteredTestArtifact(b, windows_install_mod, "windows-switch-tests", &.{ "switch.test", "main.test", "elevated_apply.test" }));
     addTestStep(b, "test-windows-install", "Run Windows launcher, installer helper and install switch tests", windows_install_tests);
     addTestStep(b, "test-windows-nsis", "Run the Windows NSIS installer generator tests, compiling with makensis when installed", windows_nsis_tests);
     addTestStep(b, "test-diagnostics", "Run diagnostics module tests", diagnostics_tests);
