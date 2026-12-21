@@ -11681,6 +11681,13 @@ int native_sdk_windows_clear_recent_documents(Host *host) {
     return 1;
 }
 
+#ifdef NATIVE_SDK_CREDENTIAL_TEST
+static BOOL WINAPI testCredentialWrite(PCREDENTIALW, DWORD) {
+    SetLastError(0x80000001u); // Exercise unsigned DWORD widening.
+    return FALSE;
+}
+#endif
+
 int native_sdk_windows_set_credential(Host *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     if (!service || service_len == 0 || !account || account_len == 0 || (!secret && secret_len > 0) || secret_len > UINT32_MAX) return 0;
@@ -11705,6 +11712,9 @@ int native_sdk_windows_set_credential(Host *host, const char *service, size_t se
     credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
     credential.UserName = const_cast<LPWSTR>(user_name.c_str());
 
+#ifdef NATIVE_SDK_CREDENTIAL_TEST
+    cred_write = testCredentialWrite;
+#endif
     BOOL ok = cred_write(&credential, 0);
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
     out_status->code = error;

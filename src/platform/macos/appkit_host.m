@@ -14370,6 +14370,19 @@ int native_sdk_appkit_clear_recent_documents(native_sdk_appkit_host_t *host) {
     return 1;
 }
 
+#ifdef NATIVE_SDK_CREDENTIAL_TEST
+// Force the update miss as well, so the write test observes SecItemAdd's
+// final status. Zero restores the real Keychain calls.
+static _Thread_local OSStatus testCredentialStatus;
+void native_sdk_test_keychain_status(int32_t status) {
+    testCredentialStatus = status;
+}
+#define SecItemUpdate(...) (testCredentialStatus ? errSecItemNotFound : SecItemUpdate(__VA_ARGS__))
+#define SecItemAdd(...) (testCredentialStatus ? testCredentialStatus : SecItemAdd(__VA_ARGS__))
+#define SecItemCopyMatching(...) (testCredentialStatus ? testCredentialStatus : SecItemCopyMatching(__VA_ARGS__))
+#define SecItemDelete(...) (testCredentialStatus ? testCredentialStatus : SecItemDelete(__VA_ARGS__))
+#endif
+
 int native_sdk_appkit_set_credential(native_sdk_appkit_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     @autoreleasepool {

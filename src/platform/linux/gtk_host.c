@@ -7405,6 +7405,30 @@ typedef struct native_sdk_secret_api {
 
 static native_sdk_secret_api_t native_sdk_secret_api = {0};
 
+#ifdef NATIVE_SDK_CREDENTIAL_TEST
+// Exercise the libsecret path without a keyring, a session bus or a display.
+static gboolean test_secret_store(const native_sdk_secret_schema_t *schema, const char *collection, const char *label, const char *password, GCancellable *cancellable, GError **error, ...) {
+    return FALSE; // No GError.
+}
+static char *test_secret_lookup(const native_sdk_secret_schema_t *schema, GCancellable *cancellable, GError **error, ...) {
+    *error = g_error_new_literal(g_quark_from_static_string("test-locked"), 0, "Collection LOCKED");
+    return NULL;
+}
+static gboolean test_secret_clear(const native_sdk_secret_schema_t *schema, GCancellable *cancellable, GError **error, ...) {
+    *error = g_error_new_literal(g_quark_from_static_string("test-store"), -17, "Operation failed");
+    return FALSE;
+}
+void native_sdk_test_secret_api(int available) {
+    native_sdk_secret_api = (native_sdk_secret_api_t){
+        .attempted = 1,
+        .handle = available ? &native_sdk_secret_api : NULL,
+        .store_sync = test_secret_store,
+        .lookup_sync = test_secret_lookup,
+        .clear_sync = test_secret_clear,
+    };
+}
+#endif
+
 static const native_sdk_secret_schema_t native_sdk_credential_schema = {
     "dev.native_sdk.Credential",
     0,
