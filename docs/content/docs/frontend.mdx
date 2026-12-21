@@ -208,6 +208,92 @@ The macOS Chromium engine reads assets from `file://` URLs, where Chromium's own
 
 On Linux, current WebKitGTK releases (2.52 and earlier) play no `<audio>` or `<video>` from a custom scheme at all, so bundled media does not play in the system engine there yet; `fetch()` of the same files works. WebKit has fixed this upstream ([WebKit bug 146351](https://bugs.webkit.org/show_bug.cgi?id=146351)): with that fix, media loads go through the same scheme handler and its range answers.
 
+## Serve files chosen by the host
+
+A Zig host can reserve one path prefix on the asset origin with
+`runner.RunOptions.web_resource`. An image, media element or `fetch()` can
+then read a host-selected file directly through the system WebView. Only
+request metadata and the reply pass through the callback. The file bytes
+stay out of the JavaScript bridge.
+
+```zig
+const std = @import("std");
+const runner = @import("runner");
+const Resource = runner.WebResource;
+
+fn handle(context: ?*anyopaque, request: Resource.Request) void {
+    const photo: *const []const u8 = @ptrCast(@alignCast(context.?));
+    const read = std.mem.eql(u8, request.method, "GET") or
+        std.mem.eql(u8, request.method, "HEAD");
+    const reply = request.responder;
+    if (!read or !std.mem.eql(u8, request.path, "/host/photo")) {
+        reply.respond(.{ .status = .{ .code = 403 } }) catch return;
+        return;
+    }
+    reply.respond(.{ .file = .{
+        .path = photo.*,
+        .content_type = "image/jpeg",
+        .headers = &.{.{ .name = "Cache-Control", .value = "no-store" }},
+    } }) catch {
+        reply.respond(.{ .status = .{ .code = 500 } }) catch return;
+    };
+}
+
+fn launch(app: @import("native_sdk").App, init: std.process.Init, path: []const u8) !void {
+    var photo = path;
+    var options = runner.manifestDefaults();
+    options.web_resource = .{ .prefix = "/host/", .context = &photo, .on_request = handle };
+    try runner.runWithOptions(app, options, init);
+}
+```
+
+The prefix must start and end with `/` and cannot be `/` alone. With the
+registration above, `<img src="/host/photo">` on a bundled page asks the host
+even if the asset directory contains `host/photo`. No request under that
+prefix reaches the directory or SPA fallback. All other asset paths keep
+their usual behavior.
+
+The callback runs on the UI thread. It receives the method, URL-encoded
+path, query without `?`, headers (name/value pairs), and the numeric
+`window_id` and `view_id` used by the runtime. The IDs can be null when
+WebKitGTK cannot identify the requesting view. Request strings and headers
+are borrowed until the callback returns. Copy any data needed later and
+keep the registration's prefix and context alive for the run.
+
+Copy the responder to answer later on any thread, or answer immediately.
+The first valid reply wins. The SDK copies reply data during `respond`,
+delivers it on the UI thread and discards late or duplicate replies.
+There is no timeout. Answer every request, including denials. Closing a
+view or exiting the app retires outstanding requests.
+
+- A `.file` reply requires an absolute path and a media type. The host
+  chooses which methods to accept. The SDK uses the same streaming, single
+  range, `416` and `HEAD` behavior as bundled files. An unavailable file
+  returns `404`.
+- A `.status` reply takes a code from `400` through `599` and has no body.
+- Both replies accept extra headers. The SDK controls `Content-Length`,
+  `Content-Range` and `Accept-Ranges`, ignoring case-insensitive overrides.
+  For files, `content_type` sets `Content-Type`. The SDK adds no cache or
+  security policy.
+
+With `frontend.dev`, a relative path goes to the dev server. Use the
+absolute base URL in every view, including child views. Give the page the
+URL in its initial configuration. For example, with a `[256]u8` buffer,
+`try options.web_resource.?.absoluteUrl(&buffer)` writes `zero://app/host/` on macOS and Linux and
+`https://native-sdk-app.localhost/host/` on Windows. A dev page can load
+`new URL("photo", base)` as an image or video source. For cross-origin
+`fetch()`, supply the appropriate CORS headers in the host reply.
+
+**Treat the prefix as part of the app's origin.** Bridge access is granted
+by origin. Authorize each request and map known identifiers to files.
+For untrusted content such as workspace HTML or SVG, consider adding
+`Content-Security-Policy: sandbox` yourself. The SDK does not enforce it.
+
+Check `runner.supportsWebResource()` before registration. CEF and builds
+without a system WebView return `error.UnsupportedWebResource` from
+`runWithOptions` when a handler is supplied. WebKitGTK through 2.52 cannot
+play `<audio>` or `<video>` from a custom scheme, including this prefix.
+
 ## NATIVE_SDK_FRONTEND_ASSETS
 
 `NATIVE_SDK_FRONTEND_ASSETS` is an app-defined convention (not read by the `frontend` module). Examples use it to signal that pre-built assets should be loaded via `productionSource` instead of the default dev/prod branching.

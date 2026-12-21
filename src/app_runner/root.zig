@@ -16,10 +16,13 @@ fn manifestImagePixelBudget() usize {
 }
 
 pub const app_assets = @import("app_assets.zig");
+const web_resource = @import("web_resource.zig");
+pub const WebResource = web_resource.WebResource;
 pub const Frontend = @import("frontend_app.zig").Frontend;
 
 test {
     _ = Frontend;
+    _ = WebResource;
 }
 
 pub const StdoutTraceSink = struct {
@@ -130,6 +133,7 @@ pub const RunOptions = struct {
     icon_path: []const u8 = native_sdk.canvas.app_icon.windowIcon(manifestStringList(app_manifest, "icons"), @import("builtin").os.tag),
     frontend: native_sdk.frontend.Config = .{},
     frontend_url: ?[]const u8 = null,
+    web_resource: ?WebResource = null,
     default_frame: native_sdk.geometry.RectF = native_sdk.geometry.RectF.init(0, 0, 1100, 760),
     restore_state: bool = true,
     restore_policy: native_sdk.WindowRestorePolicy = .clamp_to_visible_screen,
@@ -939,6 +943,10 @@ fn shortcutModifiers(comptime shortcut: anytype) native_sdk.ShortcutModifiers {
 }
 
 pub fn runWithOptions(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
+    if (options.web_resource) |handler| {
+        if (comptime !supportsWebResource()) return error.UnsupportedWebResource;
+        try handler.validate();
+    }
     if (build_options.debug_overlay) {
         std.debug.print("debug-overlay=true backend={s} web-engine={s} trace={s}\n", .{ build_options.platform, build_options.web_engine, build_options.trace });
     }
@@ -1020,6 +1028,12 @@ pub fn runWithOptions(app: native_sdk.App, options: RunOptions, init: std.proces
     }
 }
 
+pub fn supportsWebResource() bool {
+    return webLayerEnabled() and webEngine() == .system and
+        (std.mem.eql(u8, build_options.platform, "macos") or std.mem.eql(u8, build_options.platform, "linux") or
+            std.mem.eql(u8, build_options.platform, "windows"));
+}
+
 fn runNull(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
     var buffers: StateBuffers = .{};
     var app_info = options.appInfo(&buffers);
@@ -1091,6 +1105,18 @@ fn runNull(app: native_sdk.App, options: RunOptions, init: std.process.Init) !vo
     buffers.traceFailures(runtime);
     try runtime.run(app);
     finishSessionRecorder(session_recorder);
+}
+
+fn runDesktop(runtime: *native_sdk.Runtime, app: native_sdk.App, host: *anyopaque, handler: ?WebResource) !void {
+    if (comptime supportsWebResource()) {
+        if (handler) |resource| {
+            var binding: web_resource.Binding = undefined;
+            binding.install(host, runtime, resource);
+            defer binding.uninstall();
+            return runtime.run(app);
+        }
+    }
+    return runtime.run(app);
 }
 
 fn runMacos(app: native_sdk.App, options: RunOptions, init: std.process.Init) !void {
@@ -1168,7 +1194,7 @@ fn runMacos(app: native_sdk.App, options: RunOptions, init: std.process.Init) !v
     native_sdk.runtime.launch_timing.lap("runtime_ready");
 
     buffers.traceFailures(runtime);
-    try runtime.run(app);
+    try runDesktop(runtime, app, mac_platform.host, options.web_resource);
     finishSessionRecorder(session_recorder);
 }
 
@@ -1242,7 +1268,7 @@ fn runLinux(app: native_sdk.App, options: RunOptions, init: std.process.Init) !v
     });
 
     buffers.traceFailures(runtime);
-    try runtime.run(app);
+    try runDesktop(runtime, app, linux_platform.host, options.web_resource);
     finishSessionRecorder(session_recorder);
 }
 
@@ -1330,7 +1356,7 @@ fn runWindows(app: native_sdk.App, options: RunOptions, init: std.process.Init) 
     });
 
     buffers.traceFailures(runtime);
-    try runtime.run(app);
+    try runDesktop(runtime, app, windows_platform.host, options.web_resource);
     finishSessionRecorder(session_recorder);
 }
 

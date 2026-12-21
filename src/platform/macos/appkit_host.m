@@ -11,6 +11,7 @@
 #include "../webview_launches.h"
 #include "../external_url_policy.h"
 #include "../asset_range.h"
+#include "../web_resource.h"
 
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -860,6 +861,10 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 @property(nonatomic, strong) NSString *rootPath;
 @property(nonatomic, strong) NSString *entryPath;
 @property(nonatomic, assign) BOOL spaFallback;
+@property(nonatomic, weak) NativeSdkAppKitHost *resourceHost;
+@property(nonatomic, copy) NSString *assetOrigin;
+- (void)serveFile:(NSString *)path task:(id<WKURLSchemeTask>)task reply:(const native_sdk_resource_reply_t *)reply;
+- (void)cancelResourcesForView:(WKWebView *)view;
 - (void)configureWithRootPath:(NSString *)rootPath entryPath:(NSString *)entryPath spaFallback:(BOOL)spaFallback;
 @end
 
@@ -939,6 +944,8 @@ static void NativeSdkInstallPageUI(WKWebView *view, NativeSdkAppKitHost *host) {
 }
 
 static void NativeSdkDetachPageUI(WKWebView *view) {
+    NativeSdkAssetSchemeHandler *handler = (NativeSdkAssetSchemeHandler *)[view.configuration urlSchemeHandlerForURLScheme:@"zero"];
+    [handler cancelResourcesForView:view];
     NativeSdkPageUI *ui = (NativeSdkPageUI *)view.UIDelegate;
     if (!ui) return;
     view.UIDelegate = nil;
@@ -982,6 +989,7 @@ API_AVAILABLE(macos(11.3))
 @property(nonatomic, weak) NativeSdkPageUI *printingPage;
 @property(nonatomic, strong) NativeSdkBridgeScriptHandler *bridgeScriptHandler;
 @property(nonatomic, strong) NativeSdkAssetSchemeHandler *assetSchemeHandler;
+@property(nonatomic, assign) const native_sdk_resource_router_t *resources;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSWindow *> *windows;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, WKWebView *> *webViews;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NativeSdkWindowDelegate *> *delegates;
@@ -8058,6 +8066,46 @@ static NSData *NativeSdkAssetReadChunk(NSString *path, NativeSdkAssetFileIdentit
     return complete ? chunk : nil;
 }
 
+void native_sdk_set_web_resource(void *host, const native_sdk_resource_router_t *router) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    const native_sdk_resource_router_t *old = object.resources;
+    object.resources = router;
+    if (old) old->cancel(old, NULL, NULL);
+}
+
+static int NativeSdkPostResource(void *host, uint64_t token, native_sdk_resource_deliver_fn deliver) {
+    (void)host;
+    dispatch_async(dispatch_get_main_queue(), ^{ deliver(token); });
+    return 1;
+}
+
+static NSMutableDictionary *NativeSdkResourceHeaders(const native_sdk_resource_reply_t *reply) {
+    NSMutableDictionary *headers = [NSMutableDictionary dictionary];
+    if (reply) {
+        for (size_t i = 0; i < reply->count; ++i) {
+            headers[@(reply->headers[i].name)] = @(reply->headers[i].value);
+        }
+    }
+    return headers;
+}
+
+static void NativeSdkResourceStatus(id<WKURLSchemeTask> task, int status, const native_sdk_resource_reply_t *reply) {
+    NSMutableDictionary *headers = NativeSdkResourceHeaders(reply);
+    headers[@"Content-Length"] = @"0";
+    [task didReceiveResponse:[[NSHTTPURLResponse alloc] initWithURL:task.request.URL statusCode:status
+        HTTPVersion:@"HTTP/1.1" headerFields:headers]];
+    [task didFinish];
+}
+
+static void NativeSdkFinishResource(void *view, void *context, const native_sdk_resource_reply_t *reply) {
+    id<WKURLSchemeTask> task = CFBridgingRelease(context);
+    if (!reply) return;
+    WKWebView *webView = (__bridge WKWebView *)view;
+    NativeSdkAssetSchemeHandler *handler = (NativeSdkAssetSchemeHandler *)[webView.configuration urlSchemeHandlerForURLScheme:@"zero"];
+    if (reply->path) [handler serveFile:@(reply->path) task:task reply:reply];
+    else NativeSdkResourceStatus(task, reply->status, reply);
+}
+
 @implementation NativeSdkAssetSchemeHandler {
     /* Tasks whose body is still streaming. WebKit raises an exception for
      * a call on a task it has stopped, so each call happens on the main
@@ -8083,7 +8131,34 @@ static NSData *NativeSdkAssetReadChunk(NSString *path, NativeSdkAssetFileIdentit
 }
 
 - (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
-    (void)webView;
+    const native_sdk_resource_router_t *router = self.resourceHost.resources;
+    if (router) {
+        NSURLRequest *request = urlSchemeTask.request;
+        const char *uri = request.URL.absoluteString.UTF8String;
+        const char *path = native_sdk_resource_path(router, uri, "zero://app");
+        if (!path) path = native_sdk_resource_path(router, uri, self.assetOrigin.UTF8String);
+        if (path) {
+            NativeSdkWebView *view = (NativeSdkWebView *)webView;
+            NSDictionary *fields = request.allHTTPHeaderFields;
+            native_sdk_resource_header_t *headers = calloc(fields.count, sizeof(*headers));
+            if (!headers && fields.count) return NativeSdkResourceStatus(urlSchemeTask, 500, NULL);
+            size_t count = 0;
+            for (NSString *key in fields) {
+                headers[count++] = (native_sdk_resource_header_t){key.UTF8String, [fields[key] UTF8String]};
+            }
+            native_sdk_resource_request_t raw = {view.windowId, view.viewLabel.UTF8String, request.HTTPMethod.UTF8String ?: "",
+                                                 path, headers, count};
+            router->begin(router, (__bridge void *)webView, (__bridge_retained void *)urlSchemeTask,
+                          &raw, NativeSdkPostResource, NativeSdkFinishResource);
+            free(headers);
+            return;
+        }
+        // A handler installed solely for the prefix has no asset directory.
+        if (!self.rootPath.length) {
+            [urlSchemeTask didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:nil]];
+            return;
+        }
+    }
     NSString *relativePath = NativeSdkSafeAssetPath(urlSchemeTask.request.URL, self.entryPath);
     if (!relativePath) {
         NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorBadURL userInfo:nil];
@@ -8099,11 +8174,16 @@ static NSData *NativeSdkAssetReadChunk(NSString *path, NativeSdkAssetFileIdentit
         }
     }
 
+    [self serveFile:filePath task:urlSchemeTask reply:NULL];
+}
+
+- (void)serveFile:(NSString *)filePath task:(id<WKURLSchemeTask>)urlSchemeTask reply:(const native_sdk_resource_reply_t *)reply {
     const char *fileSystemPath = filePath.fileSystemRepresentation;
-    const int fd = fileSystemPath ? open(fileSystemPath, O_RDONLY | O_CLOEXEC) : -1;
+    const int fd = fileSystemPath ? open(fileSystemPath, O_RDONLY | O_CLOEXEC | (reply ? O_NONBLOCK : 0)) : -1;
     struct stat info;
     if (fd < 0 || fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
         if (fd >= 0) close(fd);
+        if (reply) return NativeSdkResourceStatus(urlSchemeTask, 404, reply);
         NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorFileDoesNotExist userInfo:nil];
         [urlSchemeTask didFailWithError:error];
         return;
@@ -8118,8 +8198,9 @@ static NSData *NativeSdkAssetReadChunk(NSString *path, NativeSdkAssetFileIdentit
     const BOOL hasIfRange = [request valueForHTTPHeaderField:@"If-Range"] != nil;
     const BOOL head = [request.HTTPMethod isEqualToString:@"HEAD"];
     const native_sdk_asset_range_t range = native_sdk_asset_range_resolve(rangeHeader, rangeHeader ? strlen(rangeHeader) : 0, hasIfRange ? 1 : 0, (uint64_t)info.st_size, 0);
-    NSMutableDictionary<NSString *, NSString *> *headers = [NSMutableDictionary dictionary];
-    headers[@"Content-Type"] = range.status == 416 ? @"text/plain" : @(native_sdk_asset_mime_type(fileSystemPath, strlen(fileSystemPath)));
+    NSMutableDictionary<NSString *, NSString *> *headers = NativeSdkResourceHeaders(reply);
+    headers[@"Content-Type"] = reply ? @(reply->type) :
+        (range.status == 416 ? @"text/plain" : @(native_sdk_asset_mime_type(fileSystemPath, strlen(fileSystemPath))));
     headers[@"Accept-Ranges"] = @"bytes";
     headers[@"Content-Length"] = [NSString stringWithFormat:@"%llu", (unsigned long long)range.length];
     char contentRange[NATIVE_SDK_ASSET_CONTENT_RANGE_MAX];
@@ -8199,8 +8280,14 @@ static NSData *NativeSdkAssetReadChunk(NSString *path, NativeSdkAssetFileIdentit
 }
 
 - (void)webView:(WKWebView *)webView stopURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
-    (void)webView;
+    const native_sdk_resource_router_t *router = self.resourceHost.resources;
+    if (router) router->cancel(router, (__bridge void *)webView, (__bridge void *)urlSchemeTask);
     [_streaming removeObject:urlSchemeTask];
+}
+
+- (void)cancelResourcesForView:(WKWebView *)view {
+    const native_sdk_resource_router_t *router = self.resourceHost.resources;
+    if (router) router->cancel(router, (__bridge void *)view, NULL);
 }
 
 @end
@@ -9141,6 +9228,7 @@ static id g_native_sdk_web_data_store = nil;
     WKWebViewConfiguration *configuration = [[WKWebViewConfiguration alloc] init];
     [self applyWebDataStoreToConfiguration:configuration];
     NativeSdkAssetSchemeHandler *assetSchemeHandler = [[NativeSdkAssetSchemeHandler alloc] init];
+    assetSchemeHandler.resourceHost = self;
     [configuration setURLSchemeHandler:assetSchemeHandler forURLScheme:@"zero"];
     WKUserContentController *userContentController = [[WKUserContentController alloc] init];
     NativeSdkBridgeScriptHandler *bridgeScriptHandler = [[NativeSdkBridgeScriptHandler alloc] init];
@@ -9831,6 +9919,10 @@ static id g_native_sdk_web_data_store = nil;
     WKWebViewConfiguration *configuration = [[WKWebViewConfiguration alloc] init];
     [self applyWebDataStoreToConfiguration:configuration];
     NativeSdkAssetSchemeHandler *assetSchemeHandler = [self assetHandlerForWindowId:windowId];
+    if (!assetSchemeHandler && self.resources) {
+        assetSchemeHandler = [[NativeSdkAssetSchemeHandler alloc] init];
+        assetSchemeHandler.resourceHost = self;
+    }
     if (assetSchemeHandler) {
         [configuration setURLSchemeHandler:assetSchemeHandler forURLScheme:@"zero"];
     }
@@ -12863,6 +12955,7 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
             [webView loadRequest:[NSURLRequest requestWithURL:url]];
         }
     } else if (kind == 2) {
+        assetSchemeHandler.assetOrigin = origin;
         [assetSchemeHandler configureWithRootPath:assetRoot entryPath:entry spaFallback:spaFallback];
         NSURL *url = NativeSdkAssetEntryURL(origin.length > 0 ? origin : @"zero://app", entry.length > 0 ? entry : @"index.html");
         if (url) {
@@ -12889,6 +12982,7 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    if (self.resources) self.resources->cancel(self.resources, (__bridge void *)webView, NULL);
     NativeSdkWebView *view = (NativeSdkWebView *)webView;
     uint64_t timestamp = NativeSdkTimestampNanoseconds();
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -13584,6 +13678,7 @@ void native_sdk_appkit_destroy(native_sdk_appkit_host_t *host) {
     if (!host) {
         return;
     }
+    native_sdk_set_web_resource(host, NULL);
     NativeSdkAppKitHost *object = CFBridgingRelease(host);
     [object detachAllPageUI];
 }
