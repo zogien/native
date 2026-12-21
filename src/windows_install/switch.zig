@@ -10,8 +10,8 @@
 //! compatibility flags) survive updates. The switch renames whole
 //! directories. Windows renames a directory even while an executable in
 //! it runs, so callers first make sure no process runs from app\; a
-//! rename that still fails (another program holding a file open) leaves
-//! the install as it was. A journal file covers all the directory
+//! rename that still fails after a short retry (another program holding
+//! a file open) leaves the install as it was. A journal file covers all the directory
 //! renames, and `recover` finishes or undoes an interrupted switch on the
 //! next launch.
 
@@ -151,10 +151,55 @@ fn recoverWith(root: std.Io.Dir, io: std.Io, comptime rename: anytype) !Outcome 
     return .nothing_staged;
 }
 
+/// How long a directory rename keeps retrying a transient refusal.
+const RetryPolicy = struct {
+    /// No attempt starts once this much time has passed since the first.
+    budget: std.Io.Duration,
+    /// Pause between attempts.
+    interval: std.Io.Duration,
+};
+
+/// Windows refuses to rename a directory while a file inside it is open
+/// (ERROR_ACCESS_DENIED). A program that holds such a file for a moment
+/// should not cost the switch, so retry briefly before rolling back.
+const rename_retry: RetryPolicy = .{
+    .budget = .fromMilliseconds(2000),
+    .interval = .fromMilliseconds(100),
+};
+
+/// Moves a directory, retrying a refused rename on Windows.
+pub fn renameDirectory(root: std.Io.Dir, io: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+    if (@import("builtin").os.tag != .windows) return renameOnce(root, io, from, to);
+    return retryingRename(renameOnce, rename_retry)(root, io, from, to);
+}
+
+/// Wraps `rename` so that it retries AccessDenied until `policy.budget`
+/// has passed, then returns the last error. Zig's Windows rename already
+/// waits about 4 s on a sharing violation (error.FileBusy) on its own;
+/// other errors, such as an existing destination or a missing source, are
+/// not transient and return at once.
+fn retryingRename(comptime rename: anytype, comptime policy: RetryPolicy) @TypeOf(renameOnce) {
+    return struct {
+        fn move(root: std.Io.Dir, io: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+            const start = std.Io.Clock.awake.now(io);
+            while (true) {
+                rename(root, io, from, to) catch |err| {
+                    if (err != error.AccessDenied) return err;
+                    const elapsed = start.untilNow(io, .awake);
+                    if (elapsed.nanoseconds + policy.interval.nanoseconds > policy.budget.nanoseconds) return err;
+                    io.sleep(policy.interval, .awake) catch return err;
+                    continue;
+                };
+                return;
+            }
+        }
+    }.move;
+}
+
 /// Darwin's Zig 0.16 renamePreserve fallback hard-links the source,
 /// which only works for files. Use the native exclusive directory rename
 /// when exercising the installer on macOS.
-pub fn renameDirectory(root: std.Io.Dir, io: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+fn renameOnce(root: std.Io.Dir, io: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
     if (@import("builtin").os.tag != .macos) return root.renamePreserve(from, root, to, io);
     const Darwin = struct {
         extern "c" fn renameatx_np(c_int, [*:0]const u8, c_int, [*:0]const u8, c_uint) c_int;
@@ -344,6 +389,149 @@ test "a busy current version keeps the older backup" {
 
 test "a busy staged version rolls back both renames" {
     try expectBusy(staged);
+}
+
+// Each rename call gets this budget. Long enough that a slow runner's
+// sleeps never exhaust it before the refusals run out.
+const patient: RetryPolicy = .{ .budget = .fromSeconds(10), .interval = .fromMilliseconds(1) };
+// Keeps a rename that never succeeds short.
+const brief: RetryPolicy = .{ .budget = .fromMilliseconds(100), .interval = .fromMilliseconds(1) };
+
+/// Refuses renames of `source` the next `refusals` times, as Windows does
+/// while a scanner holds a file inside it, and counts every attempt.
+fn Refusing(comptime source: []const u8) type {
+    return struct {
+        var refusals: usize = 0;
+        var attempts: usize = 0;
+
+        fn move(root: std.Io.Dir, io: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+            if (std.mem.eql(u8, from, source)) {
+                attempts += 1;
+                if (refusals > 0) {
+                    refusals -= 1;
+                    return error.AccessDenied;
+                }
+            }
+            return renameOnce(root, io, from, to);
+        }
+
+        fn reset(count: usize) void {
+            refusals = count;
+            attempts = 0;
+        }
+    };
+}
+
+test "a rename refused for a moment is retried and the switch completes" {
+    inline for (.{ previous, current, staged }) |source| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const io = std.testing.io;
+        try prepareSwitch(tmp.dir);
+        const Held = Refusing(source);
+        Held.reset(3);
+        try std.testing.expectEqual(Outcome.switched, try applyStagedWith(tmp.dir, io, retryingRename(Held.move, patient)));
+        try std.testing.expectEqual(@as(usize, 4), Held.attempts);
+        try expectVersion(tmp.dir, current, "1.1.0");
+        try expectVersion(tmp.dir, previous, "1.0.0");
+        try std.testing.expect(!exists(tmp.dir, io, staged));
+        try std.testing.expect(!exists(tmp.dir, io, parked));
+        try std.testing.expect(!exists(tmp.dir, io, journal));
+    }
+}
+
+test "a rename refused past the retry budget rolls the switch back" {
+    inline for (.{ previous, current, staged }) |source| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const io = std.testing.io;
+        try prepareSwitch(tmp.dir);
+        const Held = Refusing(source);
+        Held.reset(std.math.maxInt(usize));
+        try std.testing.expectEqual(Outcome.busy, try applyStagedWith(tmp.dir, io, retryingRename(Held.move, brief)));
+        // Retried, but no attempt starts after the budget has passed.
+        try std.testing.expect(Held.attempts > 1);
+        try std.testing.expect(Held.attempts <= 101);
+        try expectUnchanged(tmp.dir);
+        try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, io));
+        try expectVersion(tmp.dir, current, "1.1.0");
+    }
+}
+
+test "a rollback rename refused for a moment still restores the backup" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try prepareSwitch(tmp.dir);
+    const Held = struct {
+        var backup_refusals: usize = 2;
+        fn move(root: std.Io.Dir, clock: std.Io, from: [:0]const u8, to: [:0]const u8) !void {
+            if (std.mem.eql(u8, from, staged)) return error.AccessDenied;
+            if (std.mem.eql(u8, from, parked) and backup_refusals > 0) {
+                backup_refusals -= 1;
+                return error.AccessDenied;
+            }
+            return renameOnce(root, clock, from, to);
+        }
+    };
+    try std.testing.expectEqual(Outcome.busy, try applyStagedWith(tmp.dir, io, retryingRename(Held.move, brief)));
+    try std.testing.expectEqual(@as(usize, 0), Held.backup_refusals);
+    try expectUnchanged(tmp.dir);
+}
+
+test "a rename retries only a refusal" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const Missing = Refusing(staged);
+    Missing.reset(0);
+    try std.testing.expectError(error.FileNotFound, retryingRename(Missing.move, patient)(tmp.dir, io, staged, current));
+    try std.testing.expectEqual(@as(usize, 1), Missing.attempts);
+
+    try writeVersion(tmp.dir, io, current, "1.0.0");
+    try writeVersion(tmp.dir, io, previous, "0.9.0");
+    const Taken = Refusing(current);
+    Taken.reset(0);
+    try std.testing.expectError(error.PathAlreadyExists, retryingRename(Taken.move, patient)(tmp.dir, io, current, previous));
+    try std.testing.expectEqual(@as(usize, 1), Taken.attempts);
+}
+
+test "a file held open for a moment delays the switch instead of rolling it back" {
+    if (@import("builtin").os.tag == .windows) {
+        const win = @import("win32.zig");
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const io = std.testing.io;
+        try prepareSwitch(tmp.dir);
+        // An open without FILE_SHARE_DELETE, like a scanner reading the
+        // file, makes Windows refuse to rename any directory above it.
+        const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/" ++ staged ++ "/bin/version.txt", .{&tmp.sub_path});
+        defer std.testing.allocator.free(path);
+        const path_w = try std.unicode.wtf8ToWtf16LeAllocZ(std.testing.allocator, path);
+        defer std.testing.allocator.free(path_w);
+        const generic_read: u32 = 0x8000_0000;
+        const file_share_read: u32 = 0x1;
+        const handle = win.CreateFileW(path_w, generic_read, file_share_read, null, win.OPEN_EXISTING, 0, null);
+        if (handle == win.INVALID_HANDLE_VALUE) return error.Unexpected;
+        {
+            errdefer _ = win.CloseHandle(handle);
+            // A single attempt fails while the file is held.
+            try std.testing.expectError(error.AccessDenied, renameOnce(tmp.dir, io, staged, "held"));
+        }
+
+        const Release = struct {
+            fn after(file: win.HANDLE, milliseconds: u32) void {
+                win.Sleep(milliseconds);
+                _ = win.CloseHandle(file);
+            }
+        };
+        const releaser = try std.Thread.spawn(.{}, Release.after, .{ handle, 300 });
+        defer releaser.join();
+        try std.testing.expectEqual(Outcome.switched, try applyStaged(tmp.dir, io));
+        try expectVersion(tmp.dir, current, "1.1.0");
+        try expectVersion(tmp.dir, previous, "1.0.0");
+        try std.testing.expect(!exists(tmp.dir, io, journal));
+    } else return error.SkipZigTest;
 }
 
 test "recovery rolls back when the staged version is still busy" {
