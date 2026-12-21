@@ -3,6 +3,7 @@
 #include "../dialog_buttons.h"
 #include "../external_url_policy.h"
 #include "../asset_range.h"
+#include "../web_resource.h"
 #include "gtk_pixels.h"
 
 #include <gtk/gtk.h>
@@ -571,6 +572,7 @@ struct native_sdk_gtk_host {
     int allowed_external_urls_count;
     int external_link_action;
     int scheme_registered;
+    const native_sdk_resource_router_t *resources;
     /* A data-directory override's web profile folder
      * (native_sdk_gtk_set_web_profile). Every WebView of this host then
      * keeps its website data (data/) and caches (cache/) there, in a
@@ -2070,8 +2072,22 @@ static void native_sdk_clear_native_views(native_sdk_gtk_window_t *win) {
     win->native_view_count = 0;
 }
 
+void native_sdk_set_web_resource(void *context, const native_sdk_resource_router_t *router) {
+    native_sdk_gtk_host_t *host = context;
+    const native_sdk_resource_router_t *old = host->resources;
+    host->resources = router;
+    if (old) old->cancel(old, NULL, NULL);
+}
+
+static void native_sdk_cancel_view_resources(native_sdk_gtk_window_t *win, WebKitWebView *view) {
+    if (!view || !win || !win->host) return;
+    const native_sdk_resource_router_t *router = win->host->resources;
+    if (router) router->cancel(router, view, NULL);
+}
+
 static void native_sdk_clear_webview(native_sdk_gtk_window_t *win, native_sdk_gtk_webview_t *webview) {
     if (!webview) return;
+    native_sdk_cancel_view_resources(win, webview->web_view);
     if (webview->web_view && win && win->stack_root) {
         gtk_overlay_remove_overlay(GTK_OVERLAY(win->stack_root), GTK_WIDGET(webview->web_view));
     }
@@ -2107,6 +2123,7 @@ static void native_sdk_clear_window(native_sdk_gtk_window_t *win) {
         g_source_remove(win->placement_settle_source);
         win->placement_settle_source = 0;
     }
+    native_sdk_cancel_view_resources(win, win->web_view);
     native_sdk_clear_native_views(win);
     native_sdk_clear_webviews(win);
     native_sdk_clear_window_source(win);
@@ -2520,12 +2537,181 @@ static GInputStream *native_sdk_asset_range_stream_new(GInputStream *file, guint
     return G_INPUT_STREAM(stream);
 }
 
+static SoupMessageHeaders *native_sdk_resource_headers(const native_sdk_resource_reply_t *reply) {
+    SoupMessageHeaders *headers = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
+    if (reply) {
+        for (size_t i = 0; i < reply->count; ++i)
+            soup_message_headers_append(headers, reply->headers[i].name, reply->headers[i].value);
+    }
+    return headers;
+}
+
+static void native_sdk_resource_status(WebKitURISchemeRequest *request, int status, const native_sdk_resource_reply_t *reply) {
+    GInputStream *body = g_memory_input_stream_new();
+    WebKitURISchemeResponse *response = webkit_uri_scheme_response_new(body, 0);
+    webkit_uri_scheme_response_set_status(response, (guint)status, NULL);
+    SoupMessageHeaders *headers = native_sdk_resource_headers(reply);
+    soup_message_headers_append(headers, "Content-Length", "0");
+    webkit_uri_scheme_response_set_http_headers(response, headers);
+    webkit_uri_scheme_request_finish_with_response(request, response);
+    g_object_unref(response);
+    g_object_unref(body);
+}
+
+static void native_sdk_serve_file(WebKitURISchemeRequest *request, const char *path, const native_sdk_resource_reply_t *reply) {
+    if (reply && !g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+        native_sdk_resource_status(request, 404, reply);
+        return;
+    }
+    /* The whole file, one range of it (206), or 416 for a range past its
+     * end (src/platform/asset_range.h), streamed from the file. */
+    GError *read_error = NULL;
+    GFile *file = g_file_new_for_path(path);
+    GFileInputStream *input = g_file_read(file, NULL, &read_error);
+    g_object_unref(file);
+    GFileInfo *info = input ? g_file_input_stream_query_info(input, G_FILE_ATTRIBUTE_STANDARD_SIZE, NULL, &read_error) : NULL;
+    if (!info) {
+        if (input) g_object_unref(input);
+        if (reply) native_sdk_resource_status(request, 404, reply);
+        else webkit_uri_scheme_request_finish_error(request, read_error);
+        g_error_free(read_error);
+        return;
+    }
+    const goffset size = g_file_info_get_size(info);
+    g_object_unref(info);
+
+    SoupMessageHeaders *request_headers = webkit_uri_scheme_request_get_http_headers(request);
+    const char *range_header = request_headers ? soup_message_headers_get_one(request_headers, "Range") : NULL;
+    const int has_if_range = request_headers && soup_message_headers_get_one(request_headers, "If-Range") != NULL;
+    const char *method = webkit_uri_scheme_request_get_http_method(request);
+    const int head = method && strcmp(method, "HEAD") == 0;
+    const native_sdk_asset_range_t range = native_sdk_asset_range_resolve(range_header, range_header ? strlen(range_header) : 0, has_if_range, size > 0 ? (uint64_t)size : 0, 0);
+
+    GInputStream *body = NULL;
+    if (!head && range.length > 0 && (range.start == 0 || g_seekable_seek(G_SEEKABLE(input), (goffset)range.start, G_SEEK_SET, NULL, &read_error))) {
+        body = native_sdk_asset_range_stream_new(G_INPUT_STREAM(input), range.length);
+        input = NULL;
+    } else if (read_error) {
+        g_object_unref(input);
+        if (reply) native_sdk_resource_status(request, 404, reply);
+        else webkit_uri_scheme_request_finish_error(request, read_error);
+        g_error_free(read_error);
+        return;
+    } else {
+        g_object_unref(input);
+        input = NULL;
+        body = g_memory_input_stream_new();
+    }
+
+    WebKitURISchemeResponse *response = webkit_uri_scheme_response_new(body, (gint64)range.length);
+    webkit_uri_scheme_response_set_status(response, (guint)range.status, NULL);
+    const char *type = reply ? reply->type : (range.status == 416 ? "text/plain" : native_sdk_asset_mime_type(path, strlen(path)));
+    webkit_uri_scheme_response_set_content_type(response, type);
+    /* The response's type alone is not a header the page can read. */
+    SoupMessageHeaders *headers = native_sdk_resource_headers(reply);
+    char value[NATIVE_SDK_ASSET_CONTENT_RANGE_MAX];
+    soup_message_headers_append(headers, "Content-Type", type);
+    soup_message_headers_append(headers, "Accept-Ranges", "bytes");
+    value[native_sdk_asset_decimal(value, range.length)] = '\0';
+    soup_message_headers_append(headers, "Content-Length", value);
+    if (native_sdk_asset_content_range(range, value) > 0) soup_message_headers_append(headers, "Content-Range", value);
+    webkit_uri_scheme_response_set_http_headers(response, headers);
+    webkit_uri_scheme_request_finish_with_response(request, response);
+    g_object_unref(response);
+    g_object_unref(body);
+}
+
+typedef struct {
+    uint64_t token;
+    native_sdk_resource_deliver_fn deliver;
+} NativeSdkResourceWake;
+
+static gboolean native_sdk_deliver_resource(gpointer data) {
+    NativeSdkResourceWake *wake = data;
+    wake->deliver(wake->token);
+    return G_SOURCE_REMOVE;
+}
+
+static int native_sdk_post_resource(void *host, uint64_t token, native_sdk_resource_deliver_fn deliver) {
+    (void)host;
+    NativeSdkResourceWake *wake = g_new(NativeSdkResourceWake, 1);
+    *wake = (NativeSdkResourceWake){token, deliver};
+    return g_idle_add_full(G_PRIORITY_DEFAULT, native_sdk_deliver_resource, wake, g_free) != 0;
+}
+
+/* WebKitWebContext owns the request until completion or stop. A strong
+ * reference here would hide cancellation, especially on versions where
+ * we cannot identify the initiating view. */
+typedef struct {
+    const native_sdk_resource_router_t *router;
+    WebKitURISchemeRequest *request;
+} NativeSdkResourceTask;
+
+static void native_sdk_resource_stopped(gpointer data, GObject *object) {
+    (void)object;
+    NativeSdkResourceTask *task = data;
+    task->request = NULL;
+    task->router->cancel(task->router, NULL, task);
+}
+
+static void native_sdk_finish_resource(void *view, void *context, const native_sdk_resource_reply_t *reply) {
+    (void)view;
+    NativeSdkResourceTask *task = context;
+    WebKitURISchemeRequest *request = task->request;
+    if (request) {
+        g_object_ref(request);
+        g_object_weak_unref(G_OBJECT(request), native_sdk_resource_stopped, task);
+        if (!reply) native_sdk_fail_scheme_request(request, G_IO_ERROR, G_IO_ERROR_CANCELLED, "View closed");
+        else if (reply->path) native_sdk_serve_file(request, reply->path, reply);
+        else native_sdk_resource_status(request, reply->status, reply);
+        g_object_unref(request);
+    }
+    g_free(task);
+}
+
+static void native_sdk_collect_resource_header(const char *name, const char *value, gpointer data) {
+    native_sdk_resource_header_t header = { name, value };
+    g_array_append_val((GArray *)data, header);
+}
+
+static void native_sdk_begin_resource(native_sdk_gtk_host_t *host, WebKitURISchemeRequest *request, WebKitWebView *view, const char *path_query) {
+    native_sdk_gtk_window_t *win = native_sdk_window_for_web_view(host, view);
+    const char *label = NULL;
+    if (win) {
+        if (view == win->web_view) label = "main";
+        for (int i = 0; i < win->webview_count; ++i) {
+            if (view == win->webviews[i].web_view) label = win->webviews[i].label;
+        }
+    }
+    GArray *pairs = g_array_new(FALSE, FALSE, sizeof(native_sdk_resource_header_t));
+    SoupMessageHeaders *headers = webkit_uri_scheme_request_get_http_headers(request);
+    if (headers) soup_message_headers_foreach(headers, native_sdk_collect_resource_header, pairs);
+    const char *method = webkit_uri_scheme_request_get_http_method(request);
+    native_sdk_resource_request_t raw = {win ? win->id : 0, label, method ? method : "", path_query,
+                                         (const native_sdk_resource_header_t *)pairs->data, pairs->len};
+    NativeSdkResourceTask *task = g_new(NativeSdkResourceTask, 1);
+    *task = (NativeSdkResourceTask){host->resources, request};
+    g_object_weak_ref(G_OBJECT(request), native_sdk_resource_stopped, task);
+    host->resources->begin(host->resources, view, task, &raw, native_sdk_post_resource, native_sdk_finish_resource);
+    g_array_unref(pairs);
+}
+
 static void native_sdk_asset_scheme_request(WebKitURISchemeRequest *request, gpointer data) {
     native_sdk_gtk_host_t *host = data;
     const char *uri = webkit_uri_scheme_request_get_uri(request);
     int request_web_view_supported = native_sdk_request_web_view_supported();
     WebKitWebView *request_web_view = request_web_view_supported ? native_sdk_request_web_view(request) : NULL;
     native_sdk_gtk_window_t *win = native_sdk_window_for_asset_uri(host, uri, request_web_view, request_web_view_supported);
+    const native_sdk_resource_router_t *router = host->resources;
+    if (router) {
+        const char *path_query = native_sdk_resource_path(router, uri, "zero://app");
+        if (!path_query && win) path_query = native_sdk_resource_path(router, uri, win->asset_origin);
+        if (!path_query && win) path_query = native_sdk_resource_path(router, uri, win->bridge_origin);
+        if (path_query) {
+            native_sdk_begin_resource(host, request, request_web_view, path_query);
+            return;
+        }
+    }
     if (!win || !win->asset_root) {
         native_sdk_fail_scheme_request(request, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "No asset root is configured");
         return;
@@ -2545,64 +2731,7 @@ static void native_sdk_asset_scheme_request(WebKitURISchemeRequest *request, gpo
         }
     }
 
-    /* The whole file, one range of it (206), or 416 for a range past its
-     * end (src/platform/asset_range.h), streamed from the file. */
-    GError *read_error = NULL;
-    GFile *file = g_file_new_for_path(path);
-    GFileInputStream *input = g_file_read(file, NULL, &read_error);
-    g_object_unref(file);
-    GFileInfo *info = input ? g_file_input_stream_query_info(input, G_FILE_ATTRIBUTE_STANDARD_SIZE, NULL, &read_error) : NULL;
-    if (!info) {
-        if (input) g_object_unref(input);
-        webkit_uri_scheme_request_finish_error(request, read_error);
-        g_error_free(read_error);
-        g_free(path);
-        g_free(relative);
-        return;
-    }
-    const goffset size = g_file_info_get_size(info);
-    g_object_unref(info);
-
-    SoupMessageHeaders *request_headers = webkit_uri_scheme_request_get_http_headers(request);
-    const char *range_header = request_headers ? soup_message_headers_get_one(request_headers, "Range") : NULL;
-    const int has_if_range = request_headers && soup_message_headers_get_one(request_headers, "If-Range") != NULL;
-    const char *method = webkit_uri_scheme_request_get_http_method(request);
-    const int head = method && strcmp(method, "HEAD") == 0;
-    const native_sdk_asset_range_t range = native_sdk_asset_range_resolve(range_header, range_header ? strlen(range_header) : 0, has_if_range, size > 0 ? (uint64_t)size : 0, 0);
-
-    GInputStream *body = NULL;
-    if (!head && range.length > 0 && (range.start == 0 || g_seekable_seek(G_SEEKABLE(input), (goffset)range.start, G_SEEK_SET, NULL, &read_error))) {
-        body = native_sdk_asset_range_stream_new(G_INPUT_STREAM(input), range.length);
-        input = NULL;
-    } else if (read_error) {
-        g_object_unref(input);
-        webkit_uri_scheme_request_finish_error(request, read_error);
-        g_error_free(read_error);
-        g_free(path);
-        g_free(relative);
-        return;
-    } else {
-        g_object_unref(input);
-        input = NULL;
-        body = g_memory_input_stream_new();
-    }
-
-    WebKitURISchemeResponse *response = webkit_uri_scheme_response_new(body, (gint64)range.length);
-    webkit_uri_scheme_response_set_status(response, (guint)range.status, NULL);
-    const char *type = range.status == 416 ? "text/plain" : native_sdk_asset_mime_type(path, strlen(path));
-    webkit_uri_scheme_response_set_content_type(response, type);
-    /* The response's type alone is not a header the page can read. */
-    SoupMessageHeaders *headers = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
-    char value[NATIVE_SDK_ASSET_CONTENT_RANGE_MAX];
-    soup_message_headers_append(headers, "Content-Type", type);
-    soup_message_headers_append(headers, "Accept-Ranges", "bytes");
-    value[native_sdk_asset_decimal(value, range.length)] = '\0';
-    soup_message_headers_append(headers, "Content-Length", value);
-    if (native_sdk_asset_content_range(range, value) > 0) soup_message_headers_append(headers, "Content-Range", value);
-    webkit_uri_scheme_response_set_http_headers(response, headers);
-    webkit_uri_scheme_request_finish_with_response(request, response);
-    g_object_unref(response);
-    g_object_unref(body);
+    native_sdk_serve_file(request, path, NULL);
     g_free(path);
     g_free(relative);
 }
@@ -4626,7 +4755,11 @@ static WebKitWebView *native_sdk_new_web_view(native_sdk_gtk_host_t *host, WebKi
  * host-level flag makes every later creation a no-op. */
 static void native_sdk_register_zero_scheme(native_sdk_gtk_host_t *host, WebKitWebView *web_view) {
     if (!host || host->scheme_registered || !web_view) return;
-    webkit_web_context_register_uri_scheme(webkit_web_view_get_context(web_view), "zero", native_sdk_asset_scheme_request, host, NULL);
+    WebKitWebContext *context = webkit_web_view_get_context(web_view);
+    if (host->resources) {
+        webkit_security_manager_register_uri_scheme_as_cors_enabled(webkit_web_context_get_security_manager(context), "zero");
+    }
+    webkit_web_context_register_uri_scheme(context, "zero", native_sdk_asset_scheme_request, host, NULL);
     host->scheme_registered = 1;
 }
 
@@ -5260,6 +5393,7 @@ native_sdk_gtk_host_t *native_sdk_gtk_create(
 
 void native_sdk_gtk_destroy(native_sdk_gtk_host_t *host) {
     if (!host) return;
+    native_sdk_set_web_resource(host, NULL);
     /* Retire the audio pipeline (and cancel its cache download) before
      * anything else goes away; everything runs on this thread. */
     native_sdk_audio_release(host, 1);

@@ -39,6 +39,7 @@
 #include "../dialog_buttons.h"
 #include "../external_url_policy.h"
 #include "../asset_range.h"
+#include "../web_resource.h"
 
 /* NATIVE_SDK_ALLOW_WEBVIEW2_STUB is the build graph's declaration that
  * this app uses no web layer, and it wins over header visibility: on a
@@ -247,6 +248,7 @@ constexpr UINT kToastActivationMessage = WM_APP + 49;
 /* Posted by a download's save-dialog thread when the user answered; the
  * loop window finishes the waiting downloads (finishDownloadPrompts). */
 constexpr UINT kDownloadPromptMessage = WM_APP + 50;
+constexpr UINT kResourceReplyMessage = WM_APP + 51;
 constexpr const char *kAssetVirtualOrigin = "https://native-sdk-app.localhost";
 
 constexpr int kViewWebView = 0;
@@ -1116,6 +1118,7 @@ struct ActiveDownload {
 #endif
 
 struct Host {
+    const native_sdk_resource_router_t *resources = nullptr;
     bool window_drag_initialization_failed = false;
     uint64_t next_engine_generation = 1;
     HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -2485,7 +2488,11 @@ static void queueWebViewEvent(Host *host, DeferredWebViewEvent event) {
     host->webview_events_posted = target && PostMessageW(target, kDeliverWebViewEventsMessage, 0, 0);
 }
 
-static void loseChildWebViewEngine(ChildWebView &webview);
+static void cancelViewResources(Host *host, ChildWebView &view) {
+    if (host->resources) host->resources->cancel(host->resources, &view, nullptr);
+}
+
+static void loseChildWebViewEngine(Host *host, ChildWebView &webview);
 static void relaunchChildWebView(Host *host, const std::string &key);
 
 static bool holdsWebViewEngine(const ChildWebView &webview) {
@@ -2521,7 +2528,9 @@ static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
             if (!event.failed_launch && !holdsWebViewEngine(view->second)) return;
             if (event.process == kWebViewProcessBrowser) {
                 endViewDownloads(host, view->second.window_id, view->second.label, kWebViewDownloadFailed);
-                loseChildWebViewEngine(view->second);
+                loseChildWebViewEngine(host, view->second);
+            } else {
+                cancelViewResources(host, view->second);
             }
             if (!host->callback) return;
             WindowsEvent gone = {};
@@ -6313,6 +6322,7 @@ static void destroyChildWebViewsForWindow(Host *host, uint64_t window_id) {
         if (it->second.window_id == window_id) {
             endViewDownloads(host, window_id, it->second.label, kWebViewDownloadCancelled);
 #if NATIVE_SDK_HAS_WEBVIEW2
+            cancelViewResources(host, it->second);
             if (it->second.controller) it->second.controller->Close();
 #endif
             if (it->second.hwnd) DestroyWindow(it->second.hwnd);
@@ -7306,6 +7316,56 @@ static AssetRequest assetRequest(ICoreWebView2WebResourceRequest *request) {
  * the loader asks again from where the answer ended. */
 constexpr uint64_t kAssetOpenRangeLimit = 4ull << 20;
 
+static std::wstring resourceHeaders(const native_sdk_resource_reply_t *reply) {
+    std::wstring headers;
+    if (reply) {
+        for (size_t i = 0; i < reply->count; ++i) {
+            headers += widen(reply->headers[i].name) + L": " + widen(reply->headers[i].value) + L"\r\n";
+        }
+    }
+    return headers;
+}
+
+static ComPtr<ICoreWebView2WebResourceResponse> resourceStatus(ICoreWebView2Environment *environment, int status, const native_sdk_resource_reply_t *reply) {
+    ComPtr<ICoreWebView2WebResourceResponse> response;
+    const std::wstring headers = L"Content-Length: 0\r\n" + resourceHeaders(reply);
+    environment->CreateWebResourceResponse(nullptr, status, status < 500 ? L"Client Error" : L"Server Error", headers.c_str(), &response);
+    return response;
+}
+
+static ComPtr<ICoreWebView2WebResourceResponse> fileWebResourceResponse(ICoreWebView2Environment *environment,
+        const std::wstring &path, const std::string &served_relative, const AssetRequest &asked, const native_sdk_resource_reply_t *reply) {
+    /* The handle lives as long as WebView2 holds the stream, so it shares
+     * writes and deletes as an open file does on macOS and Linux: a build
+     * that rewrites the asset meanwhile is not refused. */
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LARGE_INTEGER size = {};
+    if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &size) || size.QuadPart < 0) {
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (reply) return resourceStatus(environment, 404, reply);
+        return textWebResourceResponse(environment, 404, L"Not Found", "Asset not found");
+    }
+
+    const native_sdk_asset_range_t range = native_sdk_asset_range_resolve(asked.range.data(), asked.range.size(), asked.has_if_range ? 1 : 0, static_cast<uint64_t>(size.QuadPart), kAssetOpenRangeLimit);
+    const char *type = reply ? reply->type : (range.status == 416 ? "text/plain" : native_sdk_asset_mime_type(served_relative.data(), served_relative.size()));
+    std::wstring headers = L"Content-Type: " + widen(type) + L"\r\nAccept-Ranges: bytes\r\nContent-Length: " + std::to_wstring(range.length) + L"\r\n";
+    char content_range[NATIVE_SDK_ASSET_CONTENT_RANGE_MAX];
+    if (native_sdk_asset_content_range(range, content_range) > 0) headers += L"Content-Range: " + widen(content_range) + L"\r\n";
+
+    headers += resourceHeaders(reply);
+    ComPtr<IStream> stream;
+    if (asked.head || range.length == 0) {
+        CloseHandle(file);
+        stream = streamFromBytes(std::string());
+    } else {
+        stream = AssetFileStream::create(file, range.start, range.length);
+    }
+    ComPtr<ICoreWebView2WebResourceResponse> response;
+    if (!environment || !stream) return response;
+    environment->CreateWebResourceResponse(stream.Get(), range.status, widen(native_sdk_asset_range_reason(range)).c_str(), headers.c_str(), &response);
+    return response;
+}
+
 /* The asset a request names, or the entry for an unknown route when the
  * view falls back to it: the whole file, one range of it (206), or 416
  * for a range past its end (src/platform/asset_range.h). The body streams
@@ -7325,34 +7385,70 @@ static ComPtr<ICoreWebView2WebResourceResponse> assetWebResourceResponse(ICoreWe
         path = assetFilePath(webview, served_relative);
     }
 
-    /* The handle lives as long as WebView2 holds the stream, so it shares
-     * writes and deletes as an open file does on macOS and Linux: a build
-     * that rewrites the asset meanwhile is not refused. */
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    LARGE_INTEGER size = {};
-    if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &size) || size.QuadPart < 0) {
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-        return textWebResourceResponse(environment, 404, L"Not Found", "Asset not found");
-    }
+    return fileWebResourceResponse(environment, path, served_relative, assetRequest(request), nullptr);
+}
 
-    const AssetRequest asked = assetRequest(request);
-    const native_sdk_asset_range_t range = native_sdk_asset_range_resolve(asked.range.data(), asked.range.size(), asked.has_if_range ? 1 : 0, static_cast<uint64_t>(size.QuadPart), kAssetOpenRangeLimit);
-    const char *type = range.status == 416 ? "text/plain" : native_sdk_asset_mime_type(served_relative.data(), served_relative.size());
-    std::wstring headers = L"Content-Type: " + widen(type) + L"\r\nAccept-Ranges: bytes\r\nContent-Length: " + std::to_wstring(range.length) + L"\r\n";
-    char content_range[NATIVE_SDK_ASSET_CONTENT_RANGE_MAX];
-    if (native_sdk_asset_content_range(range, content_range) > 0) headers += L"Content-Range: " + widen(content_range) + L"\r\n";
+struct PendingResource {
+    ComPtr<ICoreWebView2Environment> environment;
+    ComPtr<ICoreWebView2WebResourceRequestedEventArgs> args;
+    ComPtr<ICoreWebView2Deferral> deferral;
+    AssetRequest asked;
+};
 
-    ComPtr<IStream> stream;
-    if (asked.head || range.length == 0) {
-        CloseHandle(file);
-        stream = streamFromBytes(std::string());
-    } else {
-        stream = AssetFileStream::create(file, range.start, range.length);
+static int postResource(void *context, uint64_t token, native_sdk_resource_deliver_fn) {
+    Host *host = static_cast<Host *>(context);
+    HWND target = host->loop_window.load(std::memory_order_acquire);
+    return target && PostMessageW(target, kResourceReplyMessage, static_cast<uint32_t>(token), static_cast<uint32_t>(token >> 32));
+}
+
+static void finishResource(void *, void *context, const native_sdk_resource_reply_t *reply) {
+    std::unique_ptr<PendingResource> task(static_cast<PendingResource *>(context));
+    ComPtr<ICoreWebView2WebResourceRequest> request;
+    if (SUCCEEDED(task->args->get_Request(&request)) && request) {
+        // Complete even a retired deferral with an empty local response:
+        // never let the reserved URL fall through to the network.
+        auto response = reply && reply->path
+            ? fileWebResourceResponse(task->environment.Get(), widen(reply->path), {}, task->asked, reply)
+            : resourceStatus(task->environment.Get(), reply ? reply->status : 404, reply);
+        if (response) task->args->put_Response(response.Get());
     }
-    ComPtr<ICoreWebView2WebResourceResponse> response;
-    if (!environment || !stream) return response;
-    environment->CreateWebResourceResponse(stream.Get(), range.status, widen(native_sdk_asset_range_reason(range)).c_str(), headers.c_str(), &response);
-    return response;
+    task->deferral->Complete();
+}
+
+static void beginResource(Host *host, ChildWebView &view, const char *path, ICoreWebView2Environment *environment,
+        ICoreWebView2WebResourceRequestedEventArgs *args, ICoreWebView2WebResourceRequest *request) {
+    auto task = std::make_unique<PendingResource>();
+    if (FAILED(args->GetDeferral(&task->deferral)) || !task->deferral) {
+        auto response = resourceStatus(environment, 500, nullptr);
+        if (response) args->put_Response(response.Get());
+        return;
+    }
+    task->environment = environment;
+    task->args = args;
+    task->asked = assetRequest(request);
+    LPWSTR method = nullptr;
+    request->get_Method(&method);
+    const std::string verb = method ? narrow(method) : "";
+    CoTaskMemFree(method);
+
+    ComPtr<ICoreWebView2HttpRequestHeaders> headers;
+    ComPtr<ICoreWebView2HttpHeadersCollectionIterator> iter;
+    std::vector<std::pair<std::string, std::string>> fields;
+    BOOL more = FALSE;
+    if (SUCCEEDED(request->get_Headers(&headers)) && headers && SUCCEEDED(headers->GetIterator(&iter)) && iter)
+        iter->get_HasCurrentHeader(&more);
+    while (more) {
+        LPWSTR name = nullptr, value = nullptr;
+        if (SUCCEEDED(iter->GetCurrentHeader(&name, &value)) && name && value)
+            fields.emplace_back(narrow(name), narrow(value));
+        CoTaskMemFree(name);
+        CoTaskMemFree(value);
+        if (FAILED(iter->MoveNext(&more))) break;
+    }
+    std::vector<native_sdk_resource_header_t> pairs;
+    for (const auto &field : fields) pairs.push_back({field.first.c_str(), field.second.c_str()});
+    native_sdk_resource_request_t raw = {view.window_id, view.label.c_str(), verb.c_str(), path, pairs.data(), pairs.size()};
+    host->resources->begin(host->resources, &view, task.release(), &raw, postResource, finishResource);
 }
 
 /* Navigate to the view's declared content. Returns WebView2's result, or
@@ -7488,6 +7584,7 @@ static void cleanupPendingChildWebView(Host *host, const std::string &key) {
     auto found = host->webviews.find(key);
     if (found == host->webviews.end()) return;
     const uint64_t window_id = found->second.window_id;
+    cancelViewResources(host, found->second);
     if (found->second.controller) found->second.controller->Close();
     if (found->second.hwnd) DestroyWindow(found->second.hwnd);
     host->webviews.erase(found);
@@ -7513,6 +7610,7 @@ static void failChildWebViewLaunch(Host *host, const std::string &key, HRESULT r
     auto found = host->webviews.find(key);
     if (found == host->webviews.end()) return;
     ChildWebView &webview = found->second;
+    cancelViewResources(host, webview);
     if (webview.controller) webview.controller->Close();
     webview.controller.Reset();
     webview.webview.Reset();
@@ -7889,7 +7987,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                         found->second.webview->AddWebResourceRequestedFilter(L"https://native-sdk-app.localhost/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
                         EventRegistrationToken asset_token = {};
                         found->second.webview->add_WebResourceRequested(Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-                            [host, key, environment_ref, lifetime](ICoreWebView2 *, ICoreWebView2WebResourceRequestedEventArgs *args) -> HRESULT {
+                            [host, key, environment_ref, lifetime, generation](ICoreWebView2 *, ICoreWebView2WebResourceRequestedEventArgs *args) -> HRESULT {
                                 auto token = lifetime.lock();
                                 if (!token) return S_OK;
                                 if (!token->alive || !args) return S_OK;
@@ -7903,6 +8001,11 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 std::wstring uri_wide(uri_bytes);
                                 CoTaskMemFree(uri_bytes);
                                 std::string uri = narrow(uri_wide);
+                                if (const char *path = native_sdk_resource_path(host->resources, uri.c_str(), kAssetVirtualOrigin)) {
+                                    if (found->second.engine_generation == generation)
+                                        beginResource(host, found->second, path, environment_ref.Get(), args, request.Get());
+                                    return S_OK;
+                                }
                                 if (!isInternalAssetUrl(found->second, uri)) return S_OK;
                                 ComPtr<ICoreWebView2WebResourceResponse> response = assetWebResourceResponse(environment_ref.Get(), found->second, uri, request.Get());
                                 if (response) args->put_Response(response.Get());
@@ -7911,7 +8014,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
 
                         EventRegistrationToken token = {};
                         found->second.webview->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
-                            [host, key, lifetime](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *args) -> HRESULT {
+                            [host, key, lifetime, generation](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *args) -> HRESULT {
                                 auto token = lifetime.lock();
                                 if (!token) return S_OK;
                                 if (!token->alive) return S_OK;
@@ -7922,8 +8025,12 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 if (uri_bytes) CoTaskMemFree(uri_bytes);
                                 std::string uri = narrow(uri_wide);
                                 auto found = host->webviews.find(key);
-                                if (found != host->webviews.end() && isInternalAssetUrl(found->second, uri)) return S_OK;
-                                if (uri.empty() || uri.rfind("about:", 0) == 0 || policyListMatches(host->allowed_origins, uri)) return S_OK;
+                                if ((found != host->webviews.end() && isInternalAssetUrl(found->second, uri)) ||
+                                    uri.empty() || uri.rfind("about:", 0) == 0 || policyListMatches(host->allowed_origins, uri)) {
+                                    if (found != host->webviews.end() && found->second.engine_generation == generation)
+                                        cancelViewResources(host, found->second);
+                                    return S_OK;
+                                }
                                 if (host->external_link_action == 1 && externalListMatches(host->allowed_external_urls, uri)) {
                                     DeferredWebViewEvent event;
                                     event.kind = DeferredWebViewEvent::Kind::OpenExternal;
@@ -7975,7 +8082,8 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
  * closes every control of the environment), or WebView2 closed it on its
  * own. The HWND and the declarations stay. Closing it first makes sure no
  * engine outlives the view's handle on it. */
-static void loseChildWebViewEngine(ChildWebView &webview) {
+static void loseChildWebViewEngine(Host *host, ChildWebView &webview) {
+    cancelViewResources(host, webview);
 #if NATIVE_SDK_HAS_WEBVIEW2
     if (webview.controller) webview.controller->Close();
     webview.controller.Reset();
@@ -8042,7 +8150,7 @@ static void loadOrRelaunchChildWebView(Host *host, const std::string &key) {
          * replacement starts now and joins that browser. */
         if (webViewExitQueued(host, key, webview.engine_generation)) return;
         endViewDownloads(host, webview.window_id, webview.label, kWebViewDownloadFailed);
-        loseChildWebViewEngine(webview);
+        loseChildWebViewEngine(host, webview);
         webview.browser_released = true;
         relaunchChildWebView(host, key);
     } else if (!webview.creating) {
@@ -8282,6 +8390,10 @@ static LRESULT CALLBACK loopWindowProc(HWND hwnd, UINT message, WPARAM wparam, L
     }
     Host *host = hostFromWindow(hwnd);
     switch (message) {
+        case kResourceReplyMessage:
+            if (host && host->resources)
+                host->resources->deliver(static_cast<uint32_t>(wparam) | (static_cast<uint64_t>(static_cast<uint32_t>(lparam)) << 32));
+            return 0;
         case kWakeMessage:
             if (host && host->callback) {
                 WindowsEvent wake = {};
@@ -9935,8 +10047,16 @@ void native_sdk_windows_set_webview_policies(Host *host, int downloads, int came
     }
 }
 
+void native_sdk_set_web_resource(void *context, const native_sdk_resource_router_t *router) {
+    auto *host = static_cast<Host *>(context);
+    const auto *old = host->resources;
+    host->resources = router;
+    if (old) old->cancel(old, nullptr, nullptr);
+}
+
 void native_sdk_windows_destroy(Host *host) {
     if (!host) return;
+    native_sdk_set_web_resource(host, nullptr);
     audioCaptureStopAll(host);
     /* Retire the loop window first: a wake or frame request from here on
      * finds no target and reports that, instead of posting into a queue
@@ -11975,6 +12095,7 @@ int native_sdk_windows_close_webview(Host *host, uint64_t window_id, const char 
     if (found == host->webviews.end()) return 0;
     endViewDownloads(host, window_id, label_string, kWebViewDownloadCancelled);
 #if NATIVE_SDK_HAS_WEBVIEW2
+    cancelViewResources(host, found->second);
     if (found->second.controller) found->second.controller->Close();
 #endif
     if (found->second.hwnd) DestroyWindow(found->second.hwnd);
