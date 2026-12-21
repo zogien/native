@@ -1,4 +1,5 @@
 #include "asset_range.h"
+#include "web_resource.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -28,6 +29,17 @@ static int expect(const char *header, uint64_t size, int status, uint64_t start,
 }
 
 int main(void) {
+    const native_sdk_resource_router_t route = {.prefix = "/host/", .length = 6};
+    const char *origin = "zero://app";
+    const char *path = native_sdk_resource_path(&route, "zero://app/host/a%20b?q", origin);
+    CHECK(path && strcmp(path, "/host/a%20b?q") == 0);
+    CHECK(native_sdk_resource_path(NULL, "zero://app/host/file", origin) == NULL);
+    CHECK(native_sdk_resource_path(&route, "zero://app/hosted/file", origin) == NULL);
+    CHECK(native_sdk_resource_path(&route, "zero://app/other?/host/", origin) == NULL);
+    CHECK(native_sdk_resource_path(&route, "zero://app.example/host/file", origin) == NULL);
+    CHECK(native_sdk_resource_path(&route, "zero://app:8000/host/file", origin) == NULL);
+    CHECK(native_sdk_resource_path(&route, "zero://app/host/", origin) != NULL);
+
     /* No Range: the whole file. */
     CHECK(expect(NULL, 1000, 200, 0, 1000, ""));
     CHECK(expect("", 1000, 200, 0, 1000, ""));

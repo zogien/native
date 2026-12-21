@@ -447,6 +447,7 @@ pub fn build(b: *std.Build) void {
     const asset_range_test_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc", "-cflags", "-std=c11", "-Wall", "-Wextra", "-Werror", "--" });
     asset_range_test_run.addFileArg(b.path("src/platform/asset_range_test.c"));
     asset_range_test_run.addFileInput(b.path("src/platform/asset_range.h"));
+    asset_range_test_run.addFileInput(b.path("src/platform/web_resource.h"));
     asset_range_test_run.expectExitCode(0);
     const asset_range_test_step = b.step("test-asset-range", "Run WebView asset Range and content type tests");
     asset_range_test_step.dependOn(&asset_range_test_run.step);
@@ -1221,6 +1222,7 @@ pub fn build(b: *std.Build) void {
             probe_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
             probe_run.addFileInput(b.path("src/platform/external_url_policy.h"));
             probe_run.addFileInput(b.path("src/platform/asset_range.h"));
+            probe_run.addFileInput(b.path("src/platform/web_resource.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_path.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_urls.h"));
             probe_run.addFileInput(b.path("src/platform/macos/user_notifications.h"));
@@ -3345,6 +3347,44 @@ pub fn build(b: *std.Build) void {
     addTestStep(b, "test-tooling", "Run Native SDK tooling tests", tooling_tests);
     addTestStep(b, "test-eject-components", "Run ejected-component widget-identity tests", eject_components_tests);
 
+    // Exercise the public runner against a real system WebView, including
+    // a second view on an ephemeral HTTP origin. Needs a desktop session.
+    switch (target.result.os.tag) {
+        .macos, .linux, .windows => |os| {
+            const app_build = @import("build/app.zig");
+            const sdk = b.allocator.create(std.Build.Dependency) catch @panic("OOM");
+            sdk.* = .{ .builder = b };
+            const opts = b.addOptions();
+            opts.addOption([]const u8, "platform", @tagName(os));
+            opts.addOption([]const u8, "trace", "off");
+            opts.addOption([]const u8, "web_engine", "system");
+            opts.addOption(bool, "debug_overlay", false);
+            opts.addOption(bool, "automation", false);
+            const runner = module(b, target, optimize, "src/app_runner/root.zig");
+            runner.addImport("native_sdk", desktop_mod);
+            runner.addImport("build_options", opts.createModule());
+            runner.addImport("app_manifest_zon", b.createModule(.{ .root_source_file = b.path("examples/webview/app.zon") }));
+            runner.addImport("relational_migrations", app_runner_migrations_mod);
+            const probe = module(b, target, optimize, "tests/web-resource/main.zig");
+            probe.addImport("runner", runner);
+            probe.addImport("native_sdk", desktop_mod);
+            const exe = b.addExecutable(.{ .name = "web-resource-probe", .root_module = probe, .use_llvm = app_build.useLlvmWorkaround(target) });
+            if (os == .windows) {
+                // The test uses the loader on PATH, without adding it to the SDK install.
+                linkWindowsHostHarness(b, exe, "src/platform/windows/webview2_host.cpp", target);
+            } else {
+                app_build.linkPlatform(b, sdk, target, probe, exe, if (os == .macos) .macos else .linux, .system, true, "", false);
+            }
+            const run = b.addSystemCommand(&.{if (os == .windows) "python" else "python3"});
+            if (os == .windows) run.addPathDir(b.pathFromRoot(app_build.webView2LoaderDir(target)));
+            run.addFileArg(b.path("tests/web-resource/probe.py"));
+            run.addArtifactArg(exe);
+            run.has_side_effects = true;
+            b.step("test-web-resource", "Check host file replies from bundled and HTTP pages in system WebViews").dependOn(&run.step);
+        },
+        else => {},
+    }
+
     const run_hello = b.addSystemCommand(&.{ "zig", "build", "run", b.fmt("-Dplatform={s}", .{platform_arg}), b.fmt("-Dtrace={s}", .{@tagName(trace_option)}) });
     run_hello.setCwd(b.path("examples/hello"));
     const run_hello_step = b.step("run-hello", "Run the native-sdk hello WebView example");
@@ -5165,15 +5205,20 @@ fn windowsLauncher(b: *std.Build, arch: std.Target.Cpu.Arch) *std.Build.Step.Com
 /// all compiled with the flags apps compile the host with
 /// (windowsHostCxxFlags in build/app.zig).
 fn windowsHostHarness(b: *std.Build, name: []const u8, source: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
-    const app_build = @import("build/app.zig");
     const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    const harness = b.addExecutable(.{ .name = name, .root_module = mod });
+    linkWindowsHostHarness(b, harness, source, target);
+    return harness;
+}
+
+fn linkWindowsHostHarness(b: *std.Build, harness: *std.Build.Step.Compile, source: []const u8, target: std.Build.ResolvedTarget) void {
+    const app_build = @import("build/app.zig");
+    const mod = harness.root_module;
     app_build.addWebView2HostIncludes(b, mod, b.path("third_party/webview2/include"), target);
     mod.addCSourceFile(.{ .file = b.path(source), .flags = app_build.windowsHostCxxFlags(b, target, &.{}) });
     mod.addCSourceFile(.{ .file = b.path("src/platform/windows/gpu_surface_renderer.cpp"), .flags = app_build.windowsHostCxxFlags(b, target, &.{}) });
     app_build.linkWindowsHostLibraries(mod, target);
-    const harness = b.addExecutable(.{ .name = name, .root_module = mod });
     harness.win32_manifest = b.path("assets/native-sdk.manifest");
-    return harness;
 }
 
 /// Runs a host harness with the vendored WebView2Loader.dll on PATH; the
