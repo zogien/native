@@ -1,6 +1,7 @@
 const std = @import("std");
 const geometry = @import("geometry");
 const platform_mod = @import("../root.zig");
+const NativeCredentialStatus = @import("../credential_status.zig").NativeStatus;
 const policy_values = @import("../policy_values.zig");
 const security = @import("../../security/root.zig");
 
@@ -193,9 +194,9 @@ extern fn native_sdk_gtk_show_notification(host: *GtkHost, title: [*]const u8, t
 extern fn native_sdk_gtk_add_recent_document(host: *GtkHost, path: [*]const u8, path_len: usize) c_int;
 extern fn native_sdk_gtk_clear_recent_documents(host: *GtkHost) c_int;
 extern fn native_sdk_gtk_credentials_available(host: *GtkHost) c_int;
-extern fn native_sdk_gtk_set_credential(host: *GtkHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, secret: [*]const u8, secret_len: usize) c_int;
-extern fn native_sdk_gtk_get_credential(host: *GtkHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, buffer: [*]u8, buffer_len: usize) usize;
-extern fn native_sdk_gtk_delete_credential(host: *GtkHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize) c_int;
+extern fn native_sdk_gtk_set_credential(host: *GtkHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, secret: [*]const u8, secret_len: usize, out_status: *NativeCredentialStatus) c_int;
+extern fn native_sdk_gtk_get_credential(host: *GtkHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, buffer: [*]u8, buffer_len: usize, out_status: *NativeCredentialStatus) usize;
+extern fn native_sdk_gtk_delete_credential(host: *GtkHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, out_status: *NativeCredentialStatus) c_int;
 extern fn native_sdk_gtk_format_local_time(host: *GtkHost, timestamp_ms: i64, style: c_int, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_gtk_audio_available(host: *GtkHost) c_int;
 extern fn native_sdk_gtk_audio_spectrum_available(host: *GtkHost) c_int;
@@ -1662,6 +1663,8 @@ fn clearRecentDocuments(context: ?*anyopaque) anyerror!void {
 fn setCredential(context: ?*anyopaque, credential: platform_mod.Credential) anyerror!void {
     const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
     if (native_sdk_gtk_credentials_available(self.host) == 0) return error.CredentialStoreLocked;
+    var status: NativeCredentialStatus = .{};
+    errdefer |err| status.record(.linux, err);
     const result = native_sdk_gtk_set_credential(
         self.host,
         credential.service.ptr,
@@ -1670,6 +1673,7 @@ fn setCredential(context: ?*anyopaque, credential: platform_mod.Credential) anye
         credential.account.len,
         credential.secret.ptr,
         credential.secret.len,
+        &status,
     );
     if (result == -2) return error.CredentialStoreLocked;
     if (result <= 0) return error.CredentialStoreFailed;
@@ -1678,6 +1682,8 @@ fn setCredential(context: ?*anyopaque, credential: platform_mod.Credential) anye
 fn getCredential(context: ?*anyopaque, key: platform_mod.CredentialKey, buffer: []u8) anyerror![]const u8 {
     const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
     if (native_sdk_gtk_credentials_available(self.host) == 0) return error.CredentialStoreLocked;
+    var status: NativeCredentialStatus = .{};
+    errdefer |err| status.record(.linux, err);
     const len = native_sdk_gtk_get_credential(
         self.host,
         key.service.ptr,
@@ -1686,6 +1692,7 @@ fn getCredential(context: ?*anyopaque, key: platform_mod.CredentialKey, buffer: 
         key.account.len,
         buffer.ptr,
         buffer.len,
+        &status,
     );
     if (len == std.math.maxInt(usize)) return error.CredentialNotFound;
     if (len == std.math.maxInt(usize) - 2) return error.CredentialStoreLocked;
@@ -1697,12 +1704,15 @@ fn getCredential(context: ?*anyopaque, key: platform_mod.CredentialKey, buffer: 
 fn deleteCredential(context: ?*anyopaque, key: platform_mod.CredentialKey) anyerror!void {
     const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
     if (native_sdk_gtk_credentials_available(self.host) == 0) return error.CredentialStoreLocked;
+    var status: NativeCredentialStatus = .{};
+    errdefer |err| status.record(.linux, err);
     const result = native_sdk_gtk_delete_credential(
         self.host,
         key.service.ptr,
         key.service.len,
         key.account.ptr,
         key.account.len,
+        &status,
     );
     if (result == -2) return error.CredentialStoreLocked;
     if (result < 0) return error.CredentialStoreFailed;

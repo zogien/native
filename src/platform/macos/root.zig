@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const geometry = @import("geometry");
 const app_dirs = @import("app_dirs");
 const platform_mod = @import("../root.zig");
+const NativeCredentialStatus = @import("../credential_status.zig").NativeStatus;
 const policy_values = @import("../policy_values.zig");
 const security = @import("../../security/root.zig");
 const canvas = @import("canvas");
@@ -316,9 +317,9 @@ extern fn native_sdk_appkit_default_app(host: *AppKitHost, scheme: [*]const u8, 
 extern fn native_sdk_appkit_web_engine_version(host: *AppKitHost, buffer: [*]u8, buffer_len: usize, out_len: *usize) c_int;
 extern fn native_sdk_appkit_add_recent_document(host: *AppKitHost, path: [*]const u8, path_len: usize) c_int;
 extern fn native_sdk_appkit_clear_recent_documents(host: *AppKitHost) c_int;
-extern fn native_sdk_appkit_set_credential(host: *AppKitHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, secret: [*]const u8, secret_len: usize) c_int;
-extern fn native_sdk_appkit_get_credential(host: *AppKitHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, buffer: [*]u8, buffer_len: usize) usize;
-extern fn native_sdk_appkit_delete_credential(host: *AppKitHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize) c_int;
+extern fn native_sdk_appkit_set_credential(host: *AppKitHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, secret: [*]const u8, secret_len: usize, out_status: *NativeCredentialStatus) c_int;
+extern fn native_sdk_appkit_get_credential(host: *AppKitHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, buffer: [*]u8, buffer_len: usize, out_status: *NativeCredentialStatus) usize;
+extern fn native_sdk_appkit_delete_credential(host: *AppKitHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, out_status: *NativeCredentialStatus) c_int;
 extern fn native_sdk_appkit_format_local_time(host: *AppKitHost, timestamp_ms: i64, style: c_int, buffer: [*]u8, buffer_len: usize) usize;
 
 const AppKitScrollOccluder = extern struct {
@@ -2554,6 +2555,8 @@ fn showNotification(context: ?*anyopaque, options: platform_mod.NotificationOpti
 
 fn setCredential(context: ?*anyopaque, credential: platform_mod.Credential) anyerror!void {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    var status: NativeCredentialStatus = .{};
+    errdefer |err| status.record(.macos, err);
     const result = native_sdk_appkit_set_credential(
         self.host,
         credential.service.ptr,
@@ -2562,6 +2565,7 @@ fn setCredential(context: ?*anyopaque, credential: platform_mod.Credential) anye
         credential.account.len,
         credential.secret.ptr,
         credential.secret.len,
+        &status,
     );
     if (result == -2) return error.CredentialStoreLocked;
     if (result == -3) return error.AccessDenied;
@@ -2570,6 +2574,8 @@ fn setCredential(context: ?*anyopaque, credential: platform_mod.Credential) anye
 
 fn getCredential(context: ?*anyopaque, key: platform_mod.CredentialKey, buffer: []u8) anyerror![]const u8 {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    var status: NativeCredentialStatus = .{};
+    errdefer |err| status.record(.macos, err);
     const len = native_sdk_appkit_get_credential(
         self.host,
         key.service.ptr,
@@ -2578,6 +2584,7 @@ fn getCredential(context: ?*anyopaque, key: platform_mod.CredentialKey, buffer: 
         key.account.len,
         buffer.ptr,
         buffer.len,
+        &status,
     );
     if (len == std.math.maxInt(usize)) return error.CredentialNotFound;
     if (len == std.math.maxInt(usize) - 2) return error.CredentialStoreLocked;
@@ -2589,12 +2596,15 @@ fn getCredential(context: ?*anyopaque, key: platform_mod.CredentialKey, buffer: 
 
 fn deleteCredential(context: ?*anyopaque, key: platform_mod.CredentialKey) anyerror!void {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    var status: NativeCredentialStatus = .{};
+    errdefer |err| status.record(.macos, err);
     const result = native_sdk_appkit_delete_credential(
         self.host,
         key.service.ptr,
         key.service.len,
         key.account.ptr,
         key.account.len,
+        &status,
     );
     if (result == -2) return error.CredentialStoreLocked;
     if (result == -3) return error.AccessDenied;

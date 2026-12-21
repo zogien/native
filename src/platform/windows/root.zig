@@ -2,6 +2,7 @@ const std = @import("std");
 const geometry = @import("geometry");
 const app_dirs = @import("app_dirs");
 const platform_mod = @import("../root.zig");
+const NativeCredentialStatus = @import("../credential_status.zig").NativeStatus;
 const policy_values = @import("../policy_values.zig");
 const security = @import("../../security/root.zig");
 const global_shortcuts = @import("global_shortcuts.zig");
@@ -241,9 +242,9 @@ extern fn native_sdk_windows_update_tray_menu(host: *WindowsHost, item_ids: [*]c
 extern fn native_sdk_windows_remove_tray(host: *WindowsHost) void;
 extern fn native_sdk_windows_add_recent_document(host: *WindowsHost, path: [*]const u8, path_len: usize) c_int;
 extern fn native_sdk_windows_clear_recent_documents(host: *WindowsHost) c_int;
-extern fn native_sdk_windows_set_credential(host: *WindowsHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, secret: [*]const u8, secret_len: usize) c_int;
-extern fn native_sdk_windows_get_credential(host: *WindowsHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, buffer: [*]u8, buffer_len: usize) usize;
-extern fn native_sdk_windows_delete_credential(host: *WindowsHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize) c_int;
+extern fn native_sdk_windows_set_credential(host: *WindowsHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, secret: [*]const u8, secret_len: usize, out_status: *NativeCredentialStatus) c_int;
+extern fn native_sdk_windows_get_credential(host: *WindowsHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, buffer: [*]u8, buffer_len: usize, out_status: *NativeCredentialStatus) usize;
+extern fn native_sdk_windows_delete_credential(host: *WindowsHost, service: [*]const u8, service_len: usize, account: [*]const u8, account_len: usize, out_status: *NativeCredentialStatus) c_int;
 extern fn native_sdk_windows_format_local_time(host: *WindowsHost, timestamp_ms: i64, style: c_int, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_windows_clipboard_read_data(host: *WindowsHost, mime_type: [*]const u8, mime_type_len: usize, buffer: [*]u8, buffer_len: usize) usize;
 extern fn native_sdk_windows_clipboard_write_data(host: *WindowsHost, mime_type: [*]const u8, mime_type_len: usize, bytes: [*]const u8, bytes_len: usize) c_int;
@@ -2030,6 +2031,8 @@ fn clearRecentDocuments(context: ?*anyopaque) anyerror!void {
 
 fn setCredential(context: ?*anyopaque, credential: platform_mod.Credential) anyerror!void {
     const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
+    var status: NativeCredentialStatus = .{};
+    errdefer |err| status.record(.windows, err);
     const result = native_sdk_windows_set_credential(
         self.host,
         credential.service.ptr,
@@ -2038,6 +2041,7 @@ fn setCredential(context: ?*anyopaque, credential: platform_mod.Credential) anye
         credential.account.len,
         credential.secret.ptr,
         credential.secret.len,
+        &status,
     );
     if (result == -3) return error.AccessDenied;
     if (result == -4) return error.CredentialFieldTooLarge;
@@ -2046,6 +2050,8 @@ fn setCredential(context: ?*anyopaque, credential: platform_mod.Credential) anye
 
 fn getCredential(context: ?*anyopaque, key: platform_mod.CredentialKey, buffer: []u8) anyerror![]const u8 {
     const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
+    var status: NativeCredentialStatus = .{};
+    errdefer |err| status.record(.windows, err);
     const len = native_sdk_windows_get_credential(
         self.host,
         key.service.ptr,
@@ -2054,6 +2060,7 @@ fn getCredential(context: ?*anyopaque, key: platform_mod.CredentialKey, buffer: 
         key.account.len,
         buffer.ptr,
         buffer.len,
+        &status,
     );
     if (len == std.math.maxInt(usize)) return error.CredentialNotFound;
     if (len == std.math.maxInt(usize) - 3) return error.AccessDenied;
@@ -2064,12 +2071,15 @@ fn getCredential(context: ?*anyopaque, key: platform_mod.CredentialKey, buffer: 
 
 fn deleteCredential(context: ?*anyopaque, key: platform_mod.CredentialKey) anyerror!void {
     const self: *WindowsPlatform = @ptrCast(@alignCast(context.?));
+    var status: NativeCredentialStatus = .{};
+    errdefer |err| status.record(.windows, err);
     const result = native_sdk_windows_delete_credential(
         self.host,
         key.service.ptr,
         key.service.len,
         key.account.ptr,
         key.account.len,
+        &status,
     );
     if (result == -3) return error.AccessDenied;
     if (result < 0) return error.CredentialStoreFailed;

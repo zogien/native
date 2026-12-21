@@ -7456,8 +7456,11 @@ static const char native_sdk_credential_bytes_prefix[] = "native-sdk:bytes:v1:";
  * dedicated return value. Keep that condition distinct at the C seam so the
  * core effect can deliver its closed `locked` outcome instead of flattening
  * it into `io_failed`. */
-static int native_sdk_secret_error_locked(const GError *error) {
-    if (!error || !error->message) return 0;
+static int native_sdk_secret_error_locked(const GError *error, native_sdk_credential_status_t *out_status) {
+    if (!error) return 0;
+    out_status->domain = g_quark_to_string(error->domain);
+    out_status->code = error->code;
+    if (!error->message) return 0;
     char *lower = g_ascii_strdown(error->message, -1);
     if (!lower) return 0;
     int locked = strstr(lower, "locked") != NULL;
@@ -7470,7 +7473,7 @@ int native_sdk_gtk_credentials_available(native_sdk_gtk_host_t *host) {
     return native_sdk_load_secret_api() ? 1 : 0;
 }
 
-int native_sdk_gtk_set_credential(native_sdk_gtk_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len) {
+int native_sdk_gtk_set_credential(native_sdk_gtk_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, const char *secret, size_t secret_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     native_sdk_secret_api_t *api = native_sdk_load_secret_api();
     if (!api || !service || service_len == 0 || !account || account_len == 0 || (!secret && secret_len > 0)) return 0;
@@ -7498,7 +7501,7 @@ int native_sdk_gtk_set_credential(native_sdk_gtk_host_t *host, const char *servi
 
     GError *error = NULL;
     gboolean ok = api->store_sync(&native_sdk_credential_schema, "default", label, secret_copy, NULL, &error, "service", service_copy, "account", account_copy, NULL);
-    int locked = native_sdk_secret_error_locked(error);
+    int locked = native_sdk_secret_error_locked(error, out_status);
     if (error) g_error_free(error);
 
     g_free(label);
@@ -7509,7 +7512,7 @@ int native_sdk_gtk_set_credential(native_sdk_gtk_host_t *host, const char *servi
     return locked ? -2 : (ok ? 1 : 0);
 }
 
-size_t native_sdk_gtk_get_credential(native_sdk_gtk_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, char *buffer, size_t buffer_len) {
+size_t native_sdk_gtk_get_credential(native_sdk_gtk_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, char *buffer, size_t buffer_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     native_sdk_secret_api_t *api = native_sdk_load_secret_api();
     if (!api || !service || service_len == 0 || !account || account_len == 0 || (!buffer && buffer_len > 0)) return SIZE_MAX - 1;
@@ -7527,7 +7530,7 @@ size_t native_sdk_gtk_get_credential(native_sdk_gtk_host_t *host, const char *se
     free(service_copy);
     free(account_copy);
     if (error) {
-        int locked = native_sdk_secret_error_locked(error);
+        int locked = native_sdk_secret_error_locked(error, out_status);
         g_error_free(error);
         return locked ? SIZE_MAX - 2 : SIZE_MAX - 1;
     }
@@ -7552,7 +7555,7 @@ size_t native_sdk_gtk_get_credential(native_sdk_gtk_host_t *host, const char *se
     return password_len;
 }
 
-int native_sdk_gtk_delete_credential(native_sdk_gtk_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len) {
+int native_sdk_gtk_delete_credential(native_sdk_gtk_host_t *host, const char *service, size_t service_len, const char *account, size_t account_len, native_sdk_credential_status_t *out_status) {
     (void)host;
     native_sdk_secret_api_t *api = native_sdk_load_secret_api();
     if (!api || !service || service_len == 0 || !account || account_len == 0) return 0;
@@ -7570,7 +7573,7 @@ int native_sdk_gtk_delete_credential(native_sdk_gtk_host_t *host, const char *se
     free(service_copy);
     free(account_copy);
     if (error) {
-        int locked = native_sdk_secret_error_locked(error);
+        int locked = native_sdk_secret_error_locked(error, out_status);
         g_error_free(error);
         return locked ? -2 : -1;
     }
