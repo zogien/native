@@ -971,6 +971,8 @@ struct PendingContextMenu {
     std::vector<Item> items;
 };
 
+struct PopupMenu;
+
 /* A keydown resolved against the app's key bindings, owned so the event
  * can be emitted after the callback that saw the key has returned. The
  * match itself happens while the key is current: the modifier state is
@@ -1255,6 +1257,9 @@ struct Host {
     AudioSpectrumState spectrum;
     AudioCaptureState captures[2];
     PendingContextMenu context_menu;
+    /* The popup menu now open (trackPopupMenu), whose rows the window
+     * procedures measure and draw. */
+    const PopupMenu *popup_menu = nullptr;
     std::shared_ptr<HostLifetime> lifetime = std::make_shared<HostLifetime>();
     /* The message loop's own target: a message-only window created with
      * the host on the loop thread and destroyed with it, so nothing
@@ -2322,6 +2327,283 @@ static void deliverToastActivation(Host *host, const native_sdk_toast::Activatio
     host->callback(host->callback_context, &event);
 }
 
+/* ------------------------------------------------------------------------
+ * Popup menus: the tray menu and the app's context menus.
+ *
+ * TrackPopupMenu still owns the menu (its window, keyboard, dismissal and
+ * accessibility); the SDK only draws the rows, because the stock ones stay
+ * light under a dark theme and look dated. Each row is an ordinary string
+ * row that is then switched to MFT_OWNERDRAW: it keeps its string, and with
+ * it first-letter selection and the name screen readers announce (measured
+ * on Windows 10 against stock rows, through MSAA and UI Automation), so it
+ * needs neither WM_MENUCHAR nor MSAAMENUINFO. Under high contrast the rows
+ * are left as the system draws them. */
+
+static UINT systemDpi();
+static UINT dpiForMonitor(HMONITOR monitor);
+static bool windowsAppsUseDarkTheme();
+static bool highContrastEnabled();
+
+struct PopupMenuRow {
+    UINT command_id = 0;
+    /* As AppendMenuW takes it: a literal `&` doubled, a tab before the
+     * shortcut. */
+    std::wstring text;
+    bool enabled = true;
+    bool separator = false;
+    /* What WM_MEASUREITEM answers. */
+    SIZE size = {};
+};
+
+/* What a menu's look depends on, read each time one opens. */
+struct PopupMenuLook {
+    UINT dpi = 96;
+    bool dark = false;
+    bool high_contrast = false;
+};
+
+/* Neutral grey levels. */
+struct PopupMenuColors {
+    BYTE background;
+    BYTE hover;
+    BYTE separator;
+    BYTE text;
+    BYTE disabled;
+    BYTE shortcut;
+};
+
+constexpr PopupMenuColors kPopupMenuLight = { 251, 238, 229, 28, 150, 120 };
+constexpr PopupMenuColors kPopupMenuDark = { 43, 58, 62, 240, 130, 160 };
+
+/* Sizes at 96 DPI. */
+constexpr int kPopupMenuRowHeight = 32;
+constexpr int kPopupMenuSeparatorHeight = 9;
+constexpr int kPopupMenuMinWidth = 190;
+constexpr int kPopupMenuTextInset = 17;
+constexpr int kPopupMenuTextPadding = 4;
+constexpr int kPopupMenuShortcutGap = 40;
+constexpr int kPopupMenuHoverInset = 4;
+constexpr int kPopupMenuHoverRadius = 5;
+
+/* An open menu and the GDI objects its rows are drawn with. The rows stay
+ * put once built: each menu item carries its row's address. */
+struct PopupMenu {
+    HMENU handle = nullptr;
+    /* Both null when the system draws the rows. */
+    HFONT font = nullptr;
+    HBRUSH background = nullptr;
+    PopupMenuLook look;
+    std::vector<PopupMenuRow> rows;
+
+    PopupMenu() = default;
+    ~PopupMenu() {
+        if (handle) DestroyMenu(handle);
+        if (font) DeleteObject(font);
+        if (background) DeleteObject(background);
+    }
+    PopupMenu(const PopupMenu &) = delete;
+    PopupMenu &operator=(const PopupMenu &) = delete;
+};
+
+/* The look for a menu opening at `point`. The DPI is that monitor's, which
+ * need not be the owner window's: the tray's is hidden and never moves. */
+static PopupMenuLook popupMenuLookAt(POINT point) {
+    PopupMenuLook look;
+    look.dpi = dpiForMonitor(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST));
+    look.dark = windowsAppsUseDarkTheme();
+    look.high_contrast = highContrastEnabled();
+    return look;
+}
+
+static const PopupMenuColors &popupMenuColors(const PopupMenuLook &look) {
+    return look.dark ? kPopupMenuDark : kPopupMenuLight;
+}
+
+static COLORREF greyLevel(BYTE level) {
+    return RGB(level, level, level);
+}
+
+/* The system menu font at `dpi`. SystemParametersInfoForDpi is Windows 10
+ * 1607+, resolved dynamically; without it the font comes at the system DPI
+ * and is scaled here. */
+static HFONT createPopupMenuFont(UINT dpi) {
+    using SystemParametersInfoForDpiFn = BOOL(WINAPI *)(UINT, UINT, PVOID, UINT, UINT);
+    static SystemParametersInfoForDpiFn info_for_dpi = reinterpret_cast<SystemParametersInfoForDpiFn>(
+        reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SystemParametersInfoForDpi")));
+    NONCLIENTMETRICSW metrics = {};
+    metrics.cbSize = sizeof(metrics);
+    if (!info_for_dpi || !info_for_dpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi)) {
+        if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)) return nullptr;
+        metrics.lfMenuFont.lfHeight = MulDiv(metrics.lfMenuFont.lfHeight, static_cast<int>(dpi), static_cast<int>(systemDpi()));
+    }
+    return CreateFontIndirectW(&metrics.lfMenuFont);
+}
+
+static std::wstring popupMenuRowLabel(const PopupMenuRow &row) {
+    return row.text.substr(0, row.text.find(L'\t'));
+}
+
+static std::wstring popupMenuRowShortcut(const PopupMenuRow &row) {
+    const size_t tab = row.text.find(L'\t');
+    return tab == std::wstring::npos ? std::wstring() : row.text.substr(tab + 1);
+}
+
+static void measurePopupMenuRows(PopupMenu &menu) {
+    const auto scaled = [&](int value) { return MulDiv(value, static_cast<int>(menu.look.dpi), 96); };
+    HDC dc = GetDC(nullptr);
+    HGDIOBJ previous_font = SelectObject(dc, menu.font);
+    const auto textSize = [&](const std::wstring &text) {
+        RECT rect = {};
+        DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rect, DT_SINGLELINE | DT_CALCRECT);
+        return SIZE{ rect.right, rect.bottom };
+    };
+    for (PopupMenuRow &row : menu.rows) {
+        if (row.separator) {
+            row.size = { scaled(kPopupMenuMinWidth), scaled(kPopupMenuSeparatorHeight) };
+            continue;
+        }
+        const SIZE label = textSize(popupMenuRowLabel(row));
+        const std::wstring shortcut = popupMenuRowShortcut(row);
+        LONG width = label.cx + 2 * scaled(kPopupMenuTextInset);
+        if (!shortcut.empty()) width += scaled(kPopupMenuShortcutGap) + textSize(shortcut).cx;
+        /* A menu font enlarged in the system's settings grows the row. */
+        row.size.cx = std::max<LONG>(width, scaled(kPopupMenuMinWidth));
+        row.size.cy = std::max<LONG>(label.cy + 2 * scaled(kPopupMenuTextPadding), scaled(kPopupMenuRowHeight));
+    }
+    SelectObject(dc, previous_font);
+    ReleaseDC(nullptr, dc);
+}
+
+static std::unique_ptr<PopupMenu> buildPopupMenu(std::vector<PopupMenuRow> rows, const PopupMenuLook &look) {
+    auto menu = std::make_unique<PopupMenu>();
+    menu->handle = CreatePopupMenu();
+    if (!menu->handle) return nullptr;
+    menu->look = look;
+    menu->rows = std::move(rows);
+    if (!look.high_contrast) {
+        menu->font = createPopupMenuFont(look.dpi);
+        menu->background = CreateSolidBrush(greyLevel(popupMenuColors(look).background));
+    }
+    const bool drawn = menu->font && menu->background;
+    if (drawn) {
+        measurePopupMenuRows(*menu);
+        MENUINFO info = {};
+        info.cbSize = sizeof(info);
+        info.fMask = MIM_BACKGROUND | MIM_STYLE;
+        info.dwStyle = MNS_NOCHECK;
+        info.hbrBack = menu->background;
+        SetMenuInfo(menu->handle, &info);
+    }
+    for (const PopupMenuRow &row : menu->rows) {
+        const BOOL appended = row.separator
+            ? AppendMenuW(menu->handle, MF_SEPARATOR, 0, nullptr)
+            : AppendMenuW(menu->handle, row.enabled ? MF_STRING : MF_STRING | MF_GRAYED, row.command_id, row.text.c_str());
+        if (!appended || !drawn) continue;
+        MENUITEMINFOW item = {};
+        item.cbSize = sizeof(item);
+        item.fMask = MIIM_FTYPE | MIIM_DATA;
+        item.fType = row.separator ? MFT_OWNERDRAW | MFT_SEPARATOR : MFT_OWNERDRAW;
+        item.dwItemData = reinterpret_cast<ULONG_PTR>(&row);
+        SetMenuItemInfoW(menu->handle, static_cast<UINT>(GetMenuItemCount(menu->handle) - 1), TRUE, &item);
+    }
+    return menu;
+}
+
+/* GDI draws rounded corners jagged, so blend each corner pixel by the
+ * share of it the rounded shape covers. */
+static void fillRoundedRect(HDC dc, const RECT &rect, int radius, BYTE fill, BYTE behind) {
+    SetDCBrushColor(dc, greyLevel(fill));
+    FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    for (int y = 0; y < radius; ++y) {
+        for (int x = 0; x < radius; ++x) {
+            const double distance = std::hypot(radius - x - 0.5, radius - y - 0.5);
+            const double covered = std::clamp(radius + 0.5 - distance, 0.0, 1.0);
+            if (covered >= 1.0) continue;
+            const COLORREF color = greyLevel(static_cast<BYTE>(std::lround(behind + (fill - behind) * covered)));
+            SetPixelV(dc, rect.left + x, rect.top + y, color);
+            SetPixelV(dc, rect.right - 1 - x, rect.top + y, color);
+            SetPixelV(dc, rect.left + x, rect.bottom - 1 - y, color);
+            SetPixelV(dc, rect.right - 1 - x, rect.bottom - 1 - y, color);
+        }
+    }
+}
+
+static void drawPopupMenuRow(const PopupMenu &menu, const PopupMenuRow &row, const DRAWITEMSTRUCT &draw) {
+    const PopupMenuColors &colors = popupMenuColors(menu.look);
+    const auto scaled = [&](int value) { return MulDiv(value, static_cast<int>(menu.look.dpi), 96); };
+    HDC dc = draw.hDC;
+    const int saved = SaveDC(dc);
+    const RECT &bounds = draw.rcItem;
+    FillRect(dc, &bounds, menu.background);
+    if (row.separator) {
+        RECT line = bounds;
+        InflateRect(&line, -scaled(kPopupMenuHoverInset), 0);
+        line.top += (bounds.bottom - bounds.top - scaled(1)) / 2;
+        line.bottom = line.top + scaled(1);
+        SetDCBrushColor(dc, greyLevel(colors.separator));
+        FillRect(dc, &line, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    } else {
+        if (row.enabled && (draw.itemState & ODS_SELECTED)) {
+            RECT hover = bounds;
+            InflateRect(&hover, -scaled(kPopupMenuHoverInset), -scaled(1));
+            fillRoundedRect(dc, hover, scaled(kPopupMenuHoverRadius), colors.hover, colors.background);
+        }
+        RECT text = bounds;
+        InflateRect(&text, -scaled(kPopupMenuTextInset), 0);
+        const std::wstring label = popupMenuRowLabel(row);
+        const std::wstring shortcut = popupMenuRowShortcut(row);
+        const UINT format = DT_SINGLELINE | DT_VCENTER | (draw.itemState & ODS_NOACCEL ? DT_HIDEPREFIX : 0);
+        SelectObject(dc, menu.font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, greyLevel(row.enabled ? colors.text : colors.disabled));
+        DrawTextW(dc, label.c_str(), static_cast<int>(label.size()), &text, format);
+        if (row.enabled) SetTextColor(dc, greyLevel(colors.shortcut));
+        DrawTextW(dc, shortcut.c_str(), static_cast<int>(shortcut.size()), &text, format | DT_RIGHT);
+    }
+    RestoreDC(dc, saved);
+}
+
+/* WM_MEASUREITEM and WM_DRAWITEM for the open menu's rows, from the window
+ * procedure of the window that owns it. False for anyone else's item. */
+static bool answerPopupMenuOwnerDraw(Host *host, UINT message, LPARAM lparam) {
+    if (!host || !host->popup_menu || !lparam) return false;
+    const PopupMenu &menu = *host->popup_menu;
+    const auto rowFor = [&](ULONG_PTR item_data) -> const PopupMenuRow * {
+        for (const PopupMenuRow &row : menu.rows) {
+            if (reinterpret_cast<ULONG_PTR>(&row) == item_data) return &row;
+        }
+        return nullptr;
+    };
+    if (message == WM_MEASUREITEM) {
+        auto *measure = reinterpret_cast<MEASUREITEMSTRUCT *>(lparam);
+        const PopupMenuRow *row = measure->CtlType == ODT_MENU ? rowFor(measure->itemData) : nullptr;
+        if (!row) return false;
+        measure->itemWidth = static_cast<UINT>(row->size.cx);
+        measure->itemHeight = static_cast<UINT>(row->size.cy);
+        return true;
+    }
+    if (message == WM_DRAWITEM) {
+        const auto *draw = reinterpret_cast<const DRAWITEMSTRUCT *>(lparam);
+        const PopupMenuRow *row = draw->CtlType == ODT_MENU ? rowFor(draw->itemData) : nullptr;
+        if (!row) return false;
+        drawPopupMenuRow(menu, *row, *draw);
+        return true;
+    }
+    return false;
+}
+
+/* Run the menu at `point` until the user picks or dismisses, free it, and
+ * return the picked command id or 0. The system allows one open menu per
+ * thread: a request while another is open returns 0 at once, so the outer
+ * menu is put back. */
+static UINT trackPopupMenu(Host *host, HWND owner, std::unique_ptr<PopupMenu> menu, POINT point) {
+    const PopupMenu *already_open = host->popup_menu;
+    host->popup_menu = menu.get();
+    const UINT command_id = TrackPopupMenu(menu->handle, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, point.x, point.y, 0, owner, nullptr);
+    host->popup_menu = already_open;
+    return command_id;
+}
+
 /* Open the tray menu from the tray window, at `anchor`: the icon's
  * position as the shell reports it, which also places a menu opened from
  * the keyboard at the icon rather than at the mouse. */
@@ -2334,21 +2616,15 @@ static void showTrayMenu(Host *host, HWND hwnd, POINT anchor) {
     // rebuild host->tray_items while this menu is open, so retain the exact
     // command-id -> stable item-id mapping represented by the visible rows.
     const std::vector<TrayItem> displayed_items = host->tray_items;
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
+    std::vector<PopupMenuRow> rows;
     for (const TrayItem &item : displayed_items) {
-        if (item.separator) {
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            continue;
-        }
-        UINT flags = MF_STRING;
-        if (!item.enabled) flags |= MF_GRAYED;
         std::string display_label = item.label;
         if (!item.detail.empty()) display_label += " — " + item.detail;
         display_label += shortcutSuffix(item.key, item.modifiers);
-        std::wstring label = widen(display_label);
-        AppendMenuW(menu, flags, item.command_id, label.c_str());
+        rows.push_back({ item.command_id, widen(display_label), item.enabled, item.separator });
     }
+    std::unique_ptr<PopupMenu> menu = buildPopupMenu(std::move(rows), popupMenuLookAt(anchor));
+    if (!menu) return;
     /* TrackPopupMenu needs its owner in the foreground. The owner is the
      * hidden tray window, so hand the foreground back afterwards to the
      * app window that had it (the activation above may just have shown
@@ -2356,8 +2632,7 @@ static void showTrayMenu(Host *host, HWND hwnd, POINT anchor) {
      * hidden window. */
     HWND previous = GetForegroundWindow();
     SetForegroundWindow(hwnd);
-    UINT command_id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, anchor.x, anchor.y, 0, hwnd, nullptr);
-    DestroyMenu(menu);
+    const UINT command_id = trackPopupMenu(host, hwnd, std::move(menu), anchor);
     if (previous && previous != hwnd && windowForHwnd(host, previous) && IsWindowVisible(previous)) SetForegroundWindow(previous);
     if (command_id != 0) emitTrayActionForCommandId(host, displayed_items, command_id);
     PostMessageW(hwnd, WM_NULL, 0, 0);
@@ -3117,18 +3392,6 @@ static void showAppContextMenu(Host *host, HWND hwnd) {
     if (!host || !host->context_menu.active) return;
     PendingContextMenu request = std::move(host->context_menu);
     host->context_menu = PendingContextMenu{};
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    for (const PendingContextMenu::Item &item : request.items) {
-        if (item.separator) {
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            continue;
-        }
-        UINT flags = MF_STRING;
-        if (!item.enabled) flags |= MF_GRAYED;
-        std::wstring label = widen(item.label);
-        AppendMenuW(menu, flags, item.id, label.c_str());
-    }
     /* The request's point is LOGICAL view-local (the exact coordinates
      * the gpu-surface input path reported the click in, which divides
      * physical client pixels by gpuSurfaceScale on the way out): invert
@@ -3143,9 +3406,14 @@ static void showAppContextMenu(Host *host, HWND hwnd) {
     const double scale = gpuSurfaceScale(target);
     POINT point = { (LONG)lround(request.x * scale), (LONG)lround(request.y * scale) };
     ClientToScreen(target, &point);
+    std::vector<PopupMenuRow> rows;
+    for (const PendingContextMenu::Item &item : request.items) {
+        rows.push_back({ item.id, widen(item.label), item.enabled, item.separator });
+    }
+    std::unique_ptr<PopupMenu> menu = buildPopupMenu(std::move(rows), popupMenuLookAt(point));
+    if (!menu) return;
     SetForegroundWindow(hwnd);
-    UINT command_id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, nullptr);
-    DestroyMenu(menu);
+    const UINT command_id = trackPopupMenu(host, hwnd, std::move(menu), point);
     WindowsEvent event = {};
     event.kind = kContextMenuAction;
     event.window_id = request.window_id;
@@ -3258,8 +3526,6 @@ static Window *chromelessWindowForHwnd(Host *host, HWND hwnd) {
     }
     return nullptr;
 }
-
-static UINT systemDpi();
 
 /* A monitor's effective DPI through shcore's GetDpiForMonitor (Windows
  * 8.1+), or 0 where shcore or the monitor is unavailable. */
@@ -8244,6 +8510,13 @@ static bool windowsAppsUseDarkTheme() {
     return dark;
 }
 
+static bool highContrastEnabled() {
+    HIGHCONTRASTW contrast = {};
+    contrast.cbSize = sizeof(contrast);
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
+
 /* Standard-chrome titlebars follow the OS app color scheme: the
  * immersive-dark attribute flips the DWM caption to its dark palette,
  * so an app rendering the dark theme (apps follow the OS scheme through
@@ -8271,12 +8544,7 @@ static void emitAppearanceIfChanged(Host *host, bool force) {
     BOOL animations = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
     const int reduce_motion = animations ? 0 : 1;
-    HIGHCONTRASTW contrast = {};
-    contrast.cbSize = sizeof(contrast);
-    int high_contrast = 0;
-    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0)) {
-        high_contrast = (contrast.dwFlags & HCF_HIGHCONTRASTON) != 0 ? 1 : 0;
-    }
+    const int high_contrast = highContrastEnabled() ? 1 : 0;
     if (!force && dark == host->appearance_color_scheme && reduce_motion == host->appearance_reduce_motion && high_contrast == host->appearance_high_contrast) return;
     host->appearance_color_scheme = dark;
     host->appearance_reduce_motion = reduce_motion;
@@ -8511,6 +8779,7 @@ static LRESULT CALLBACK trayWindowProc(HWND hwnd, UINT message, WPARAM wparam, L
      * top-level windows (a Restart Manager close goes to the app windows,
      * which end the session) must not take the icon's owner away. */
     if (message == WM_CLOSE) return 0;
+    if (answerPopupMenuOwnerDraw(host, message, lparam)) return TRUE;
     return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
@@ -8987,6 +9256,10 @@ static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wparam, LPARA
         case kShowContextMenuMessage:
             if (host) showAppContextMenu(host, hwnd);
             return 0;
+        case WM_MEASUREITEM:
+        case WM_DRAWITEM:
+            if (answerPopupMenuOwnerDraw(host, message, lparam)) return TRUE;
+            break;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             if (host && emitShortcutForHwnd(host, hwnd, wparam)) return 0;

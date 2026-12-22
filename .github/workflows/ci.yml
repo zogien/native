@@ -346,6 +346,8 @@ jobs:
       # The tray icon in the same host: owned by the host's own hidden
       # window rather than an app window, one action per click, and back
       # after Explorer's TaskbarCreated when the runner has a taskbar.
+      # Also the popup menu rows the host draws, into a bitmap: sizes per
+      # DPI, `&`, disabled rows, high contrast, and no leaked objects.
       - run: zig build test-windows-tray
       # Opening paths with other apps in the same host, with nothing
       # launched: default-app queries, missing paths, files no app is
