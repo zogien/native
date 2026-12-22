@@ -1102,11 +1102,12 @@ pub fn build(b: *std.Build) void {
         // top-level window rather than an app window, one action per
         // click, and, where the desktop has a notification area, added
         // again after an Explorer restart and kept through tooltip
-        // updates without reloading its PNG.
+        // updates without reloading its PNG. Also the popup menu rows the
+        // host draws, without opening a menu.
         const tray_test = windowsHostHarness(b, "windows-tray-test", "src/platform/windows/tray_test.cpp", loop_target, optimize);
         const tray_run = windowsHostHarnessRun(b, tray_test, loop_target);
         tray_run.addFileArg(b.path("assets/icon.png"));
-        b.step("test-windows-tray", "Verify the Windows host's tray icon owner, click events and Explorer restarts").dependOn(&tray_run.step);
+        b.step("test-windows-tray", "Verify the Windows host's tray icon owner, click events, Explorer restarts and drawn menu rows").dependOn(&tray_run.step);
         test_step.dependOn(&tray_run.step);
 
         // Opening paths with other apps against the same production host
