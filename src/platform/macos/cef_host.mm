@@ -1,3 +1,4 @@
+#import "cef_availability.h"
 #import "appkit_host.h"
 #import "cef_webview_policies.h"
 #import <AVFoundation/AVFoundation.h>
