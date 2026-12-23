@@ -111,6 +111,8 @@ const EventTag = enum(u8) {
     webview_process_gone = 30,
     app_reopened = 31,
     webview_download = 32,
+    webview_navigation = 33,
+    webview_new_window = 34,
 };
 
 /// File magic: first eight bytes of every session journal.
@@ -222,6 +224,8 @@ fn formatLayoutDescription(comptime epoch: u32) []const u8 {
             "window_frame_changed=" ++ layout_fingerprint.describe(platform.WindowState) ++ "\n" ++
             "window_focused=" ++ layout_fingerprint.describe(platform.WindowId) ++ "\n" ++
             "webview_process_gone=" ++ layout_fingerprint.describe(platform.WebViewProcessGoneEvent) ++ "\n" ++
+            "webview_navigation=" ++ layout_fingerprint.describe(platform.WebViewNavigationEvent) ++ "\n" ++
+            "webview_new_window=" ++ layout_fingerprint.describe(platform.WebViewNewWindowEvent) ++ "\n" ++
             "webview_download=" ++ layout_fingerprint.describe(platform.WebViewDownloadEvent) ++ "\n" ++
             "view_focused=" ++ layout_fingerprint.describe(platform.ViewFocusEvent) ++ "\n" ++
             "bridge_message=" ++ layout_fingerprint.describe(platform.BridgeMessage) ++ "\n" ++
@@ -671,6 +675,15 @@ fn roundTripEvent(event: platform.Event) !platform.Event {
 }
 
 test "event codec round-trips every payload variant" {
+    const navigation = (try roundTripEvent(.{ .webview_navigation = .{ .window_id = 7, .label = "page", .url = "https://example.com/#a", .can_go_back = true, .can_go_forward = false } })).webview_navigation;
+    try testing.expect(navigation.window_id == 7 and navigation.can_go_back and !navigation.can_go_forward);
+    try testing.expectEqualStrings("page", navigation.label);
+    try testing.expectEqualStrings("https://example.com/#a", navigation.url);
+    const popup = (try roundTripEvent(.{ .webview_new_window = .{ .window_id = 2, .label = "tab", .url = "https://example.com/b" } })).webview_new_window;
+    try testing.expectEqual(@as(u64, 2), popup.window_id);
+    try testing.expectEqualStrings("tab", popup.label);
+    try testing.expectEqualStrings("https://example.com/b", popup.url);
+
     for ([_]platform.WebViewDownloadState{ .started, .completed, .failed, .cancelled }) |state| {
         const path = if (state == .cancelled) "" else "C:/Users/a/Downloads/a.zip";
         const decoded = try roundTripEvent(.{ .webview_download = .{ .window_id = 3, .label = "files", .id = 7, .state = state, .url = "https://example.com/a.zip", .path = path } });

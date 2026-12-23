@@ -2910,6 +2910,22 @@ pub const Appearance = struct {
     high_contrast: bool = false,
 };
 
+pub const WebViewAction = enum(u8) { go_back, go_forward, reload };
+
+pub const WebViewNavigationEvent = struct {
+    window_id: WindowId,
+    label: []const u8,
+    url: []const u8,
+    can_go_back: bool,
+    can_go_forward: bool,
+};
+
+pub const WebViewNewWindowEvent = struct {
+    window_id: WindowId,
+    label: []const u8,
+    url: []const u8,
+};
+
 pub const WebViewProcess = enum(u8) { content, browser };
 pub const WebViewProcessGoneReason = enum(u8) { crashed, killed, out_of_memory, launch_failed, exited, unknown };
 
@@ -2978,6 +2994,8 @@ pub const Event = union(enum) {
     window_frame_changed: WindowState,
     window_focused: WindowId,
     webview_process_gone: WebViewProcessGoneEvent,
+    webview_navigation: WebViewNavigationEvent,
+    webview_new_window: WebViewNewWindowEvent,
     webview_download: WebViewDownloadEvent,
     view_focused: ViewFocusEvent,
     bridge_message: BridgeMessage,
@@ -3023,6 +3041,8 @@ pub const Event = union(enum) {
             .window_frame_changed => "window_frame_changed",
             .window_focused => "window_focused",
             .webview_process_gone => "webview_process_gone",
+            .webview_navigation => "webview_navigation",
+            .webview_new_window => "webview_new_window",
             .webview_download => "webview_download",
             .update_check_failed => "update_check_failed",
             .view_focused => "view_focused",
@@ -3209,6 +3229,7 @@ pub const PlatformServices = struct {
     create_webview_fn: ?*const fn (context: ?*anyopaque, options: WebViewOptions) anyerror!void = null,
     set_webview_frame_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8, frame: geometry.RectF) anyerror!void = null,
     reload_webview_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8) anyerror!void = null,
+    webview_action_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8, action: WebViewAction) anyerror!void = null,
     navigate_webview_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8, url: []const u8) anyerror!void = null,
     set_webview_zoom_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8, zoom: f64) anyerror!void = null,
     set_webview_layer_fn: ?*const fn (context: ?*anyopaque, window_id: WindowId, label: []const u8, layer: i32) anyerror!void = null,
@@ -3794,6 +3815,11 @@ pub const PlatformServices = struct {
     pub fn reloadWebView(self: PlatformServices, window_id: WindowId, label: []const u8) anyerror!void {
         const reload = self.reload_webview_fn orelse return error.UnsupportedService;
         try reload(self.context, window_id, label);
+    }
+
+    pub fn webViewAction(self: PlatformServices, window_id: WindowId, label: []const u8, action: WebViewAction) anyerror!void {
+        const apply = self.webview_action_fn orelse return error.UnsupportedService;
+        try apply(self.context, window_id, label, action);
     }
 
     pub fn navigateWebView(self: PlatformServices, window_id: WindowId, label: []const u8, url: []const u8) anyerror!void {

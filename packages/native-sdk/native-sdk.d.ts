@@ -70,10 +70,33 @@ export interface NativeSdkRect {
   height: number;
 }
 
+export interface NativeSdkWebViewActionOptions {
+  /** Required child label. The startup WebView is excluded. */
+  label: string;
+  /** Defaults to the calling window and must match it. */
+  windowId?: number;
+}
+
+export interface NativeSdkWebViewNewWindowDetail {
+  windowId: number;
+  label: string;
+  url: string;
+}
+
+export interface NativeSdkWebViewNavigationDetail extends NativeSdkWebViewNewWindowDetail {
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
 export interface NativeSdkWebViewInfo {
   label: string;
   windowId: number;
+  /** The last URL assigned by the SDK. */
   url: string;
+  /** The latest committed child URL, or an empty string when unavailable. */
+  currentUrl: string;
+  canGoBack: boolean;
+  canGoForward: boolean;
   x: number;
   y: number;
   width: number;
@@ -87,6 +110,8 @@ export interface NativeSdkWebViewInfo {
 }
 
 export interface NativeSdkCreateWebViewOptions {
+  /** Start hidden with false. Defaults to true. */
+  visible?: boolean;
   /** Stable label for this child WebView. Defaults to "webview". Unique per native window. "main" is reserved for the startup WebView. */
   label?: string;
   /** Parent native window id. Defaults to the caller and must match the window that calls the command when provided. */
@@ -671,6 +696,8 @@ export interface NativeSdkApi {
     onLaunch(callback: (launch: NativeSdkLaunch) => void): () => void;
   };
   invoke<T = NativeSdkJson>(command: string, payload?: NativeSdkJson): Promise<T>;
+  on(name: "webview:navigate", callback: (detail: NativeSdkWebViewNavigationDetail) => void): () => void;
+  on(name: "webview:new-window", callback: (detail: NativeSdkWebViewNewWindowDetail) => void): () => void;
   on(name: "shortcut", callback: (detail: NativeSdkShortcutDetail) => void): () => void;
   on(name: "app:activate" | "app:deactivate", callback: (detail: NativeSdkAppLifecycleDetail) => void): () => void;
   on(name: "drop:files", callback: (detail: NativeSdkFileDropDetail) => void): () => void;
@@ -678,6 +705,8 @@ export interface NativeSdkApi {
   /** The raw status text; `updates.onStatus` delivers it parsed. */
   on(name: "updates:status", callback: (detail: string) => void): () => void;
   on<T = NativeSdkJson>(name: string, callback: (detail: T) => void): () => void;
+  off(name: "webview:navigate", callback: (detail: NativeSdkWebViewNavigationDetail) => void): void;
+  off(name: "webview:new-window", callback: (detail: NativeSdkWebViewNewWindowDetail) => void): void;
   off(name: "shortcut", callback: (detail: NativeSdkShortcutDetail) => void): void;
   off(name: "app:activate" | "app:deactivate", callback: (detail: NativeSdkAppLifecycleDetail) => void): void;
   off(name: "drop:files", callback: (detail: NativeSdkFileDropDetail) => void): void;
@@ -733,6 +762,9 @@ export interface NativeSdkApi {
     list(): Promise<NativeSdkWebViewInfo[]>;
     setFrame(options: NativeSdkSetWebViewFrameOptions): Promise<NativeSdkWebViewInfo>;
     navigate(options: NativeSdkNavigateWebViewOptions): Promise<NativeSdkWebViewInfo>;
+    goBack(options: NativeSdkWebViewActionOptions): Promise<NativeSdkWebViewInfo>;
+    goForward(options: NativeSdkWebViewActionOptions): Promise<NativeSdkWebViewInfo>;
+    reload(options: NativeSdkWebViewActionOptions): Promise<NativeSdkWebViewInfo>;
     setZoom(options: NativeSdkSetWebViewZoomOptions): Promise<NativeSdkWebViewInfo>;
     setLayer(options: NativeSdkSetWebViewLayerOptions): Promise<NativeSdkWebViewInfo>;
     close(options?: NativeSdkCloseWebViewOptions): Promise<NativeSdkWebViewInfo>;

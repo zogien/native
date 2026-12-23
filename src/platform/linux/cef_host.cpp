@@ -494,6 +494,8 @@ int native_sdk_gtk_set_webview_frame(Host *host, uint64_t window_id, const char 
     return 0;
 }
 
+int native_sdk_gtk_webview_action(Host *, uint64_t, const char *, size_t, int) { return 0; }
+
 int native_sdk_gtk_navigate_webview(Host *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len) {
     (void)host;
     (void)window_id;

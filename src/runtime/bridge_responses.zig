@@ -235,7 +235,7 @@ pub fn viewInfoFromWebView(webview: anytype) platform.ViewInfo {
         .parent = webview.parent,
         .frame = webview.frame,
         .layer = webview.layer,
-        .visible = webview.open,
+        .visible = webview.open and webview.visible,
         .enabled = true,
         .role = "webview",
         .accessibility_label = "WebView",
@@ -252,6 +252,9 @@ pub fn writeWebViewJsonToWriter(webview: anytype, writer: anytype) !void {
     try json.writeString(writer, webview.label);
     try writer.print(",\"windowId\":{d},\"url\":", .{webview.window_id});
     try json.writeString(writer, webview.url);
+    try writer.writeAll(",\"currentUrl\":");
+    try json.writeString(writer, webview.current_url);
+    try writer.print(",\"canGoBack\":{},\"canGoForward\":{}", .{ webview.can_go_back, webview.can_go_forward });
     try writer.print(",\"x\":{d},\"y\":{d},\"width\":{d},\"height\":{d},\"layer\":{d},\"zoom\":{d},\"transparent\":{},\"bridge\":{},\"focused\":{},\"open\":{}}}", .{
         webview.frame.x,
         webview.frame.y,

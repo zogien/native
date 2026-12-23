@@ -145,6 +145,8 @@ const EventTag = enum(u8) {
     webview_process_gone = 30,
     app_reopened = 31,
     webview_download = 32,
+    webview_navigation = 33,
+    webview_new_window = 34,
 };
 
 // The bit assignments below are hand-written wire layout: they are
@@ -266,6 +268,16 @@ pub fn encodeEvent(event: platform.Event, buffer: []u8) JournalError![]const u8 
             try cursor.writeBool(gone.platform_code != null);
             if (gone.platform_code) |code| try cursor.writeInt(i64, code);
             try cursor.writeInt(u64, gone.timestamp_ns);
+        },
+        inline .webview_navigation, .webview_new_window => |detail, tag| {
+            try cursor.writeEnum(@field(EventTag, @tagName(tag)));
+            try cursor.writeInt(u64, detail.window_id);
+            try cursor.writeStr(detail.label);
+            try cursor.writeStr(detail.url);
+            if (tag == .webview_navigation) {
+                try cursor.writeBool(detail.can_go_back);
+                try cursor.writeBool(detail.can_go_forward);
+            }
         },
         .webview_download => |download| {
             try cursor.writeEnum(EventTag.webview_download);
@@ -519,6 +531,18 @@ pub fn decodeEvent(bytes: []const u8, storage: *EventDecodeStorage) JournalError
             .reason = try cursor.readEnum(platform.WebViewProcessGoneReason),
             .platform_code = if (try cursor.readBool()) try cursor.readInt(i64) else null,
             .timestamp_ns = try cursor.readInt(u64),
+        } },
+        .webview_navigation => .{ .webview_navigation = .{
+            .window_id = try cursor.readInt(u64),
+            .label = try cursor.readStr(),
+            .url = try cursor.readStr(),
+            .can_go_back = try cursor.readBool(),
+            .can_go_forward = try cursor.readBool(),
+        } },
+        .webview_new_window => .{ .webview_new_window = .{
+            .window_id = try cursor.readInt(u64),
+            .label = try cursor.readStr(),
+            .url = try cursor.readStr(),
         } },
         .webview_download => .{ .webview_download = .{
             .window_id = try cursor.readInt(u64),

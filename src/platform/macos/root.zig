@@ -63,6 +63,8 @@ const AppKitEventKind = enum(c_int) {
     update_check_failed = 26,
     app_reopened = 27,
     webview_download = 28,
+    webview_navigation = 29,
+    webview_new_window = 30,
 };
 
 const AppKitEvent = extern struct {
@@ -181,6 +183,10 @@ const AppKitEvent = extern struct {
     download_url_len: usize,
     download_path: [*]const u8,
     download_path_len: usize,
+    webview_url: [*]const u8,
+    webview_url_len: usize,
+    can_go_back: c_int,
+    can_go_forward: c_int,
 };
 
 const AppKitCallback = *const fn (context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) void;
@@ -296,6 +302,7 @@ extern fn native_sdk_appkit_update_widget_accessibility(host: *AppKitHost, windo
 extern fn native_sdk_appkit_create_webview(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, url: [*]const u8, url_len: usize, x: f64, y: f64, width: f64, height: f64, layer: c_int, transparent: c_int, bridge_enabled: c_int) c_int;
 extern fn native_sdk_appkit_set_webview_frame(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, x: f64, y: f64, width: f64, height: f64) c_int;
 extern fn native_sdk_appkit_reload_webview(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize) void;
+extern fn native_sdk_appkit_webview_action(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, action: c_int) c_int;
 extern fn native_sdk_appkit_navigate_webview(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, url: [*]const u8, url_len: usize) c_int;
 extern fn native_sdk_appkit_set_webview_zoom(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, zoom: f64) c_int;
 extern fn native_sdk_appkit_set_webview_layer(host: *AppKitHost, window_id: u64, label: [*]const u8, label_len: usize, layer: c_int) c_int;
@@ -885,6 +892,7 @@ pub const MacPlatform = struct {
                 .release_view_surface_fn = releaseViewSurface,
                 .create_webview_fn = createWebView,
                 .set_webview_frame_fn = setWebViewFrame,
+                .webview_action_fn = webViewAction,
                 .reload_webview_fn = reloadWebView,
                 .navigate_webview_fn = navigateWebView,
                 .set_webview_zoom_fn = setWebViewZoom,
@@ -1131,6 +1139,18 @@ fn appkitCallback(context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) 
         .update_check_failed => state.emit(.{ .update_check_failed = .{
             .reason = event.update_error[0..event.update_error_len],
             .user_initiated = event.update_user_initiated != 0,
+        } }),
+        .webview_navigation => state.emit(.{ .webview_navigation = .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .url = event.webview_url[0..event.webview_url_len],
+            .can_go_back = event.can_go_back != 0,
+            .can_go_forward = event.can_go_forward != 0,
+        } }),
+        .webview_new_window => state.emit(.{ .webview_new_window = .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .url = event.webview_url[0..event.webview_url_len],
         } }),
         .webview_download => state.emit(.{ .webview_download = .{
             .window_id = event.window_id,
@@ -1928,7 +1948,6 @@ fn setViewFrame(context: ?*anyopaque, window_id: platform_mod.WindowId, label: [
 
 fn setViewVisible(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8, visible: bool) anyerror!void {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
-    if (self.web_engine != .system) return error.UnsupportedViewKind;
     if (native_sdk_appkit_set_view_visible(self.host, window_id, label.ptr, label.len, if (visible) 1 else 0) == 0) return error.ViewNotFound;
 }
 
@@ -2507,6 +2526,11 @@ fn setWebViewFrame(context: ?*anyopaque, window_id: platform_mod.WindowId, label
 fn reloadWebView(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8) anyerror!void {
     const self: *MacPlatform = @ptrCast(@alignCast(context.?));
     native_sdk_appkit_reload_webview(self.host, window_id, label.ptr, label.len);
+}
+
+fn webViewAction(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8, action: platform_mod.WebViewAction) anyerror!void {
+    const self: *MacPlatform = @ptrCast(@alignCast(context.?));
+    if (native_sdk_appkit_webview_action(self.host, window_id, label.ptr, label.len, @intFromEnum(action)) == 0) return error.WebViewNotFound;
 }
 
 fn navigateWebView(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8, url: []const u8) anyerror!void {

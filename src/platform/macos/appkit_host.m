@@ -470,8 +470,13 @@ static int NativeSdkCredentialStatus(OSStatus status, int missingCode) {
 @property(nonatomic, assign) NativeSdkAppKitHost *host;
 @end
 
+static char NativeSdkWebViewHistoryContext;
+
 @interface NativeSdkWebView : WKWebView <NSDraggingDestination>
 @property(nonatomic, copy) NSURL *declaredURL;
+@property(nonatomic, copy) NSURL *reportedURL;
+@property(nonatomic, assign) BOOL reportedBack;
+@property(nonatomic, assign) BOOL reportedForward;
 @property(nonatomic, copy) NSString *declaredHTML;
 @property(nonatomic, assign) BOOL windowDragRegions;
 @property(nonatomic, assign) uint64_t dragPressSequence;
@@ -1404,7 +1409,7 @@ API_AVAILABLE(macos(11.3))
 - (void)setAllowedNavigationOrigins:(NSArray<NSString *> *)origins externalURLs:(NSArray<NSString *> *)externalURLs externalAction:(NSInteger)externalAction;
 - (BOOL)allowsNavigationURL:(NSURL *)url policy:(const native_sdk_webview_policy_t *)policy;
 - (BOOL)openExternalURLIfAllowed:(NSURL *)url;
-- (void)refuseNewWindowForURL:(NSURL *)url policy:(const native_sdk_webview_policy_t *)policy;
+- (void)refuseNewWindowForURL:(NSURL *)url inView:(WKWebView *)webView;
 - (void)emitNavigationForWebView:(WKWebView *)webView url:(NSURL *)url;
 - (void)receiveBridgeMessage:(WKScriptMessage *)message windowId:(uint64_t)windowId webViewLabel:(NSString *)webViewLabel;
 - (void)completeBridgeWithResponse:(NSString *)response;
@@ -9918,6 +9923,9 @@ static id g_native_sdk_web_data_store = nil;
     if (existing) return NO;
 
     WKWebViewConfiguration *configuration = [[WKWebViewConfiguration alloc] init];
+    if (native_sdk_webview_policy(self.webViewPolicies, label.UTF8String)) {
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+    }
     [self applyWebDataStoreToConfiguration:configuration];
     NativeSdkAssetSchemeHandler *assetSchemeHandler = [self assetHandlerForWindowId:windowId];
     if (!assetSchemeHandler && self.resources) {
@@ -9968,6 +9976,9 @@ static id g_native_sdk_web_data_store = nil;
     [webview loadRequest:[NSURLRequest requestWithURL:targetURL]];
     ((NativeSdkWebView *)webview).declaredURL = targetURL;
     self.childWebViews[key] = webview;
+    for (NSString *property in @[@"URL", @"canGoBack", @"canGoForward"]) {
+        [webview addObserver:self forKeyPath:property options:0 context:&NativeSdkWebViewHistoryContext];
+    }
     if (bridgeEnabled) [self.bridgeEnabledChildWebViewKeys addObject:key];
     [self reorderWebViewsInWindow:windowId];
     [self scheduleBridgeFrames];
@@ -10188,7 +10199,7 @@ static double NativeSdkSteppedWebViewZoom(double current, int step) {
     for (NSString *key in self.childWebViews) {
         if (![key hasPrefix:prefix]) continue;
         WKWebView *webView = self.childWebViews[key];
-        if ([webView isKindOfClass:[NativeSdkWebView class]] && webView.superview == contentView) {
+        if (!webView.hidden && [webView isKindOfClass:[NativeSdkWebView class]] && webView.superview == contentView) {
             [views addObject:webView];
         }
     }
@@ -10399,7 +10410,7 @@ static NSString *NativeSdkAppKitBridgeScript(void) {
         "function commandPayload(value){if(typeof value==='string'){return {name:ensureString(value,'command')};}value=value||{};var name=value.name!=null?value.name:value.id;return {name:ensureString(name,'command')};}"
         "function validateWebViewSelector(options){if(options.label!=null){ensureString(options.label,'label');}if(options.windowId!=null&&(typeof options.windowId!=='number'||!isFinite(options.windowId)||options.windowId<0||Math.floor(options.windowId)!==options.windowId)){throw new TypeError('windowId must be a non-negative integer');}}"
         "function framePayload(options){options=options||{};validateWebViewSelector(options);var frame=options.frame||options;return {label:options.label,windowId:options.windowId,url:options.url,frame:{x:frame.x==null?0:ensureNumber(frame.x,'frame.x'),y:frame.y==null?0:ensureNumber(frame.y,'frame.y'),width:ensureNumber(frame.width,'frame.width'),height:ensureNumber(frame.height,'frame.height')}};}"
-        "function createPayload(options){options=options||{};ensureString(options.url,'url');var payload=framePayload(options);if(options.layer!=null){payload.layer=ensureNumber(options.layer,'layer');}if(options.transparent!=null){payload.transparent=!!options.transparent;}if(options.bridge!=null){payload.bridge=!!options.bridge;}return payload;}"
+        "function createPayload(options){options=options||{};ensureString(options.url,'url');var payload=framePayload(options);if(options.layer!=null){payload.layer=ensureNumber(options.layer,'layer');}if(options.transparent!=null){payload.transparent=!!options.transparent;}if(options.bridge!=null){payload.bridge=!!options.bridge;}if(options.visible!=null){payload.visible=!!options.visible;}return payload;}"
         "function navigatePayload(options){options=options||{};validateWebViewSelector(options);ensureString(options.url,'url');return {label:options.label,windowId:options.windowId,url:options.url};}"
         "function closePayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId};}"
         "function webviewHandle(info){return Object.freeze(Object.assign({},info,{setFrame:function(frame){return webviews.setFrame({label:info.label,windowId:info.windowId,frame:frame});},navigate:function(url){return webviews.navigate({label:info.label,windowId:info.windowId,url:url});},setZoom:function(zoom){return webviews.setZoom({label:info.label,windowId:info.windowId,zoom:zoom});},setLayer:function(layer){return webviews.setLayer({label:info.label,windowId:info.windowId,layer:layer});},close:function(){return webviews.close({label:info.label,windowId:info.windowId});}}));}"
@@ -10488,6 +10499,9 @@ static NSString *NativeSdkAppKitBridgeScript(void) {
         "list:function(){return invoke('native-sdk.webview.list',{});},"
         "setFrame:function(options){return invoke('native-sdk.webview.setFrame',framePayload(options));},"
         "navigate:function(options){return invoke('native-sdk.webview.navigate',navigatePayload(options));},"
+        "goBack:function(options){return invoke('native-sdk.webview.goBack',closePayload(options));},"
+        "goForward:function(options){return invoke('native-sdk.webview.goForward',closePayload(options));},"
+        "reload:function(options){return invoke('native-sdk.webview.reload',closePayload(options));},"
         "setZoom:function(options){return invoke('native-sdk.webview.setZoom',zoomPayload(options));},"
         "setLayer:function(options){return invoke('native-sdk.webview.setLayer',layerPayload(options));},"
         "close:function(options){return invoke('native-sdk.webview.close',closePayload(options));}"
@@ -11129,6 +11143,16 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context {
+    if (context == &NativeSdkWebViewHistoryContext) {
+        // WebKit publishes a provisional URL before committing. Observe the
+        // history item after WebKit has updated all three properties.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NativeSdkWebView *view = object;
+            NSURL *url = view.backForwardList.currentItem.URL;
+            if (view.reportedURL && [url isEqual:view.URL]) [self emitNavigationForWebView:view url:url];
+        });
+        return;
+    }
     (void)keyPath;
     (void)object;
     (void)change;
@@ -13029,7 +13053,8 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
  * it would from the page itself; anything else is dropped with a note on
  * stderr. Only the origin is printed, since query strings can carry
  * tokens. A blob: URL is judged by the origin inside it. */
-- (void)refuseNewWindowForURL:(NSURL *)url policy:(const native_sdk_webview_policy_t *)policy {
+- (void)refuseNewWindowForURL:(NSURL *)url inView:(WKWebView *)webView {
+    const native_sdk_webview_policy_t *policy = [self policyForWebView:webView];
     NSURL *policyURL = url;
     if ([url.scheme.lowercaseString isEqualToString:@"blob"]) {
         NSURL *inner = [NSURL URLWithString:[url.absoluteString substringFromIndex:5]];
@@ -13037,6 +13062,16 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
     }
     const BOOL own = [self allowsNavigationURL:policy ? url : policyURL policy:policy];
     if (!own && [self openExternalURLIfAllowed:url]) return;
+    if (own && policy && native_sdk_webview_http_url(url.absoluteString.UTF8String)) {
+        NativeSdkWebView *view = (NativeSdkWebView *)webView;
+        const char *label = view.viewLabel.UTF8String;
+        const char *target = url.absoluteString.UTF8String;
+        [self emitEvent:(native_sdk_appkit_event_t){
+            .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NEW_WINDOW,
+            .window_id = view.windowId, .view_label = label, .view_label_len = strlen(label),
+            .webview_url = target, .webview_url_len = strlen(target),
+        }];
+    }
     NSString *scheme = policyURL.scheme.lowercaseString ?: @"";
     NSString *shown = scheme.length == 0 || [scheme isEqualToString:@"about"]
         ? (policyURL.absoluteString.length ? policyURL.absoluteString : @"about:blank")
@@ -13048,30 +13083,25 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 }
 
 - (void)emitNavigationForWebView:(WKWebView *)webView url:(NSURL *)url {
-    if (!webView || !url) return;
-    uint64_t windowId = 1;
-    NSString *label = @"main";
-    for (NSNumber *key in self.webViews) {
-        if (self.webViews[key] != webView) continue;
-        windowId = key.unsignedLongLongValue;
-        label = @"main";
-        break;
-    }
-    for (NSString *key in self.childWebViews) {
-        if (self.childWebViews[key] != webView) continue;
-        NSRange separator = [key rangeOfString:@":"];
-        if (separator.location != NSNotFound) {
-            windowId = (uint64_t)[[key substringToIndex:separator.location] longLongValue];
-            label = [key substringFromIndex:separator.location + 1];
-        }
-        break;
-    }
-    if ([label isEqualToString:@"main"]) return;
-    NSDictionary *detail = @{ @"windowId": @(windowId), @"label": label, @"url": url.absoluteString ?: @"" };
-    NSData *data = [NSJSONSerialization dataWithJSONObject:detail options:0 error:nil];
-    if (!data) return;
-    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    [self emitEventNamed:@"webview:navigate" detailJSON:json ?: @"{}" windowId:windowId];
+    if (![webView isKindOfClass:NativeSdkWebView.class] || !url) return;
+    NativeSdkWebView *view = (NativeSdkWebView *)webView;
+    if ([view.viewLabel isEqual:@"main"] || [self existingWebViewInWindow:view.windowId label:view.viewLabel] != view) return;
+    if ([view.reportedURL isEqual:url] && view.reportedBack == view.canGoBack && view.reportedForward == view.canGoForward) return;
+    view.reportedURL = url;
+    view.reportedBack = view.canGoBack;
+    view.reportedForward = view.canGoForward;
+    const char *label = view.viewLabel.UTF8String;
+    const char *target = url.absoluteString.UTF8String;
+    [self emitEvent:(native_sdk_appkit_event_t){
+        .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NAVIGATION,
+        .window_id = view.windowId, .view_label = label, .view_label_len = strlen(label),
+        .webview_url = target, .webview_url_len = strlen(target),
+        .can_go_back = view.canGoBack, .can_go_forward = view.canGoForward,
+    }];
+}
+
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    [self emitNavigationForWebView:webView url:webView.URL];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
@@ -13112,7 +13142,7 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
      * no windows of their own, and no navigation is reported: this view
      * stays where it is. */
     if (!navigationAction.targetFrame && !download) {
-        [self refuseNewWindowForURL:url policy:policy];
+        [self refuseNewWindowForURL:url inView:webView];
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
@@ -13128,7 +13158,6 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
             return;
         }
     }
-    if (mainFrame) [self emitNavigationForWebView:webView url:url];
     decisionHandler(WKNavigationActionPolicyAllow);
 }
 
@@ -14248,6 +14277,16 @@ int native_sdk_appkit_set_view_frame(native_sdk_appkit_host_t *host, uint64_t wi
 int native_sdk_appkit_set_view_visible(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, int visible) {
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
     NSString *labelString = label ? [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding] : @"";
+    NativeSdkWebView *child = (NativeSdkWebView *)object.childWebViews[[object webViewKeyForWindow:window_id label:labelString]];
+    if (child) {
+        NSWindow *window = child.window;
+        NSResponder *responder = window.firstResponder;
+        BOOL focused = [responder isKindOfClass:NSView.class] && [(NSView *)responder isDescendantOf:child];
+        child.hidden = !visible;
+        if (!visible && focused) [window makeFirstResponder:object.webViews[@(window_id)]];
+        [object updateCoveredMouseRectsInWindow:window_id];
+        return 1;
+    }
     return [object setNativeViewVisibleInWindow:window_id label:labelString ?: @"" visible:(visible != 0)] ? 1 : 0;
 }
 
@@ -14358,6 +14397,23 @@ void native_sdk_appkit_reload_webview(native_sdk_appkit_host_t *host, uint64_t w
     NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
     NSString *name = [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding];
     if (name) [object reloadWebViewInWindow:window_id label:name];
+}
+
+int native_sdk_appkit_webview_action(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, int action) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    NSString *name = [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding];
+    NativeSdkWebView *view = (NativeSdkWebView *)object.childWebViews[[object webViewKeyForWindow:window_id label:name]];
+    if (!view) return 0;
+    switch (action) {
+        case NATIVE_SDK_GO_BACK: if (view.canGoBack) [view goBack]; break;
+        case NATIVE_SDK_GO_FORWARD: if (view.canGoForward) [view goForward]; break;
+        case NATIVE_SDK_RELOAD:
+            if (view.reportedURL) [view reload];
+            else [object reloadWebViewInWindow:window_id label:name];
+            break;
+        default: return 0;
+    }
+    return 1;
 }
 
 int native_sdk_appkit_navigate_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len) {
@@ -14841,7 +14897,7 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
  * returns null. */
 - (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
-    if (view.UIDelegate == self && self.host && !self.host.didShutdown) [self.host refuseNewWindowForURL:action.request.URL policy:[self.host policyForWebView:view]];
+    if (view.UIDelegate == self && self.host && !self.host.didShutdown) [self.host refuseNewWindowForURL:action.request.URL inView:view];
     return nil;
 }
 

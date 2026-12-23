@@ -57,6 +57,7 @@ pub fn RuntimeWindowViews(comptime Runtime: type) type {
         pub const allocateViewId = WindowStorageMethods.allocateViewId;
 
         pub const createView = WindowViewRuntimeMethods.createView;
+        pub const webViewAction = WindowViewRuntimeMethods.webViewAction;
         pub const updateView = WindowViewRuntimeMethods.updateView;
         pub const closeView = WindowViewRuntimeMethods.closeView;
         pub const listViews = WindowViewRuntimeMethods.listViews;

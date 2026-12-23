@@ -193,6 +193,8 @@ enum EventKind {
     /* One step of a page's download: view_label names the view, and the
      * download_* fields carry the platform.WebViewDownloadEvent payload. */
     kWebViewDownload = 24,
+    kWebViewNavigation = 25,
+    kWebViewNewWindow = 26,
 };
 
 /* Wire values shared with platform.WebViewProcess and
@@ -373,6 +375,10 @@ struct WindowsEvent {
     size_t download_url_len;
     const char *download_path;
     size_t download_path_len;
+    const char *webview_url;
+    size_t webview_url_len;
+    int can_go_back;
+    int can_go_forward;
 };
 
 /* One context-menu entry crossing the C ABI (the same shape the macOS
@@ -580,6 +586,13 @@ struct DragRegionRect {
 };
 
 struct ChildWebView {
+    bool visible = true;
+    bool committed = false;
+    bool same_document = false;
+    uint64_t pending_navigation = 0;
+    std::string reported_url;
+    BOOL reported_back = FALSE;
+    BOOL reported_forward = FALSE;
     bool window_drag_script_ready = false;
     /* Changes with each WebView2 instance the view creates or relaunches.
      * Callbacks capture it, so those from a replaced engine are ignored. */
@@ -1000,7 +1013,7 @@ struct DeferredWebViewEvent {
      * data folder, and reports the engine lost if the view still held its
      * controller. Both name the view by key and engine generation, so a
      * report about an engine the view has since replaced is dropped. */
-    enum class Kind { Bridge, Focus, Shortcut, OpenExternal, ProcessGone, BrowserReleased, Download };
+    enum class Kind { Bridge, Focus, Shortcut, OpenExternal, ProcessGone, BrowserReleased, Download, Navigation, NewWindow };
     Kind kind = Kind::Bridge;
     uint64_t window_id = 0;
     std::string view_key;
@@ -1026,6 +1039,9 @@ struct DeferredWebViewEvent {
     int download_state = 0;
     std::string download_url;
     std::string download_path;
+    std::string webview_url;
+    BOOL can_go_back = FALSE;
+    BOOL can_go_forward = FALSE;
 };
 
 struct WindowIconPair {
@@ -2876,7 +2892,8 @@ static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
         case DeferredWebViewEvent::Kind::Focus: {
             /* Focus is state, not input: a view that is gone by now has
              * nothing to report. */
-            if (!host->callback || host->webviews.find(event.view_key) == host->webviews.end()) return;
+            auto view = host->webviews.find(event.view_key);
+            if (!host->callback || view == host->webviews.end() || !view->second.visible) return;
             WindowsEvent focused = {};
             focused.kind = kViewFocused;
             focused.window_id = event.window_id;
@@ -2894,6 +2911,23 @@ static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
              * NavigationStarting. */
             g_open_external_url(event.url);
             return;
+        case DeferredWebViewEvent::Kind::Navigation:
+        case DeferredWebViewEvent::Kind::NewWindow: {
+            auto view = host->webviews.find(event.view_key);
+            if (!host->callback || host->shutdown_delivered || view == host->webviews.end() ||
+                view->second.engine_generation != event.generation) return;
+            WindowsEvent detail = {};
+            detail.kind = event.kind == DeferredWebViewEvent::Kind::Navigation ? kWebViewNavigation : kWebViewNewWindow;
+            detail.window_id = event.window_id;
+            detail.view_label = event.label.c_str();
+            detail.view_label_len = event.label.size();
+            detail.webview_url = event.webview_url.c_str();
+            detail.webview_url_len = event.webview_url.size();
+            detail.can_go_back = event.can_go_back;
+            detail.can_go_forward = event.can_go_forward;
+            host->callback(host->callback_context, &detail);
+            return;
+        }
         case DeferredWebViewEvent::Kind::Download: {
             /* Reported even after its view closed: the download goes on in
              * the browser process, and the app hears how it ended. */
@@ -6660,6 +6694,18 @@ template <> struct WebView2HandlerIid<ICoreWebView2WebResourceRequestedEventHand
 template <> struct WebView2HandlerIid<ICoreWebView2NavigationStartingEventHandler> {
     static const GUID &value() { return kNativeSdkIID_NavigationStartingHandler; }
 };
+template <> struct WebView2HandlerIid<ICoreWebView2ContentLoadingEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2ContentLoadingEventHandler; }
+};
+template <> struct WebView2HandlerIid<ICoreWebView2NavigationCompletedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2NavigationCompletedEventHandler; }
+};
+template <> struct WebView2HandlerIid<ICoreWebView2HistoryChangedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2HistoryChangedEventHandler; }
+};
+template <> struct WebView2HandlerIid<ICoreWebView2SourceChangedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2SourceChangedEventHandler; }
+};
 template <> struct WebView2HandlerIid<ICoreWebView2NewWindowRequestedEventHandler> {
     static const GUID &value() { return IID_ICoreWebView2NewWindowRequestedEventHandler; }
 };
@@ -7284,7 +7330,7 @@ static const wchar_t *nativeSdkBridgeScript() {
 	function commandPayload(value){if(typeof value==='string'){return {name:ensureString(value,'command')};}value=value||{};var name=value.name!=null?value.name:value.id;return {name:ensureString(name,'command')};}
 	function validateWebViewSelector(options){if(options.label!=null){ensureString(options.label,'label');}if(options.windowId!=null&&(typeof options.windowId!=='number'||!isFinite(options.windowId)||options.windowId<0||Math.floor(options.windowId)!==options.windowId)){throw new TypeError('windowId must be a non-negative integer');}}
 	function framePayload(options){options=options||{};validateWebViewSelector(options);var frame=options.frame||options;return {label:options.label,windowId:options.windowId,url:options.url,frame:{x:frame.x==null?0:ensureNumber(frame.x,'frame.x'),y:frame.y==null?0:ensureNumber(frame.y,'frame.y'),width:ensureNumber(frame.width,'frame.width'),height:ensureNumber(frame.height,'frame.height')}};}
-	function createPayload(options){options=options||{};ensureString(options.url,'url');var payload=framePayload(options);if(options.layer!=null){payload.layer=ensureNumber(options.layer,'layer');}if(options.transparent!=null){payload.transparent=!!options.transparent;}if(options.bridge!=null){payload.bridge=!!options.bridge;}return payload;}
+	function createPayload(options){options=options||{};ensureString(options.url,'url');var payload=framePayload(options);if(options.layer!=null){payload.layer=ensureNumber(options.layer,'layer');}if(options.transparent!=null){payload.transparent=!!options.transparent;}if(options.bridge!=null){payload.bridge=!!options.bridge;}if(options.visible!=null){payload.visible=!!options.visible;}return payload;}
 	function navigatePayload(options){options=options||{};validateWebViewSelector(options);ensureString(options.url,'url');return {label:options.label,windowId:options.windowId,url:options.url};}
 	function closePayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId};}
 	function webviewHandle(info){return Object.freeze(Object.assign({},info,{setFrame:function(frame){return webviews.setFrame({label:info.label,windowId:info.windowId,frame:frame});},navigate:function(url){return webviews.navigate({label:info.label,windowId:info.windowId,url:url});},setZoom:function(zoom){return webviews.setZoom({label:info.label,windowId:info.windowId,zoom:zoom});},setLayer:function(layer){return webviews.setLayer({label:info.label,windowId:info.windowId,layer:layer});},close:function(){return webviews.close({label:info.label,windowId:info.windowId});}}));}
@@ -7373,6 +7419,9 @@ static const wchar_t *nativeSdkBridgeScript() {
 	list:function(){return invoke('native-sdk.webview.list',{});},
 	setFrame:function(options){return invoke('native-sdk.webview.setFrame',framePayload(options));},
 	navigate:function(options){return invoke('native-sdk.webview.navigate',navigatePayload(options));},
+	goBack:function(options){return invoke('native-sdk.webview.goBack',closePayload(options));},
+	goForward:function(options){return invoke('native-sdk.webview.goForward',closePayload(options));},
+	reload:function(options){return invoke('native-sdk.webview.reload',closePayload(options));},
 	setZoom:function(options){return invoke('native-sdk.webview.setZoom',zoomPayload(options));},
 	setLayer:function(options){return invoke('native-sdk.webview.setLayer',layerPayload(options));},
 	close:function(options){return invoke('native-sdk.webview.close',closePayload(options));}
@@ -7996,6 +8045,41 @@ static void refuseNewWindow(Host *host, const ChildWebView *webview, const std::
         fprintf(stderr, "native-sdk: blocked a new window for %s: security.navigation.external_links does not allow it\n", shown.c_str());
 }
 
+static void reportNavigation(Host *host, const std::string &key, ChildWebView &view) {
+    if (!view.committed || view.pending_navigation || !view.webview || view.label == "main") return;
+    LPWSTR source = nullptr;
+    if (FAILED(view.webview->get_Source(&source)) || !source) return;
+    std::string url = narrow(source);
+    CoTaskMemFree(source);
+    BOOL back = FALSE, forward = FALSE;
+    if (FAILED(view.webview->get_CanGoBack(&back)) || FAILED(view.webview->get_CanGoForward(&forward))) return;
+    if (view.reported_url == url && view.reported_back == back && view.reported_forward == forward) return;
+    view.reported_url = url;
+    view.reported_back = back;
+    view.reported_forward = forward;
+    DeferredWebViewEvent event;
+    event.kind = DeferredWebViewEvent::Kind::Navigation;
+    event.window_id = view.window_id;
+    event.view_key = key;
+    event.label = view.label;
+    event.generation = view.engine_generation;
+    event.webview_url = std::move(url);
+    event.can_go_back = back;
+    event.can_go_forward = forward;
+    // SourceChanged can precede the HistoryChanged with the new flags.
+    // Complete the queued snapshot for this entry before delivery.
+    if (!host->webview_events.empty()) {
+        auto &last = host->webview_events.back();
+        if (last.kind == event.kind && last.view_key == key && last.generation == event.generation &&
+            last.webview_url == event.webview_url) {
+            last.can_go_back = back;
+            last.can_go_forward = forward;
+            return;
+        }
+    }
+    queueWebViewEvent(host, std::move(event));
+}
+
 /* Start the view's engine. A failure returned here happened before any
  * callback was queued; later failures arrive through failChildWebViewLaunch. */
 static HRESULT createChildWebView(Host *host, const std::string &key) {
@@ -8007,6 +8091,8 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
     const uint64_t generation = found->second.engine_generation;
     found->second.creating = true;
     found->second.browser_released = false;
+    found->second.committed = false;
+    found->second.pending_navigation = 0;
     std::weak_ptr<HostLifetime> lifetime = host->lifetime;
     HRESULT hr = factory(nullptr, webViewUserDataFolder(host), nullptr, Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [host, key, parent, lifetime, generation](HRESULT result, ICoreWebView2Environment *environment) -> HRESULT {
@@ -8129,7 +8215,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                     RECT bounds = webViewRect(found->second);
                     controller->put_Bounds(bounds);
                     controller->put_ZoomFactor(found->second.zoom);
-                    controller->put_IsVisible(TRUE);
+                    controller->put_IsVisible(found->second.visible ? TRUE : FALSE);
                     EventRegistrationToken focus_token = {};
                     controller->add_GotFocus(Callback<ICoreWebView2FocusChangedEventHandler>(
                         [host, key, lifetime](ICoreWebView2Controller *, IUnknown *) -> HRESULT {
@@ -8341,6 +8427,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                     return S_OK;
                                 }
                                 if (webViewAllowsNavigation(host, found->second, uri)) {
+                                    args->get_NavigationId(&found->second.pending_navigation);
                                     cancelViewResources(host, found->second);
                                     return S_OK;
                                 }
@@ -8353,9 +8440,69 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 args->put_Cancel(TRUE);
                                 return S_OK;
                             }).Get(), &token);
+                        // SourceChanged also fires for provisional and error pages,
+                        // and NavigationCompleted waits for every resource and fails
+                        // for a site's own 404 page. ContentLoading marks the switch
+                        // to the new page; the HistoryChanged after it has the flags.
+                        // History API changes need no load.
+                        if (found->second.label != "main") {
+                            auto changed = [host, key, lifetime, generation](bool same_document) -> HRESULT {
+                                auto alive = lifetime.lock();
+                                if (!alive || !alive->alive) return S_OK;
+                                WebViewCallbackScope scope(host);
+                                auto view = host->webviews.find(key);
+                                if (view != host->webviews.end() && view->second.engine_generation == generation) {
+                                    if (same_document) view->second.same_document = true;
+                                    reportNavigation(host, key, view->second);
+                                }
+                                return S_OK;
+                            };
+                            auto &engine = found->second.webview;
+                            engine->add_HistoryChanged(Callback<ICoreWebView2HistoryChangedEventHandler>(
+                                [changed](ICoreWebView2 *, IUnknown *) -> HRESULT { return changed(false); }).Get(), &token);
+                            engine->add_SourceChanged(Callback<ICoreWebView2SourceChangedEventHandler>(
+                                [changed](ICoreWebView2 *, ICoreWebView2SourceChangedEventArgs *args) -> HRESULT {
+                                    BOOL document = TRUE;
+                                    if (args && SUCCEEDED(args->get_IsNewDocument(&document)) && !document)
+                                        return changed(true);
+                                    return S_OK;
+                                }).Get(), &token);
+                            engine->add_ContentLoading(Callback<ICoreWebView2ContentLoadingEventHandler>(
+                                [host, key, lifetime, generation](ICoreWebView2 *, ICoreWebView2ContentLoadingEventArgs *args) -> HRESULT {
+                                    auto alive = lifetime.lock();
+                                    if (!alive || !alive->alive || !args) return S_OK;
+                                    WebViewCallbackScope scope(host);
+                                    auto view = host->webviews.find(key);
+                                    UINT64 id = 0;
+                                    BOOL error_page = TRUE;
+                                    if (view == host->webviews.end() || view->second.engine_generation != generation ||
+                                        FAILED(args->get_NavigationId(&id)) || id != view->second.pending_navigation ||
+                                        FAILED(args->get_IsErrorPage(&error_page)) || error_page) return S_OK;
+                                    view->second.pending_navigation = 0;
+                                    view->second.committed = true;
+                                    view->second.same_document = false;
+                                    return S_OK;
+                                }).Get(), &token);
+                            engine->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                                [host, key, lifetime, generation](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
+                                    auto alive = lifetime.lock();
+                                    if (!alive || !alive->alive || !args) return S_OK;
+                                    WebViewCallbackScope scope(host);
+                                    auto view = host->webviews.find(key);
+                                    UINT64 id = 0;
+                                    BOOL success = FALSE;
+                                    if (view == host->webviews.end() || view->second.engine_generation != generation ||
+                                        FAILED(args->get_NavigationId(&id))) return S_OK;
+                                    // Still pending: it ended before any page switched.
+                                    if (id == view->second.pending_navigation) view->second.pending_navigation = 0;
+                                    else if (SUCCEEDED(args->get_IsSuccess(&success)) && success)
+                                        reportNavigation(host, key, view->second);
+                                    return S_OK;
+                                }).Get(), &token);
+                        }
                         EventRegistrationToken new_window_token = {};
                         found->second.webview->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-                            [host, key, lifetime](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *args) -> HRESULT {
+                            [host, key, lifetime, generation](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *args) -> HRESULT {
                                 if (!args) return S_OK;
                                 /* Handled with no NewWindow set: WebView2 opens
                                  * no popup of its own and window.open returns
@@ -8370,7 +8517,24 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 std::wstring uri_wide = uri_bytes ? std::wstring(uri_bytes) : std::wstring();
                                 if (uri_bytes) CoTaskMemFree(uri_bytes);
                                 auto found = host->webviews.find(key);
-                                refuseNewWindow(host, found == host->webviews.end() ? nullptr : &found->second, uri_wide);
+                                if (found == host->webviews.end() || found->second.engine_generation != generation) return S_OK;
+                                const auto &view = found->second;
+                                refuseNewWindow(host, &view, uri_wide);
+                                const auto *policy = webViewPolicy(host, view.label);
+                                BOOL user = FALSE;
+                                const std::string url = narrow(uri_wide);
+                                if (policy && SUCCEEDED(args->get_IsUserInitiated(&user)) && user &&
+                                    native_sdk_webview_http_url(url.c_str()) && originForUrl(url) != kAssetVirtualOrigin &&
+                                    childAllowsUrl(policy, url, &view)) {
+                                    DeferredWebViewEvent event;
+                                    event.kind = DeferredWebViewEvent::Kind::NewWindow;
+                                    event.window_id = view.window_id;
+                                    event.view_key = key;
+                                    event.label = view.label;
+                                    event.generation = generation;
+                                    event.webview_url = url;
+                                    queueWebViewEvent(host, std::move(event));
+                                }
                                 return S_OK;
                             }).Get(), &new_window_token);
                         if (!found->second.window_drag_regions) loadWebViewSource(found->second);
@@ -10788,6 +10952,7 @@ void native_sdk_windows_emit_window_event(Host *host, uint64_t window_id, const 
     for (auto &entry : host->webviews) {
         ChildWebView &webview = entry.second;
         if (webview.window_id != window_id || !webview.bridge_enabled || !webview.webview) continue;
+        if ((event_name == "webview:navigate" || event_name == "webview:new-window") && webview.label != "main") continue;
         webview.webview->ExecuteScript(script_wide.c_str(), nullptr);
     }
 #else
@@ -11682,6 +11847,31 @@ int native_sdk_windows_set_view_frame(Host *host, uint64_t window_id, const char
 }
 
 int native_sdk_windows_set_view_visible(Host *host, uint64_t window_id, const char *label, size_t label_len, int visible) {
+    if (!host || !label_len) return 0;
+    const auto name = slice(label, label_len);
+    if (name == "main") return 0;
+    auto found = host->webviews.find(webViewKey(window_id, name));
+    if (found != host->webviews.end()) {
+        auto &view = found->second;
+        HWND focus = GetFocus();
+        bool focused = focus == view.hwnd || IsChild(view.hwnd, focus);
+#if NATIVE_SDK_HAS_WEBVIEW2
+        if (view.controller && FAILED(view.controller->put_IsVisible(visible ? TRUE : FALSE))) return 0;
+#endif
+        view.visible = visible != 0;
+        ShowWindow(view.hwnd, view.visible ? SW_SHOWNA : SW_HIDE);
+        syncTopResizeStrip(host, window_id);
+        if (!visible && focused) {
+            auto main = host->webviews.find(webViewKey(window_id, "main"));
+            if (main != host->webviews.end()) {
+                SetFocus(main->second.hwnd);
+#if NATIVE_SDK_HAS_WEBVIEW2
+                if (main->second.controller) main->second.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+#endif
+            }
+        }
+        return 1;
+    }
     return native_sdk_windows_update_view(host, window_id, label, label_len, 0, 0, 0, 0, 0, 0, 0, 1, visible, 0, 1, 0, "", 0, 0, "", 0, 0, "", 0, 0, "", 0);
 }
 
@@ -12347,6 +12537,36 @@ int native_sdk_windows_set_webview_frame(Host *host, uint64_t window_id, const c
 #endif
     syncTopResizeStrip(host, window_id);
     return 1;
+}
+
+int native_sdk_windows_webview_action(Host *host, uint64_t window_id, const char *label, size_t label_len, int action) {
+#if !NATIVE_SDK_HAS_WEBVIEW2
+    (void)host; (void)window_id; (void)label; (void)label_len; (void)action;
+    return 0;
+#else
+    if (!host || !label_len) return 0;
+    auto found = host->webviews.find(webViewKey(window_id, slice(label, label_len)));
+    if (found == host->webviews.end() || found->second.label == "main") return 0;
+    auto &view = found->second;
+    if (action == NATIVE_SDK_RELOAD) {
+        if (view.committed && view.webview) return SUCCEEDED(view.webview->Reload());
+        loadOrRelaunchChildWebView(host, found->first);
+        return 1;
+    }
+    if (!view.webview) return 1;
+    BOOL available = FALSE;
+    if (action == NATIVE_SDK_GO_BACK) {
+        if (FAILED(view.webview->get_CanGoBack(&available))) return 0;
+        if (!available) return 1;
+        // Chromium's browser-level GoBack can skip a pushState entry
+        // created without user activation. Step by one in page history.
+        if (view.same_document) return SUCCEEDED(view.webview->ExecuteScript(L"history.back()", nullptr));
+        return SUCCEEDED(view.webview->GoBack());
+    }
+    if (action == NATIVE_SDK_GO_FORWARD)
+        return SUCCEEDED(view.webview->get_CanGoForward(&available)) && (!available || SUCCEEDED(view.webview->GoForward()));
+    return 0;
+#endif
 }
 
 int native_sdk_windows_navigate_webview(Host *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len) {

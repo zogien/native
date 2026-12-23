@@ -145,6 +145,9 @@ VOID CALLBACK pollSideRecovered(HWND, UINT, UINT_PTR timer, DWORD) {
     if (side.controller == nullptr) return;
     KillTimer(nullptr, timer);
     require(side.engine_generation != crash_side_generation, "the side view relaunched after the crash");
+    BOOL visible = TRUE;
+    require(SUCCEEDED(side.controller->get_IsVisible(&visible)) && !visible, "the relaunched engine stays hidden");
+    require(!(GetWindowLongPtrW(side.hwnd, GWL_STYLE) & WS_VISIBLE), "hidden HWND does not cover the title bar");
     phase.store(kPhaseDone);
     native_sdk_windows_stop(fixture);
 }
@@ -212,6 +215,7 @@ void bridge(void *, uint64_t window_id,
             ChildWebView &side = view("side");
             BOOL visible = FALSE;
             require(side.controller != nullptr && SUCCEEDED(side.controller->get_IsVisible(&visible)), "the side view's engine stays live");
+            require(native_sdk_windows_set_view_visible(fixture, 1, "side", 4, 0) == 1, "hide before the browser exits");
             phase.store(kPhaseSharedCrash);
             crash_main_generation = view("main").engine_generation;
             crash_side_generation = side.engine_generation;

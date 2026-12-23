@@ -389,6 +389,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 },
                 .update_check_failed => unreachable, // traced before session recording
                 .webview_process_gone => |gone| try self.handleWebViewProcessGone(app, gone),
+                inline .webview_navigation, .webview_new_window => |value| try self.handleWebViewEvent(app, value),
                 .webview_download => |download| try self.handleWebViewDownload(app, download),
                 .view_focused => |focus| {
                     // Native children (notably embedded webviews) own
@@ -594,7 +595,7 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                 .effects_wake => {},
                 .audio => {},
                 .video => {},
-                .files_dropped, .webview_process_gone, .webview_download, .app_reopened => {},
+                .files_dropped, .webview_process_gone, .webview_download, .webview_navigation, .webview_new_window, .app_reopened => {},
                 .gpu_surface_frame => {},
                 .gpu_surface_resized => {},
                 .gpu_surface_input => {},

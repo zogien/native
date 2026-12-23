@@ -41,6 +41,8 @@ const GtkEventKind = enum(c_int) {
     notification_activation = 20,
     webview_process_gone = 21,
     webview_download = 22,
+    webview_navigation = 23,
+    webview_new_window = 24,
 };
 
 const GtkEvent = extern struct {
@@ -123,6 +125,10 @@ const GtkEvent = extern struct {
     download_url_len: usize,
     download_path: [*]const u8,
     download_path_len: usize,
+    webview_url: [*]const u8,
+    webview_url_len: usize,
+    can_go_back: c_int,
+    can_go_forward: c_int,
 };
 
 const GtkCallback = *const fn (context: ?*anyopaque, event: *const GtkEvent) callconv(.c) void;
@@ -181,6 +187,7 @@ extern fn native_sdk_gtk_request_gpu_surface_frame(host: *GtkHost, window_id: u6
 extern fn native_sdk_gtk_present_gpu_surface_pixels(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, width: usize, height: usize, scale: f64, has_dirty_rect: c_int, dirty_x: f64, dirty_y: f64, dirty_width: f64, dirty_height: f64, rgba8: [*]const u8, rgba8_len: usize) c_int;
 extern fn native_sdk_gtk_create_webview(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, url: [*]const u8, url_len: usize, x: f64, y: f64, width: f64, height: f64, layer: c_int, transparent: c_int, bridge_enabled: c_int) c_int;
 extern fn native_sdk_gtk_set_webview_frame(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, x: f64, y: f64, width: f64, height: f64) c_int;
+extern fn native_sdk_gtk_webview_action(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, action: c_int) c_int;
 extern fn native_sdk_gtk_navigate_webview(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, url: [*]const u8, url_len: usize) c_int;
 extern fn native_sdk_gtk_reload_webview(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize) c_int;
 extern fn native_sdk_gtk_set_webview_zoom(host: *GtkHost, window_id: u64, label: [*]const u8, label_len: usize, zoom: f64) c_int;
@@ -459,6 +466,7 @@ pub const LinuxPlatform = struct {
                 .show_context_menu_fn = showContextMenu,
                 .create_webview_fn = createWebView,
                 .set_webview_frame_fn = setWebViewFrame,
+                .webview_action_fn = if (self.web_engine == .system) webViewAction else null,
                 .reload_webview_fn = reloadWebView,
                 .navigate_webview_fn = navigateWebView,
                 .set_webview_zoom_fn = setWebViewZoom,
@@ -683,6 +691,18 @@ fn gtkCallback(context: ?*anyopaque, event: *const GtkEvent) callconv(.c) void {
             .process = .content,
             .reason = @enumFromInt(event.process_gone_reason),
             .timestamp_ns = event.timestamp_ns,
+        } }),
+        .webview_navigation => state.emit(.{ .webview_navigation = .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .url = event.webview_url[0..event.webview_url_len],
+            .can_go_back = event.can_go_back != 0,
+            .can_go_forward = event.can_go_forward != 0,
+        } }),
+        .webview_new_window => state.emit(.{ .webview_new_window = .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .url = event.webview_url[0..event.webview_url_len],
         } }),
         .webview_download => state.emit(.{ .webview_download = .{
             .window_id = event.window_id,
@@ -1407,6 +1427,11 @@ fn reloadWebView(context: ?*anyopaque, window_id: platform_mod.WindowId, label: 
     if (self.web_engine == .chromium) return error.UnsupportedService;
     // A closed view has nothing to reload.
     _ = native_sdk_gtk_reload_webview(self.host, window_id, label.ptr, label.len);
+}
+
+fn webViewAction(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8, action: platform_mod.WebViewAction) anyerror!void {
+    const self: *LinuxPlatform = @ptrCast(@alignCast(context.?));
+    if (native_sdk_gtk_webview_action(self.host, window_id, label.ptr, label.len, @intFromEnum(action)) == 0) return error.WebViewNotFound;
 }
 
 fn navigateWebView(context: ?*anyopaque, window_id: platform_mod.WindowId, label: []const u8, url: []const u8) anyerror!void {

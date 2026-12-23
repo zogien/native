@@ -91,6 +91,13 @@ pub const RuntimeMainWebViewState = struct {
 };
 
 pub const RuntimeWebView = struct {
+    visible: bool = true,
+    current_url: []const u8 = "",
+    current_url_storage: [platform.max_webview_url_bytes]u8 = undefined,
+    can_go_back: bool = false,
+    can_go_forward: bool = false,
+    has_navigation: bool = false,
+    omitted_url_hash: ?u64 = null,
     webview_reload_token: ?u64 = null,
     last_webview_recovery_ns: ?u64 = null,
     window_drag_regions: bool = false,
@@ -303,10 +310,10 @@ test "main view urls name the app source, an app page, or an outside page" {
     try std.testing.expectEqualStrings("https://app.example/x.html", (try mainViewPage("https://app.example/x.html")).url);
 
     for ([_][]const u8{
-        "zero://inline/child",   "zero://inline?x",            "zero://app?mode=compact",
-        "zero://app/p.html?x=1", "zero://app/p.html#section",  "zero://app/../secret.html",
-        "zero://app/a/./b.html", "zero://app/tools/",          "zero://app/a//b.html",
-        "zero://app/C:/x.html",  "zero://app/a\\b.html",       "zero://app/a\x00.html",
+        "zero://inline/child",   "zero://inline?x",           "zero://app?mode=compact",
+        "zero://app/p.html?x=1", "zero://app/p.html#section", "zero://app/../secret.html",
+        "zero://app/a/./b.html", "zero://app/tools/",         "zero://app/a//b.html",
+        "zero://app/C:/x.html",  "zero://app/a\\b.html",      "zero://app/a\x00.html",
     }) |url| {
         try std.testing.expectError(error.InvalidWebViewUrl, mainViewPage(url));
     }

@@ -958,14 +958,27 @@ pub fn build(b: *std.Build) void {
         b.step("test-windows-webview-downloads", "Verify the Windows host's page downloads and permission answers").dependOn(&downloads_run.step);
         test_step.dependOn(&downloads_run.step);
 
+        const navigation_test = windowsHostHarness(b, "windows-webview-navigation-test", "src/platform/windows/webview_navigation_test.cpp", loop_target, optimize);
+        const navigation_run = windowsHostHarnessRun(b, navigation_test, loop_target);
+        const retry_run = windowsHostHarnessRun(b, navigation_test, loop_target);
+        retry_run.addArg("--retry");
+        retry_run.setName("WebView2 failed initial navigation and retry");
+        const navigation_step = b.step("test-windows-webview-navigation", "Exercise WebView2 child history, retry, popup events and visibility");
+        navigation_step.dependOn(&navigation_run.step);
+        navigation_step.dependOn(&retry_run.step);
+
         // New-window requests (target=_blank, window.open, Ctrl, Shift and
         // middle clicks): no WebView2 popup, allowed external URLs to the system
         // browser, everything else dropped (see
         // src/platform/windows/webview_new_windows_test.cpp).
         const new_windows_test = windowsHostHarness(b, "windows-webview-new-windows-test", "src/platform/windows/webview_new_windows_test.cpp", loop_target, optimize);
         const new_windows_run = windowsHostHarnessRun(b, new_windows_test, loop_target);
-        b.step("test-windows-webview-new-windows", "Verify the Windows host's answer to new-window requests").dependOn(&new_windows_run.step);
-        test_step.dependOn(&new_windows_run.step);
+        // The Windows WebView CI job runs this suite. Cover both the
+        // default refusal policy and the child navigation event contract.
+        const new_windows_step = b.step("test-windows-webview-new-windows", "Verify WebView2 new-window requests and child navigation");
+        new_windows_step.dependOn(&new_windows_run.step);
+        new_windows_step.dependOn(navigation_step);
+        test_step.dependOn(new_windows_step);
 
         // External links: "*" opens http(s) URLs only, other schemes open
         // when external_links names them, for page navigations and
@@ -4770,9 +4783,12 @@ pub fn build(b: *std.Build) void {
         const check = b.addSystemCommand(&.{"env"});
         check.addFileArg(policy_test);
         const limits = b.addSystemCommand(&.{ "node", "tests/macos-cef/limits.mjs" });
+        const navigation = b.addSystemCommand(&.{ "python3", "tests/macos-cef/navigation.py", cef_dir });
+        b.step("test-macos-cef-webview-navigation", "Traverse consecutive script-created entries in a CEF child").dependOn(&navigation.step);
         for ([_]*std.Build.Step{ webview_cef_link_step, webview_cef_smoke_step }) |step| {
             step.dependOn(&check.step);
             step.dependOn(&limits.step);
+            step.dependOn(&navigation.step);
         }
     }
     const webview_cef_smoke_build = b.addSystemCommand(&.{ "zig", "build", "install", "prepare-cef-runtime", "-Dplatform=macos", "-Dweb-engine=chromium", b.fmt("-Dcef-dir={s}", .{exampleCefDir(b, cef_dir)}), "-Dautomation=true", "-Djs-bridge=true" });

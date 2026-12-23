@@ -41,7 +41,20 @@ test("all stable event tags map independently of native union order", () => {
     assert.deepEqual(run(request(2, false, new Uint8Array(0), [], name)).body, scalar(BigInt(tag), 1));
     const out = run(request(2, true, scalar(BigInt(tag), 1))); assert.equal(out.status, 0); assert.equal(out.name, name);
   }
-  for (const tag of [0, 33, 127, 255]) assert.equal(run(request(2, true, scalar(BigInt(tag), 1))).status, 1);
+  for (const tag of [0, 35, 127, 255]) assert.equal(run(request(2, true, scalar(BigInt(tag), 1))).status, 1);
+});
+test("child WebView events round trip stable tags, history flags and URLs", () => {
+  for (const [name, tag] of [["webview_navigation", 33], ["webview_new_window", 34]] as const) {
+    const slots: [string, Uint8Array][] = [["window_id", scalar(2n)], ["label", enc.encode("browser")], ["url", enc.encode("https://example.org/page")]];
+    if (tag === 33) slots.push(["can_go_back", Uint8Array.of(1)], ["can_go_forward", Uint8Array.of(0)]);
+    const encoded = run(request(2, false, new Uint8Array(), slots, name));
+    assert.equal(encoded.status, 0);
+    assert.equal(encoded.body[0], tag);
+    const decoded = run(request(2, true, encoded.body));
+    assert.equal(decoded.status, 0);
+    assert.equal(decoded.name, name);
+    assert.deepEqual([...spans(decoded, encoded.body)], slots);
+  }
 });
 test("reopen retains the original visibility flag", () => {
   for (const visible of [0, 1]) {

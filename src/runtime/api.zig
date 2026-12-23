@@ -344,6 +344,8 @@ pub const Event = union(enum) {
     webview_process_gone: platform.WebViewProcessGoneEvent,
     /// One step of a download a page started; the page's own WebView also
     /// gets it as the `download` window event.
+    webview_navigation: platform.WebViewNavigationEvent,
+    webview_new_window: platform.WebViewNewWindowEvent,
     webview_download: platform.WebViewDownloadEvent,
     files_dropped: platform.FileDropEvent,
     gpu_surface_frame: GpuSurfaceFrameEvent,
@@ -377,6 +379,8 @@ pub const Event = union(enum) {
             .audio => "audio",
             .video => "video",
             .webview_process_gone => "webview_process_gone",
+            .webview_navigation => "webview_navigation",
+            .webview_new_window => "webview_new_window",
             .webview_download => "webview_download",
             .files_dropped => "files_dropped",
             .gpu_surface_frame => "gpu_surface_frame",

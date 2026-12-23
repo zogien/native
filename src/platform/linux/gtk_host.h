@@ -43,6 +43,8 @@ typedef enum {
     /* One step of a page's download: view_label names the view, and the
      * download_* fields carry the platform.WebViewDownloadEvent payload. */
     NATIVE_SDK_GTK_EVENT_WEBVIEW_DOWNLOAD = 22,
+    NATIVE_SDK_GTK_EVENT_WEBVIEW_NAVIGATION = 23,
+    NATIVE_SDK_GTK_EVENT_WEBVIEW_NEW_WINDOW = 24,
 } native_sdk_gtk_event_kind_t;
 
 /* Wire values shared with platform.WebViewProcessGoneReason. */
@@ -134,6 +136,10 @@ typedef struct {
     size_t download_url_len;
     const char *download_path;
     size_t download_path_len;
+    const char *webview_url;
+    size_t webview_url_len;
+    int can_go_back;
+    int can_go_forward;
 } native_sdk_gtk_event_t;
 
 /* One context-menu entry crossing the C ABI (the same shape the macOS
@@ -337,6 +343,7 @@ int native_sdk_gtk_show_context_menu(native_sdk_gtk_host_t *host, uint64_t windo
 int native_sdk_gtk_present_gpu_surface_pixels(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, size_t width, size_t height, double scale, int has_dirty_rect, double dirty_x, double dirty_y, double dirty_width, double dirty_height, const uint8_t *rgba8, size_t rgba8_len);
 int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len, double x, double y, double width, double height, int layer, int transparent, int bridge_enabled);
 int native_sdk_gtk_set_webview_frame(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, double x, double y, double width, double height);
+int native_sdk_gtk_webview_action(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, int action);
 int native_sdk_gtk_navigate_webview(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len);
 /* Reload the content the SDK last assigned to the view, starting a new web
  * process when the old one terminated. 0 when the view does not exist. */

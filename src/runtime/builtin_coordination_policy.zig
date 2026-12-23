@@ -57,6 +57,9 @@ pub const Verb = enum(u8) {
     updates_restart,
     updates_channel,
     platform_webEngine,
+    webview_goBack,
+    webview_goForward,
+    webview_reload,
 };
 pub const Program = struct {
     bytes: [512]u8 = @splat(0xa5),

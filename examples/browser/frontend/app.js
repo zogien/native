@@ -20,8 +20,6 @@ var toolbar = document.querySelector("#toolbar");
 
 var pageWebView = null;
 var currentUrl = "";
-var navHistory = [];
-var historyIndex = -1;
 var visitedUrls = [];
 var resizeHandle = 0;
 var resizeInFlight = false;
@@ -182,28 +180,16 @@ async function updateChromeOverlay() {
   }
 }
 
-function updateHistoryButtons() {
-  backButton.disabled = historyIndex <= 0;
-  forwardButton.disabled = historyIndex < 0 || historyIndex >= navHistory.length - 1;
-}
-
-function remember(url) {
-  if (navHistory[historyIndex] === url) return;
-  navHistory = navHistory.slice(0, historyIndex + 1);
-  navHistory.push(url);
-  historyIndex = navHistory.length - 1;
-  updateHistoryButtons();
-}
-
-function updateAddressFromPage(url, options) {
-  options = options || {};
-  if (!url || canonicalUrlKey(url) === canonicalUrlKey(currentUrl)) return;
+function updateAddressFromPage(detail) {
+  backButton.disabled = !detail.canGoBack;
+  forwardButton.disabled = !detail.canGoForward;
+  var url = detail.url;
+  if (!url || url === currentUrl) return;
   currentUrl = url;
   addressInput.value = url;
   updateSecurityIndicator(url);
   hideError();
   trackVisited(url);
-  if (options.record !== false) remember(url);
 }
 
 function trackVisited(url) {
@@ -342,6 +328,8 @@ async function closePageWebView() {
     setStatus(error && error.message ? error.message : "Failed to close page WebView", 3000);
   }
   pageWebView = null;
+  backButton.disabled = forwardButton.disabled = true;
+  currentUrl = "";
 }
 
 // ── Navigation ──
@@ -368,8 +356,7 @@ async function ensurePageWebView(url) {
   }
 }
 
-async function navigateTo(url, options) {
-  options = options || {};
+async function navigateTo(url) {
   var target = normalizeUrl(url);
   addressInput.value = target;
   updateSecurityIndicator(target);
@@ -378,9 +365,6 @@ async function navigateTo(url, options) {
   setStatus("Loading " + hostFromUrl(target) + "\u2026");
   try {
     await ensurePageWebView(target);
-    currentUrl = target;
-    trackVisited(target);
-    if (options.record !== false) remember(target);
     setLoading(false);
     setStatus(hostFromUrl(target), 2000);
   } catch (error) {
@@ -444,7 +428,7 @@ window.zero.on("resize", function (detail) {
 
 window.zero.on("webview:navigate", function (detail) {
   if (!detail || detail.label !== PAGE_WEBVIEW_LABEL) return;
-  updateAddressFromPage(detail.url);
+  updateAddressFromPage(detail);
 });
 
 // ── Event listeners ──
@@ -503,18 +487,21 @@ addressInput.addEventListener("keydown", function (event) {
   }
 });
 
+async function runPageAction(action) {
+  if (!pageWebView) return;
+  try {
+    await action({ label: PAGE_WEBVIEW_LABEL });
+  } catch (error) {
+    setStatus(error.message || "Navigation failed", 3000);
+  }
+}
+
 backButton.addEventListener("click", function () {
-  if (historyIndex <= 0) return;
-  historyIndex -= 1;
-  updateHistoryButtons();
-  navigateTo(navHistory[historyIndex], { record: false });
+  runPageAction(window.zero.webviews.goBack);
 });
 
 forwardButton.addEventListener("click", function () {
-  if (historyIndex >= navHistory.length - 1) return;
-  historyIndex += 1;
-  updateHistoryButtons();
-  navigateTo(navHistory[historyIndex], { record: false });
+  runPageAction(window.zero.webviews.goForward);
 });
 
 reloadButton.addEventListener("click", function () {
@@ -531,7 +518,8 @@ errorRetry.addEventListener("click", function () {
 });
 
 function reloadPage() {
-  navigateTo(currentUrl || addressInput.value, { record: false });
+  if (pageWebView) return runPageAction(window.zero.webviews.reload);
+  navigateTo(addressInput.value);
 }
 
 async function applyZoom(level) {

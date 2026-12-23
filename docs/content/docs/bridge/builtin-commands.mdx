@@ -212,6 +212,21 @@ View commands are available through `window.zero.views.*` when `js_window_api` i
       <td>Navigate a WebView</td>
     </tr>
     <tr>
+      <td><code>native-sdk.webview.goBack</code></td>
+      <td><code>window</code></td>
+      <td>Go back one entry if available</td>
+    </tr>
+    <tr>
+      <td><code>native-sdk.webview.goForward</code></td>
+      <td><code>window</code></td>
+      <td>Go forward one entry if available</td>
+    </tr>
+    <tr>
+      <td><code>native-sdk.webview.reload</code></td>
+      <td><code>window</code></td>
+      <td>Refresh the current page or retry a failed initial load</td>
+    </tr>
+    <tr>
       <td><code>native-sdk.webview.setZoom</code></td>
       <td><code>window</code></td>
       <td>Set page zoom from <code>0.25</code> to <code>5.0</code></td>
@@ -230,6 +245,27 @@ View commands are available through `window.zero.views.*` when `js_window_api` i
 </table>
 
 WebView commands are available through `window.zero.webviews.*` when `js_window_api` is `true`. They use the same origin and `window` permission checks as window commands. WebView URLs are also checked against `security.navigation.allowed_origins`. Backend-specific gaps reject with `invalid_request` and an actionable unsupported-backend message.
+
+Call `webviews.goBack({ label })`, `webviews.goForward({ label })`, or
+`webviews.reload({ label })` for children. Each accepts an optional
+`windowId`, rejects `main`, and returns WebView info like `navigate`.
+An empty history in the requested direction is a successful no-op.
+`webviews.list()` keeps `url` as the last SDK target and adds `currentUrl`,
+`canGoBack`, and `canGoForward` for committed state.
+
+Listen on `main` for `webview:navigate` with `windowId`, `label`, `url`,
+`canGoBack`, and `canGoForward` when any of the last three changes.
+`webview:new-window` carries `windowId`, `label`, and `url` for a user
+request to open an allowed HTTP(S) page from a listed child. The host
+refuses the window. System handoffs emit no event. Children never receive
+either event. See [WebViews](/docs/webviews#links-that-open-a-new-window)
+for WKWebView's scripted link limitation.
+
+Use `visible: false` at creation or call
+`window.zero.views.setVisible({ label: "preview", visible: false })`
+with the `view` permission. Show the same page with `visible: true`.
+`views.update` accepts the same flag and `views.list()` reports it.
+Only children support this visibility change.
 
 If `windowId` is omitted, the runtime uses the window that sent the bridge message. If provided, `windowId` must match that same calling window. Child WebViews are isolated by default and receive `window.zero` only when created with `bridge: true`. The startup WebView is always listed as `main`; that label is reserved and cannot be used for child WebView creation.
 

@@ -98,7 +98,7 @@ pub fn plan(policy: Policy, runtime: anytype, mode: Mode, options: Options) Prog
         at += 192;
     }
     for (runtime.webviews[0..runtime.webview_count]) |*view| {
-        writeView(&request, at, view, true, true);
+        writeView(&request, at, view, view.visible, true);
         at += 192;
     }
     var output: [32 + (platform.max_views + platform.max_webviews + 1) * 8]u8 = @splat(0xa5);
