@@ -60,11 +60,21 @@ for(const name of ['webview:navigate','webview:new-window']) zero.on(name,()=>se
 if(performance.getEntriesByType('navigation')[0].type==='reload') send('reload:'+location.pathname)
 if(location.pathname==='/a') setTimeout(()=>{window.open('/auto');send('timer')},50)
 </script>)HTML";
-    const std::string response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: " +
-        std::to_string(body.size()) + "\r\n\r\n" + body;
+    const auto page = [](const char *status, const std::string &html) {
+        return std::string("HTTP/1.1 ") + status + "\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: " +
+            std::to_string(html.size()) + "\r\n\r\n" + html;
+    };
+    const std::string response = page("200 OK", body);
+    // A site's own error page whose image never arrives. Its address and
+    // history count as soon as the view switches to it.
+    const std::string unfinished = page("404 Not Found", body + "<img src='/hang'>");
+    std::vector<SOCKET> hanging;
     for (;;) {
         SOCKET client = accept(listener, nullptr, nullptr);
-        if (client == INVALID_SOCKET) return;
+        if (client == INVALID_SOCKET) {
+            for (SOCKET held : hanging) closesocket(held);
+            return;
+        }
         DWORD timeout = 1000;
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof(timeout));
         char request[4096];
@@ -75,7 +85,13 @@ if(location.pathname==='/a') setTimeout(()=>{window.open('/auto');send('timer')}
             received += count;
         }
         if (received > 0) {
-            if (online) send(client, response.data(), static_cast<int>(response.size()), 0);
+            const bool hang = received >= 9 && memcmp(request, "GET /hang", 9) == 0;
+            if (hang) {
+                hanging.push_back(client);
+                continue;
+            }
+            const auto &reply = received >= 7 && memcmp(request, "GET /b ", 7) == 0 ? unfinished : response;
+            if (online) send(client, reply.data(), static_cast<int>(reply.size()), 0);
             else if (received >= 7 && memcmp(request, "GET /a ", 7) == 0) {
                 // Hold the first request until its failure observer is installed.
                 attempted = true;

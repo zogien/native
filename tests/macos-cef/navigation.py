@@ -8,11 +8,18 @@ import threading
 
 
 class Page(BaseHTTPRequestHandler):
+    """A site's own 404 page whose image never arrives: its address and
+    history count as soon as the view switches to it."""
+    done = threading.Event()
+
     def do_GET(self):
-        self.send_response(200)
+        if self.path == "/hang":
+            self.done.wait()
+            return
+        self.send_response(404)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
-        self.wfile.write(b'<!doctype html><link rel="icon" href="data:,"><title>History</title>')
+        self.wfile.write(b'<!doctype html><link rel="icon" href="data:,"><title>History</title><img src="/hang">')
 
 
 cef = Path(sys.argv[1]).resolve()
@@ -48,5 +55,6 @@ with tempfile.TemporaryDirectory(dir=".zig-cache") as directory:
                 "--disable-background-networking", "--disable-component-update",
             ], check=True, timeout=45)
         finally:
+            Page.done.set()
             server.shutdown()
             listener.join()

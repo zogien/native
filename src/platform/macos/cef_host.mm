@@ -2961,11 +2961,33 @@ void NativeSdkCefClient::CancelPermissions() {
     for (NativeSdkCefPermission *request in prompts_.allObjects) [request finish:CEF_PERMISSION_RESULT_DISMISS];
 }
 
+// The current entry's neighbors. CefBrowser::CanGoBack and CanGoForward are
+// copies that can lag behind while the page still loads its resources.
+class NativeSdkCefHistory final : public CefNavigationEntryVisitor {
+public:
+    static CefRefPtr<NativeSdkCefHistory> Read(CefRefPtr<CefBrowser> browser) {
+        CefRefPtr<NativeSdkCefHistory> history = new NativeSdkCefHistory();
+        browser->GetHost()->GetNavigationEntries(history, true);
+        return history;
+    }
+    bool Visit(CefRefPtr<CefNavigationEntry>, bool, int index, int total) override {
+        back = index > 0;
+        forward = index + 1 < total;
+        return false;
+    }
+    bool back = false;
+    bool forward = false;
+
+private:
+    IMPLEMENT_REFCOUNTING(NativeSdkCefHistory);
+};
+
 void NativeSdkCefClient::ReportNavigation(CefRefPtr<CefBrowser> browser, const std::string& url) {
     if (webview_key_.empty() || !committed_ || load_failed_ || url.empty() || host_.didShutdown) return;
     NSString *key = [NSString stringWithUTF8String:webview_key_.c_str()];
     if (![host_ webViewGeneration:webview_generation_ matchesKey:key] || [host_.closingWebViewKeys containsObject:key]) return;
-    bool back = browser->CanGoBack(), forward = browser->CanGoForward();
+    const auto history = NativeSdkCefHistory::Read(browser);
+    const bool back = history->back, forward = history->forward;
     if (reported_url_ == url && reported_back_ == back && reported_forward_ == forward) return;
     reported_url_ = url;
     reported_back_ = back;
@@ -2983,12 +3005,14 @@ void NativeSdkCefClient::ReportNavigation(CefRefPtr<CefBrowser> browser, const s
 // when loading settles in case Chromium changed only the forward list.
 void NativeSdkCefClient::OnAddressChange(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, const CefString& url) {
     if (!frame->IsMain() || webview_key_.empty()) return;
-    // CanGoBack and CanGoForward still describe the old entry inside
-    // OnAddressChange. Read both together on the next UI turn.
+    // Report on the next UI turn, outside Chromium's navigation callbacks,
+    // but without waiting for the page's resources. A later change reports itself.
     CefRefPtr<NativeSdkCefClient> client(this);
     const auto address = url.ToString();
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (browser->IsValid() && !browser->IsLoading()) client->ReportNavigation(browser, address);
+        if (!browser->IsValid()) return;
+        auto main = browser->GetMainFrame();
+        if (main && main->GetURL().ToString() == address) client->ReportNavigation(browser, address);
     });
 }
 
@@ -3838,7 +3862,8 @@ int native_sdk_appkit_webview_action(native_sdk_appkit_host_t *host, uint64_t wi
             // Chromium's toolbar actions can skip entries created without
             // user activation in either direction. Traverse one entry.
             const bool back = action == NATIVE_SDK_GO_BACK;
-            if (back ? browser->CanGoBack() : browser->CanGoForward()) {
+            const auto history = NativeSdkCefHistory::Read(browser);
+            if (back ? history->back : history->forward) {
                 auto frame = browser->GetMainFrame();
                 if (frame) frame->ExecuteJavaScript(back ? "history.back()" : "history.forward()", "", 0);
             }

@@ -6694,6 +6694,9 @@ template <> struct WebView2HandlerIid<ICoreWebView2WebResourceRequestedEventHand
 template <> struct WebView2HandlerIid<ICoreWebView2NavigationStartingEventHandler> {
     static const GUID &value() { return kNativeSdkIID_NavigationStartingHandler; }
 };
+template <> struct WebView2HandlerIid<ICoreWebView2ContentLoadingEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2ContentLoadingEventHandler; }
+};
 template <> struct WebView2HandlerIid<ICoreWebView2NavigationCompletedEventHandler> {
     static const GUID &value() { return IID_ICoreWebView2NavigationCompletedEventHandler; }
 };
@@ -8437,9 +8440,11 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 args->put_Cancel(TRUE);
                                 return S_OK;
                             }).Get(), &token);
-                        // SourceChanged also fires for provisional and error pages.
-                        // Wait for the matching success for document loads. History
-                        // API changes need no load and can change just the flags.
+                        // SourceChanged also fires for provisional and error pages,
+                        // and NavigationCompleted waits for every resource and fails
+                        // for a site's own 404 page. ContentLoading marks the switch
+                        // to the new page; the HistoryChanged after it has the flags.
+                        // History API changes need no load.
                         if (found->second.label != "main") {
                             auto changed = [host, key, lifetime, generation](bool same_document) -> HRESULT {
                                 auto alive = lifetime.lock();
@@ -8462,6 +8467,22 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                         return changed(true);
                                     return S_OK;
                                 }).Get(), &token);
+                            engine->add_ContentLoading(Callback<ICoreWebView2ContentLoadingEventHandler>(
+                                [host, key, lifetime, generation](ICoreWebView2 *, ICoreWebView2ContentLoadingEventArgs *args) -> HRESULT {
+                                    auto alive = lifetime.lock();
+                                    if (!alive || !alive->alive || !args) return S_OK;
+                                    WebViewCallbackScope scope(host);
+                                    auto view = host->webviews.find(key);
+                                    UINT64 id = 0;
+                                    BOOL error_page = TRUE;
+                                    if (view == host->webviews.end() || view->second.engine_generation != generation ||
+                                        FAILED(args->get_NavigationId(&id)) || id != view->second.pending_navigation ||
+                                        FAILED(args->get_IsErrorPage(&error_page)) || error_page) return S_OK;
+                                    view->second.pending_navigation = 0;
+                                    view->second.committed = true;
+                                    view->second.same_document = false;
+                                    return S_OK;
+                                }).Get(), &token);
                             engine->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
                                 [host, key, lifetime, generation](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
                                     auto alive = lifetime.lock();
@@ -8469,15 +8490,13 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                     WebViewCallbackScope scope(host);
                                     auto view = host->webviews.find(key);
                                     UINT64 id = 0;
-                                    if (view == host->webviews.end() || view->second.engine_generation != generation ||
-                                        FAILED(args->get_NavigationId(&id)) || id != view->second.pending_navigation) return S_OK;
-                                    view->second.pending_navigation = 0;
                                     BOOL success = FALSE;
-                                    if (SUCCEEDED(args->get_IsSuccess(&success)) && success) {
-                                        view->second.committed = true;
-                                        view->second.same_document = false;
+                                    if (view == host->webviews.end() || view->second.engine_generation != generation ||
+                                        FAILED(args->get_NavigationId(&id))) return S_OK;
+                                    // Still pending: it ended before any page switched.
+                                    if (id == view->second.pending_navigation) view->second.pending_navigation = 0;
+                                    else if (SUCCEEDED(args->get_IsSuccess(&success)) && success)
                                         reportNavigation(host, key, view->second);
-                                    }
                                     return S_OK;
                                 }).Get(), &token);
                         }

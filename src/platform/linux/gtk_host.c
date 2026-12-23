@@ -193,6 +193,9 @@ typedef struct native_sdk_gtk_webview {
     int reported_back;
     int reported_forward;
     int provisional;
+    /* 1 once a load failed, 2 while the error page WebKitGTK then loads
+     * under the failed URL is starting or shown. It is no navigation. */
+    int error_page;
 } native_sdk_gtk_webview_t;
 
 typedef struct native_sdk_gtk_native_view {
@@ -3548,7 +3551,7 @@ static void native_sdk_report_navigation(WebKitWebView *view, GParamSpec *proper
     uint64_t window_id;
     const char *label = native_sdk_webview_identity(win->host, view, &window_id);
     native_sdk_gtk_webview_t *child = native_sdk_find_webview(win, label);
-    if (!child || child->provisional) return;
+    if (!child || child->provisional || child->error_page) return;
     WebKitBackForwardListItem *item = webkit_back_forward_list_get_current_item(webkit_web_view_get_back_forward_list(view));
     const char *uri = item ? webkit_back_forward_list_item_get_uri(item) : NULL;
     if (!uri || g_strcmp0(uri, webkit_web_view_get_uri(view))) return;
@@ -3571,12 +3574,29 @@ static void native_sdk_child_load_changed(WebKitWebView *view, WebKitLoadEvent e
     uint64_t id;
     native_sdk_gtk_webview_t *child = native_sdk_find_webview(win, native_sdk_webview_identity(win->host, view, &id));
     if (!child) return;
-    if (event == WEBKIT_LOAD_STARTED) child->provisional = 1;
+    if (event == WEBKIT_LOAD_STARTED) {
+        child->provisional = 1;
+        child->error_page = child->error_page == 1 ? 2 : 0;
+    }
     if (event == WEBKIT_LOAD_COMMITTED) {
         child->provisional = 0;
         native_sdk_report_navigation(view, NULL, win);
     }
     if (event == WEBKIT_LOAD_FINISHED) child->provisional = 0;
+}
+
+/* WebKitGTK shows an error page for every failure but these: a cancelled
+ * load, and one the policy decision or a media player took over. */
+static gboolean native_sdk_child_load_failed(WebKitWebView *view, WebKitLoadEvent event, const char *uri, GError *error, gpointer data) {
+    (void)event;
+    (void)uri;
+    native_sdk_gtk_window_t *win = data;
+    uint64_t id;
+    native_sdk_gtk_webview_t *child = native_sdk_find_webview(win, native_sdk_webview_identity(win->host, view, &id));
+    if (child && !g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED) &&
+        !g_error_matches(error, WEBKIT_POLICY_ERROR, WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE) &&
+        !g_error_matches(error, WEBKIT_MEDIA_ERROR, WEBKIT_MEDIA_ERROR_WILL_HANDLE_LOAD)) child->error_page = 1;
+    return FALSE;
 }
 
 static void native_sdk_history_changed(WebKitBackForwardList *list, WebKitBackForwardListItem *added, GList *removed, gpointer data) {
@@ -6986,6 +7006,7 @@ int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_i
     g_signal_connect(web_view, "web-process-terminated", G_CALLBACK(native_sdk_web_process_terminated), win);
     webview->provisional = 1;
     g_signal_connect(web_view, "load-changed", G_CALLBACK(native_sdk_child_load_changed), win);
+    g_signal_connect(web_view, "load-failed", G_CALLBACK(native_sdk_child_load_failed), win);
     g_signal_connect(web_view, "notify::uri", G_CALLBACK(native_sdk_report_navigation), win);
     g_object_set_data(G_OBJECT(web_view), "native-sdk-history-window", win);
     g_signal_connect_object(webkit_web_view_get_back_forward_list(web_view), "changed",
