@@ -136,6 +136,23 @@ static NSString *policyNote(NSString *shown) {
     return [NSString stringWithFormat:@"native-sdk: blocked a new window for %@: security.navigation.external_links does not allow it\n", shown];
 }
 
+static void checkChildNavigation(WKWebView *child, NSString *target) {
+    // WKWebView can publish the URL and clear loading before it publishes
+    // the new title. Wait for all three on the original view. A system
+    // open is already a failure, even if the navigation never completes.
+    BOOL (^loaded)(void) = ^BOOL{
+        return !child.loading && [child.URL.absoluteString isEqual:target] && [child.title isEqual:@"Other page"];
+    };
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15];
+    while (!loaded() && !opened.count && deadline.timeIntervalSinceNow > 0) spin(0.015);
+    NSString *state = [NSString stringWithFormat:@"child navigation: URL=%@ loading=%d title=\"%@\"\n"
+        @"child navigation: system opens=%zu URLs=[%@]", child.URL, child.loading, child.title,
+        opened.count, [opened componentsJoinedByString:@", "]];
+    dprintf(loaded() && !opened.count ? STDOUT_FILENO : consoleFd, "%s\n", state.UTF8String);
+    check(opened.count == 0, @"child link must not open a system browser");
+    check(loaded(), @"child loaded the other site in place");
+}
+
 /* Run one request, then check what it opened, noted and navigated. */
 static void request(WKWebView *view, NSString *name, NSString *script, id result, NSString *sent, NSString *note) {
     [opened removeAllObjects];
@@ -214,8 +231,7 @@ int main(void) {
         request(view, @"main stays put", link, nil, target, nil);
         [opened removeAllObjects];
         eval(child, link);
-        waitFor(@"cross-origin child navigation", ^BOOL{ return [child.URL.absoluteString isEqual:target] && !child.loading; });
-        check([child.title isEqual:@"Other page"] && opened.count == 0, @"child loaded the other site in place");
+        checkChildNavigation(child, target);
         check(![host navigateWebViewInWindow:1 label:@"browser" url:@"zero://app"], @"child wildcard excludes assets");
         native_sdk_appkit_set_webview_security(handle, NULL, 0);
         check([NSApp.windows filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"visible == YES"]].count == 1, @"no other window opened");
