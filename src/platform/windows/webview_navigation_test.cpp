@@ -11,18 +11,29 @@ template <> struct WebView2HandlerIid<ICoreWebView2CallDevToolsProtocolMethodCom
 
 Host *fixture;
 std::string origin;
+HANDLE drop_request;
 std::atomic<bool> online{false}, attempted{false};
+// Publish snapshots for the watchdog without reading WebView2 objects
+// from a different thread.
+std::atomic<bool> main_ready{false}, child_ready{false}, first_failed{false};
+std::atomic<UINT64> pending{0};
 std::atomic<int> step{0};
 int navigations = 0, popups = 0, reloads = 0;
 int main_navigations = 0, main_popups = 0;
-bool main_ready = false;
 bool timer_ran = false, saved = false, restored = false, main_clicked = false;
 std::string current;
 bool back, forward;
 
 void require(bool ok, const char *message) {
     if (ok) return;
-    fprintf(stderr, "FAIL at step %d: %s\n", step.load(), message);
+    const int current_step = step.load();
+    fprintf(stderr, "FAIL at step %d: %s\n", current_step, message);
+    if (!current_step) {
+        fprintf(stderr, "main_ready=%d child_ready=%d attempted=%d pending_navigation=%llu first_failed=%d\n",
+            main_ready.load(), child_ready.load(), attempted.load(),
+            static_cast<unsigned long long>(pending.load()), first_failed.load());
+    }
+    fflush(stderr);
     ExitProcess(1);
 }
 
@@ -35,6 +46,7 @@ void serve(SOCKET listener) {
 <input id="text" style="position:absolute;top:130px">
 <script>
 function send(s){chrome.webview.postMessage(s)}
+if(!window.zero) send('child bridge missing')
 for(const name of ['webview:navigate','webview:new-window']) zero.on(name,()=>send('leaked'))
 if(performance.getEntriesByType('navigation')[0].type==='reload') send('reload:'+location.pathname)
 if(location.pathname==='/a') setTimeout(()=>{window.open('/auto');send('timer')},50)
@@ -47,9 +59,19 @@ if(location.pathname==='/a') setTimeout(()=>{window.open('/auto');send('timer')}
         DWORD timeout = 1000;
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof(timeout));
         char request[4096];
-        if (recv(client, request, sizeof(request), 0) > 0) {
+        int received = 0;
+        while (received < 7) {
+            int count = recv(client, request + received, sizeof(request) - received, 0);
+            if (count <= 0) break;
+            received += count;
+        }
+        if (received > 0) {
             if (online) send(client, response.data(), static_cast<int>(response.size()), 0);
-            else attempted = true;
+            else if (received >= 7 && memcmp(request, "GET /a ", 7) == 0) {
+                // Hold the first request until its failure observer is installed.
+                attempted = true;
+                require(WaitForSingleObject(drop_request, 30000) == WAIT_OBJECT_0, "waiting to drop the offline request");
+            }
         }
         closesocket(client);
     }
@@ -78,33 +100,73 @@ void visible(bool value) {
     require(!!(GetWindowLongPtrW(child.hwnd, GWL_STYLE) & WS_VISIBLE) == value, "hit testing follows visibility");
 }
 
-void bridge(void *, uint64_t, const char *, size_t, const char *bytes, size_t length, const char *, size_t) {
+void bridge(void *, uint64_t, const char *label, size_t label_len, const char *bytes, size_t length, const char *, size_t) {
     std::string message(bytes, length);
     if (message == "timer") timer_ran = true;
-    else if (message == "ready") main_ready = true;
-    else if (message == "webview:navigate") ++main_navigations;
+    else if (message == "ready") {
+        require(!main_ready && std::string(label, label_len) == "main", "main page ready once");
+        const auto url = origin + "/a";
+        require(native_sdk_windows_create_webview(fixture, 1, "browser", 7, url.c_str(), url.size(), 0, 0, 320, 220, 1, 0, 1), "child");
+        main_ready = true;
+    } else if (message == "webview:navigate") ++main_navigations;
     else if (message == "webview:new-window") ++main_popups;
     else if (message == "reload:/b") ++reloads;
     else if (message == "saved") saved = true;
     else if (message == "restored") restored = true;
     else if (message == "main") main_clicked = true;
-    else require(false, "wrong page reloaded, state lost, or child received a private event");
+    else {
+        fprintf(stderr, "Unexpected message from %.*s: %s\n", static_cast<int>(label_len), label, message.c_str());
+        require(false, "unexpected bridge message");
+    }
 }
 
 void expectPage(const char *path, bool can_back, bool can_forward, int count) {
+    if (current != origin + path || back != can_back || forward != can_forward || navigations != count)
+        fprintf(stderr, "Got %s back=%d forward=%d count=%d\n", current.c_str(), back, forward, navigations);
     require(current == origin + path && back == can_back && forward == can_forward, "committed URL and history flags");
     require(navigations == count, "one event per state change");
 }
 
+// Observe the matching completion directly. A zero pending ID on its own
+// could also mean the child hasn't started loading yet.
+void observeFailure(ChildWebView &child) {
+    const UINT64 first = child.pending_navigation;
+    require(first != 0, "first request has a pending navigation");
+    EventRegistrationToken token{};
+    require(SUCCEEDED(child.webview->add_NavigationCompleted(
+        Callback<ICoreWebView2NavigationCompletedEventHandler>(
+            [first](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
+                UINT64 id = 0;
+                require(SUCCEEDED(args->get_NavigationId(&id)), "read navigation ID");
+                if (id != first) return S_OK;
+                BOOL success = TRUE;
+                require(SUCCEEDED(args->get_IsSuccess(&success)) && !success, "first navigation must fail");
+                first_failed = true;
+                return S_OK;
+            }).Get(), &token)), "observe initial navigation failure");
+    require(SetEvent(drop_request), "release the offline request");
+}
+
 VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
+    if (!main_ready) return;
     auto &child = fixture->webviews.at(webViewKey(1, "browser"));
     switch (step.load()) {
-        case 0:
-            if (!main_ready || !attempted || child.pending_navigation) return;
+        case 0: {
+            child_ready = child.webview != nullptr;
+            pending = child.pending_navigation;
+            if (!child_ready || !attempted) return;
+            static bool observing = false;
+            if (!observing) {
+                observeFailure(child);
+                observing = true;
+                return;
+            }
+            if (!first_failed || child.pending_navigation) return;
             require(!navigations && !child.committed, "failed first page emitted nothing");
             online = true;
             action(NATIVE_SDK_RELOAD);
             break;
+        }
         case 1:
             if (!navigations || !timer_ran) return;
             expectPage("/a", false, false, 1);
@@ -177,14 +239,19 @@ VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
 void event(void *, const WindowsEvent *e) {
     if (e->kind == kStart) {
         const char html[] = R"HTML(<body style="height:100vh" onclick="chrome.webview.postMessage('main')">main<script>
+            if (!window.zero) chrome.webview.postMessage('main bridge missing');
             for (const name of ['webview:navigate','webview:new-window'])
                 zero.on(name, () => chrome.webview.postMessage(name));
             chrome.webview.postMessage('ready');
         </script></body>)HTML";
-        require(native_sdk_windows_load_window_webview(fixture, 1, html, sizeof(html)-1, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0), "main");
-        const auto url = origin + "/a";
-        require(native_sdk_windows_create_webview(fixture, 1, "browser", 7, url.c_str(), url.size(), 0, 0, 320, 220, 1, 0, 1), "child");
+        require(native_sdk_windows_load_window_webview(fixture, 1, html, sizeof(html) - 1, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0) == 1, "main");
+        const auto &main = fixture->webviews.at(webViewKey(1, "main"));
+        require(webViewAllowsNavigation(fixture, main, "data:text/html,main"), "main policy allows inline HTML");
         require(SetTimer(nullptr, 0, 50, advance) != 0, "driver");
+    } else if (e->kind == kWebViewProcessGone) {
+        fprintf(stderr, "WebView %.*s exited: reason=%d code=%lld\n", static_cast<int>(e->view_label_len),
+            e->view_label, e->process_gone_reason, static_cast<long long>(e->process_code));
+        require(false, "WebView process failed");
     } else if (e->kind == kWebViewNavigation || e->kind == kWebViewNewWindow) {
         require(e->window_id == 1 && std::string(e->view_label, e->view_label_len) == "browser", "child identity");
         std::string url(e->webview_url, e->webview_url_len);
@@ -214,12 +281,18 @@ int main() {
     require(bind(listener, reinterpret_cast<sockaddr *>(&addr), length) == 0 && listen(listener, 8) == 0 &&
         getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &length) == 0, "loopback");
     origin = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
-    std::thread server(serve, listener);
+    drop_request = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    require(done && drop_request, "startup events");
+    std::thread server(serve, listener);
     std::thread watchdog([done] { require(WaitForSingleObject(done, 90000) == WAIT_OBJECT_0, "timeout"); });
     fixture = native_sdk_windows_create("history", 7, "History", 7, "dev.native.history", 18,
         nullptr, 0, "main", 4, 0, 0, 640, 480, 0, 0, 0, 1, 0, 0, 0, 2, 0);
     require(fixture != nullptr, "create host");
+    // NavigateToString uses the inline origin. A listed child's policy
+    // grants nothing to the main page that installs the event listeners.
+    const char main_origin[] = "zero://inline";
+    native_sdk_windows_set_security_policy(fixture, main_origin, sizeof(main_origin) - 1, nullptr, 0, 0);
     const char *origins[] = {origin.c_str()};
     const native_sdk_webview_policy_t policy = {"browser", origins, 1, {}};
     native_sdk_windows_set_webview_security(fixture, &policy, 1);
@@ -229,6 +302,7 @@ int main() {
     native_sdk_windows_destroy(fixture);
     closesocket(listener);
     server.join();
+    CloseHandle(drop_request);
     WSACleanup();
     SetEvent(done);
     watchdog.join();
