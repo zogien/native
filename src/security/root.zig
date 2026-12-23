@@ -27,9 +27,98 @@ pub const NavigationPolicy = struct {
     external_links: ExternalLinkPolicy = .{},
 };
 
+/// How a page's request for one permission is answered (an entry of the
+/// manifest's `webview.permissions`). Hosts take it by these values.
+pub const WebViewPermissionPolicy = enum(u8) {
+    /// The user is asked: in the engine's own prompt where it has one,
+    /// otherwise in one the SDK shows.
+    ask = 0,
+    allow = 1,
+    deny = 2,
+};
+
+/// The manifest's `webview.permissions`: one policy per permission a page
+/// can request. Requests outside these kinds keep the engine's default.
+pub const WebViewPermissions = struct {
+    camera: WebViewPermissionPolicy = .ask,
+    microphone: WebViewPermissionPolicy = .ask,
+    geolocation: WebViewPermissionPolicy = .ask,
+    notifications: WebViewPermissionPolicy = .ask,
+    clipboard_read: WebViewPermissionPolicy = .ask,
+};
+
+pub const WebViewPermissionOverrides = struct {
+    camera: ?WebViewPermissionPolicy = null,
+    microphone: ?WebViewPermissionPolicy = null,
+    geolocation: ?WebViewPermissionPolicy = null,
+    notifications: ?WebViewPermissionPolicy = null,
+    clipboard_read: ?WebViewPermissionPolicy = null,
+
+    pub fn resolve(self: WebViewPermissionOverrides, app: WebViewPermissions) WebViewPermissions {
+        var result: WebViewPermissions = .{};
+        inline for (std.meta.fields(WebViewPermissions)) |field| {
+            const inherited = @field(app, field.name);
+            @field(result, field.name) = @field(self, field.name) orelse
+                if (inherited == .allow) .ask else inherited;
+        }
+        return result;
+    }
+};
+
+pub const WebViewPolicy = struct {
+    label: []const u8,
+    allowed_origins: []const []const u8,
+    permissions: WebViewPermissionOverrides = .{},
+
+    /// A child wildcard grants web navigation only. blob:, data: and
+    /// about: URLs, which pages make themselves, pass with any list.
+    /// Keep this in sync with platform/webview_policy.h.
+    pub fn allowsUrl(self: WebViewPolicy, url: []const u8) bool {
+        const scheme = urlScheme(url) orelse return false;
+        if (std.mem.indexOfScalar(u8, url, 0) != null) return false;
+        const web = isWebScheme(scheme);
+        for ([_][]const u8{ "about", "data", "blob" }) |page| if (std.ascii.eqlIgnoreCase(scheme, page)) return true;
+        const rest = url[scheme.len + 1 ..];
+        if (!std.mem.startsWith(u8, rest, "//") or rest.len <= 2) return false;
+        const origin = url[0 .. std.mem.indexOfAnyPos(u8, url, scheme.len + 3, "/?#") orelse url.len];
+        for (self.allowed_origins) |entry| {
+            if (std.mem.eql(u8, entry, "*")) {
+                if (web) return true;
+            } else if (std.mem.eql(u8, entry, origin) or std.mem.eql(u8, entry, url)) {
+                return true;
+            } else if (std.mem.endsWith(u8, entry, "*")) {
+                const prefix = entry[0 .. entry.len - 1];
+                if (externalWildcardPrefixValid(prefix) and std.mem.startsWith(u8, url, prefix)) return true;
+            }
+        }
+        return false;
+    }
+};
+
 pub const Policy = struct {
     permissions: []const []const u8 = &.{},
     navigation: NavigationPolicy = .{},
+    webviews: []const WebViewPolicy = &.{},
+
+    pub fn webView(self: Policy, label: []const u8) ?WebViewPolicy {
+        if (std.mem.eql(u8, label, "main")) return null;
+        for (self.webviews) |view| {
+            if (std.mem.eql(u8, view.label, label)) return view;
+        }
+        return null;
+    }
+
+    /// The origin bridge policies judge a message by. Hosts report
+    /// `zero://inline` for a document with no origin of its own, and an
+    /// outside site can turn into one, such as a `blob:null` page. In a
+    /// listed child that is the app's inline content only when the child's
+    /// own list names it; otherwise it is "null", as the web writes it.
+    pub fn bridgeOrigin(self: Policy, label: []const u8, origin: []const u8) []const u8 {
+        const view = self.webView(label) orelse return origin;
+        if (!std.mem.eql(u8, origin, "zero://inline")) return origin;
+        for (view.allowed_origins) |entry| if (std.mem.eql(u8, entry, origin)) return origin;
+        return "null";
+    }
 };
 
 pub fn hasPermission(grants: []const []const u8, permission: []const u8) bool {
@@ -213,4 +302,51 @@ test "external URL entries never allow script, data, local or app URLs" {
     for ([_][]const u8{ "javascript:alert(1)", "JavaScript:alert(1)", "data:text/plain,x", "blob:https://example.com/0b7c6e4e", "file:///etc/passwd", "about:blank", "zero://app/index.html" }) |url| {
         try std.testing.expect(!allowsExternalUrl(policy, url));
     }
+}
+
+test "WebView permission overrides only inherit ask and deny" {
+    inline for (std.meta.fields(WebViewPermissions)) |field| {
+        for ([_]WebViewPermissionPolicy{ .ask, .deny, .allow }) |global| {
+            var app: WebViewPermissions = .{};
+            @field(app, field.name) = global;
+            var overrides: WebViewPermissionOverrides = .{};
+            try std.testing.expectEqual(if (global == .allow) WebViewPermissionPolicy.ask else global, @field(overrides.resolve(app), field.name));
+            for ([_]WebViewPermissionPolicy{ .ask, .deny, .allow }) |answer| {
+                @field(overrides, field.name) = answer;
+                try std.testing.expectEqual(answer, @field(overrides.resolve(app), field.name));
+            }
+        }
+    }
+}
+
+test "WebView wildcards are scoped to web and page-created schemes" {
+    const view: WebViewPolicy = .{ .label = "browser", .allowed_origins = &.{"*"} };
+    for ([_][]const u8{ "http://example.com", "HTTPS://example.org/path", "blob:null/abc", "data:text/plain,hi", "about:blank" }) |url|
+        try std.testing.expect(view.allowsUrl(url));
+    for ([_][]const u8{ "zero://app", "file:///", "mailto:user@example.com", "zoommtg://example.com", "javascript:void(0)" }) |url|
+        try std.testing.expect(!view.allowsUrl(url));
+    try std.testing.expect(allowsOrigin(&.{"*"}, "zero://app"));
+}
+
+test "WebView policies match origins and web path prefixes at boundaries" {
+    const view: WebViewPolicy = .{ .label = "docs", .allowed_origins = &.{ "https://example.com", "https://docs.example.org/guide/*", "zero://app" } };
+    try std.testing.expect(view.allowsUrl("https://example.com?tab=3"));
+    try std.testing.expect(view.allowsUrl("https://docs.example.org/guide/start"));
+    try std.testing.expect(view.allowsUrl("zero://app/index.html"));
+    try std.testing.expect(!view.allowsUrl("https://example.com.other"));
+    try std.testing.expect(!view.allowsUrl("https://docs.example.org/guides"));
+    try std.testing.expect(!view.allowsUrl("zero://inline"));
+    for ([_][]const u8{ "blob:https://example.com/id", "blob:null/id", "data:text/csv,a", "about:srcdoc" }) |url|
+        try std.testing.expect(view.allowsUrl(url));
+}
+
+test "a listed child's opaque documents are not the app's inline content" {
+    const policy: Policy = .{ .webviews = &.{
+        .{ .label = "browser", .allowed_origins = &.{"*"} },
+        .{ .label = "panel", .allowed_origins = &.{"zero://inline"} },
+    } };
+    try std.testing.expectEqualStrings("null", policy.bridgeOrigin("browser", "zero://inline"));
+    try std.testing.expectEqualStrings("https://example.com", policy.bridgeOrigin("browser", "https://example.com"));
+    for ([_][]const u8{ "panel", "main", "other" }) |label|
+        try std.testing.expectEqualStrings("zero://inline", policy.bridgeOrigin(label, "zero://inline"));
 }

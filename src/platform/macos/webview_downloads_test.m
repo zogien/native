@@ -305,6 +305,38 @@ static void checkDownloads(NativeSdkAppKitHost *host, WKWebView *view) API_AVAIL
     assertBytes(chosen, @"saved bytes");
 }
 
+static void checkChildPolicy(NativeSdkAppKitHost *host, WKWebView *main) API_AVAILABLE(macos(11.3)) {
+    const char *origins[] = { "*" };
+    const native_sdk_webview_policy_t policy = { "browser", origins, 1, {0, 2, 0, 0, 0} };
+    native_sdk_appkit_host_t *handle = (__bridge native_sdk_appkit_host_t *)host;
+    native_sdk_appkit_set_webview_security(handle, &policy, 1);
+    setPolicies(host, 1, 1, 1);
+    [host setAllowedNavigationOrigins:@[@"zero://app"] externalURLs:@[] externalAction:0];
+    assert([host createWebViewInWindow:1 label:@"browser" url:[origin stringByAppendingString:@"/page"]
+            x:0 y:0 width:420 height:280 layer:1 transparent:NO bridgeEnabled:NO windowDragRegions:NO]);
+    WKWebView *child = [host existingWebViewInWindow:1 label:@"browser"];
+    waitFor(@"browser", ^BOOL{ return [child.title isEqual:@"Downloads"] && !child.loading; });
+    if (@available(macOS 12.0, *)) {
+        for (WKWebView *view in @[main, child]) {
+            __block int calls = 0;
+            [view.UIDelegate webView:view requestMediaCapturePermissionForOrigin:nil initiatedByFrame:nil type:WKMediaCaptureTypeCamera
+                     decisionHandler:^(WKPermissionDecision answer) {
+                         assert(answer == (view == main ? WKPermissionDecisionGrant : WKPermissionDecisionPrompt));
+                         calls++;
+                     }];
+            assert(calls == 1);
+        }
+    }
+    uint64_t identifier = host.lastDownloadId + 1;
+    eval(child, @"link('/attachment')");
+    NSURL *file = [folder URLByAppendingPathComponent:@"report (2).txt"];
+    expect(identifier, @"browser", [origin stringByAppendingString:@"/attachment"], file, NativeSdkDownloadCompleted);
+    assertBytes(file, @"saved bytes");
+    assert([host closeWebViewInWindow:1 label:@"browser"]);
+    native_sdk_appkit_set_webview_security(handle, NULL, 0);
+    setPolicies(host, 0, 0, 0);
+}
+
 static void checkFileNavigations(NativeSdkAppKitHost *host, WKWebView *view) {
     NSURL *image = [folder URLByAppendingPathComponent:@"pixel.png"];
     NSData *png = [[NSData alloc] initWithBase64EncodedString:
@@ -423,6 +455,7 @@ int main(void) {
             WKWebView *view = loadView(host, @"main");
             if (@available(macOS 12.0, *)) checkPermissions(host, view);
             checkDownloads(host, view);
+            checkChildPolicy(host, view);
             checkCloseFromStarted(host);
             checkFileNavigations(host, view);
             [host closeWindowWithId:1];

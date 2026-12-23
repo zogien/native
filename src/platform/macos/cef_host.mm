@@ -973,6 +973,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 @property(nonatomic) int downloadPolicy;
 @property(nonatomic) NativeSdkCefPolicy::Permissions permissions;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NativeSdkCefDownload *> *downloads;
+@property(nonatomic) native_sdk_webview_policies_t webViewPolicies;
 @property(nonatomic, strong) NSArray<NSString *> *allowedNavigationOrigins;
 @property(nonatomic, strong) NSArray<NSString *> *allowedExternalURLs;
 @property(nonatomic, assign) NSInteger externalLinkAction;
@@ -1013,9 +1014,9 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 - (void)setAllowedNavigationOrigins:(NSArray<NSString *> *)origins externalURLs:(NSArray<NSString *> *)externalURLs externalAction:(NSInteger)externalAction;
 - (BOOL)isInternalURL:(NSURL *)url;
 - (BOOL)isInternalURL:(NSURL *)url windowId:(uint64_t)windowId;
-- (BOOL)allowsNavigationURL:(NSURL *)url;
+- (BOOL)allowsNavigationURL:(NSURL *)url windowId:(uint64_t)windowId policy:(const native_sdk_webview_policy_t *)policy;
 - (BOOL)openExternalURLIfAllowed:(NSURL *)url;
-- (void)refuseNewWindowForURL:(NSURL *)url;
+- (void)refuseNewWindowForURL:(NSURL *)url windowId:(uint64_t)windowId policy:(const native_sdk_webview_policy_t *)policy;
 - (NSString *)resolvedWebViewURLString:(NSString *)url windowId:(uint64_t)windowId;
 - (BOOL)createWebViewInWindow:(uint64_t)windowId label:(NSString *)label url:(NSString *)url x:(double)x y:(double)y width:(double)width height:(double)height layer:(NSInteger)layer transparent:(BOOL)transparent bridgeEnabled:(BOOL)bridgeEnabled windowDragRegions:(BOOL)windowDragRegions;
 - (BOOL)setWebViewFrameInWindow:(uint64_t)windowId label:(NSString *)label x:(double)x y:(double)y width:(double)width height:(double)height;
@@ -2092,7 +2093,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     NSView *stackView = [self stackViewForWindowId:windowId];
     if (!container || !stackView) return NO;
     NSURL *targetURL = [NSURL URLWithString:url];
-    if (!targetURL || ![self allowsNavigationURL:targetURL]) return NO;
+    if (!targetURL || ![self allowsNavigationURL:targetURL windowId:windowId policy:native_sdk_webview_policy(self.webViewPolicies, label.UTF8String)]) return NO;
     NSString *resolvedURL = [self resolvedWebViewURLString:url windowId:windowId];
     if (resolvedURL.length == 0) return NO;
     NSString *key = [self webViewKeyForWindow:windowId label:label];
@@ -2155,7 +2156,7 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
 - (BOOL)navigateWebViewInWindow:(uint64_t)windowId label:(NSString *)label url:(NSString *)url {
     if (label.length == 0 || url.length == 0) return NO;
     NSURL *targetURL = [NSURL URLWithString:url];
-    if (!targetURL || ![self allowsNavigationURL:targetURL]) return NO;
+    if (!targetURL || ![self allowsNavigationURL:targetURL windowId:windowId policy:native_sdk_webview_policy(self.webViewPolicies, label.UTF8String)]) return NO;
     NSString *resolvedURL = [self resolvedWebViewURLString:url windowId:windowId];
     if (resolvedURL.length == 0) return NO;
     if ([label isEqualToString:@"main"]) {
@@ -2342,7 +2343,18 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
     return prefix.length > 0 && [absolute hasPrefix:prefix];
 }
 
-- (BOOL)allowsNavigationURL:(NSURL *)url {
+- (BOOL)allowsNavigationURL:(NSURL *)url windowId:(uint64_t)windowId policy:(const native_sdk_webview_policy_t *)policy {
+    if (policy) {
+        // Bundled documents are served from file: in Chromium. Match their
+        // logical origin, including when Chromium follows a link or redirect.
+        if (url.isFileURL && [self isInternalURL:url windowId:windowId]) {
+            NSString *prefix = self.internalURLPrefixes[@(windowId)];
+            NSString *origin = self.bridgeOrigins[@(windowId)];
+            NSString *logical = [origin stringByAppendingFormat:@"/%@", [url.absoluteString substringFromIndex:prefix.length]];
+            return native_sdk_webview_allows(policy, logical.UTF8String, origin.UTF8String);
+        }
+        return native_sdk_webview_allows(policy, url.absoluteString.UTF8String, NativeSdkOriginForURL(url).UTF8String);
+    }
     if (!url) return YES;
     NSString *scheme = url.scheme.lowercaseString ?: @"";
     if (scheme.length == 0 || [scheme isEqualToString:@"about"]) return YES;
@@ -2363,13 +2375,13 @@ static void NativeSdkApplyHiddenInsetTitlebar(NSWindow *window, int titlebar_sty
  * it would from the page itself; anything else is dropped with a note on
  * stderr. Only the origin is printed, since query strings can carry tokens.
  * A blob: URL is judged by the origin inside it. */
-- (void)refuseNewWindowForURL:(NSURL *)url {
+- (void)refuseNewWindowForURL:(NSURL *)url windowId:(uint64_t)windowId policy:(const native_sdk_webview_policy_t *)policy {
     NSURL *policyURL = url;
     if ([url.scheme.lowercaseString isEqualToString:@"blob"]) {
         NSURL *inner = [NSURL URLWithString:[url.absoluteString substringFromIndex:5]];
         if (inner.scheme.length) policyURL = inner;
     }
-    const BOOL own = [self allowsNavigationURL:policyURL];
+    const BOOL own = [self allowsNavigationURL:policy ? url : policyURL windowId:windowId policy:policy];
     if (!own && [self openExternalURLIfAllowed:url]) return;
     NSString *scheme = policyURL.scheme.lowercaseString ?: @"";
     NSString *shown = scheme.length == 0 || [scheme isEqualToString:@"about"]
@@ -2830,7 +2842,7 @@ static NSString *PermissionRequester(NativeSdkChromiumHost *host, NSURL *page, N
         return host.displayName.length ? host.displayName : host.appName;
     }
     if (![@[@"http", @"https"] containsObject:page.scheme] || !page.host.length ||
-        ![NativeSdkOriginForURL(page) isEqual:NativeSdkOriginForURL(origin)] || ![host allowsNavigationURL:page]) return nil;
+        ![NativeSdkOriginForURL(page) isEqual:NativeSdkOriginForURL(origin)] || ![host allowsNavigationURL:page windowId:1 policy:nullptr]) return nil;
     return NativeSdkOriginForURL(page);
 }
 
@@ -2952,9 +2964,11 @@ void NativeSdkCefClient::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<Ce
     }
 }
 
-static BOOL DownloadAllowed(NativeSdkChromiumHost *host, const CefString& value) {
+static BOOL DownloadAllowed(NativeSdkChromiumHost *host, uint64_t windowId, const std::string& label, const CefString& value) {
     NSString *text = CefText(value);
+    const auto *policy = native_sdk_webview_policy(host.webViewPolicies, label.c_str());
     if ([text hasPrefix:@"data:"]) return YES;
+    if (policy) return [host allowsNavigationURL:[NSURL URLWithString:text] windowId:windowId policy:policy];
     if ([text hasPrefix:@"blob:"]) {
         // Chromium uses file: origins for inline and bundled documents.
         text = [text substringFromIndex:5];
@@ -2963,12 +2977,12 @@ static BOOL DownloadAllowed(NativeSdkChromiumHost *host, const CefString& value)
         }
     }
     NSURL *url = [NSURL URLWithString:text];
-    return url.scheme.length && [host allowsNavigationURL:url];
+    return url.scheme.length && [host allowsNavigationURL:url windowId:windowId policy:nullptr];
 }
 
 bool NativeSdkCefClient::CanDownload(CefRefPtr<CefBrowser>, const CefString& url, const CefString&) {
     // A manifest denial still needs an item id for its cancelled event.
-    return DownloadAllowed(host_, url);
+    return DownloadAllowed(host_, window_id_, WebViewLabel(), url);
 }
 
 bool NativeSdkCefClient::OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
@@ -2985,7 +2999,7 @@ bool NativeSdkCefClient::OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDo
     entry.transfer = pending_downloads_[identifier];
     pending_downloads_.erase(identifier);
     host_.downloads[@(identifier)] = entry;
-    if (!DownloadAllowed(host_, item->GetURL()) || host_.stopRequested || host_.didShutdown) {
+    if (!DownloadAllowed(host_, window_id_, WebViewLabel(), item->GetURL()) || host_.stopRequested || host_.didShutdown) {
         [entry end:DownloadCancelled];
         return false;
     }
@@ -3104,7 +3118,7 @@ bool NativeSdkCefClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr
     std::string url = request ? request->GetURL().ToString() : std::string();
     NSString *urlString = [[NSString alloc] initWithBytes:url.data() length:url.size() encoding:NSUTF8StringEncoding] ?: @"";
     NSURL *nsURL = [NSURL URLWithString:urlString];
-    if ([host_ allowsNavigationURL:nsURL]) return false;
+    if ([host_ allowsNavigationURL:nsURL windowId:window_id_ policy:native_sdk_webview_policy(host_.webViewPolicies, WebViewLabel().c_str())]) return false;
     if ([host_ openExternalURLIfAllowed:nsURL]) return true;
     return true;
 }
@@ -3129,7 +3143,9 @@ bool NativeSdkCefClient::OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<
     if (host_.didShutdown) return true;
     std::string url = target_url.ToString();
     NSString *urlString = [[NSString alloc] initWithBytes:url.data() length:url.size() encoding:NSUTF8StringEncoding] ?: @"";
-    [host_ refuseNewWindowForURL:urlString.length ? [NSURL URLWithString:urlString] : nil];
+    [host_ refuseNewWindowForURL:urlString.length ? [NSURL URLWithString:urlString] : nil
+                       windowId:window_id_
+                         policy:native_sdk_webview_policy(host_.webViewPolicies, WebViewLabel().c_str())];
     return true;
 }
 
@@ -3228,6 +3244,7 @@ native_sdk_appkit_host_t *native_sdk_appkit_create(const char *app_name, size_t 
 
 void native_sdk_appkit_destroy(native_sdk_appkit_host_t *host) {
     if (!host) return;
+    native_sdk_appkit_set_webview_security(host, nullptr, 0);
     CFBridgingRelease(host);
 }
 
@@ -3378,6 +3395,12 @@ void native_sdk_appkit_emit_window_event(native_sdk_appkit_host_t *host, uint64_
     NSString *nameString = name ? [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding] : @"";
     NSString *detailString = detail_json ? [[NSString alloc] initWithBytes:detail_json length:detail_json_len encoding:NSUTF8StringEncoding] : @"null";
     [object emitEventNamed:nameString ?: @"" detailJSON:detailString ?: @"null" windowId:window_id];
+}
+
+void native_sdk_appkit_set_webview_security(native_sdk_appkit_host_t *host, const native_sdk_webview_policy_t *views, size_t count) {
+    NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    native_sdk_webview_policies_t policies = { views, count };
+    object.webViewPolicies = policies;
 }
 
 void native_sdk_appkit_set_security_policy(native_sdk_appkit_host_t *host, const char *allowed_origins, size_t allowed_origins_len, const char *external_urls, size_t external_urls_len, int external_action) {

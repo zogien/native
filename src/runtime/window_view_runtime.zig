@@ -220,9 +220,16 @@ pub fn RuntimeWindowViewRuntime(comptime Runtime: type) type {
             if (!self.windows[index].info.open) return error.WindowNotFound;
         }
 
-        pub fn validateWebViewUrl(self: *Runtime, url: []const u8) !void {
+        pub fn validateWebViewUrl(self: *Runtime, label: []const u8, url: []const u8) !void {
             if (url.len == 0) return error.MissingWebViewUrl;
             if (url.len > platform.max_webview_url_bytes) return error.WebViewUrlTooLarge;
+            // Host label lookups use C strings. A NUL must never select
+            // a different child's policy after runtime authorization.
+            if (self.options.security.webviews.len != 0 and std.mem.indexOfScalar(u8, label, 0) != null) return error.InvalidWebViewOptions;
+            if (self.options.security.webView(label)) |view| {
+                if (!view.allowsUrl(url)) return error.NavigationDenied;
+                return;
+            }
             var origin_buffer: [512]u8 = undefined;
             const origin = try webViewUrlOrigin(self.bridge_descriptor_policy, url, &origin_buffer);
             if (!authorization.allowsOrigin(self.authorization_policy, self.options.security.navigation.allowed_origins, origin)) return error.NavigationDenied;
@@ -339,7 +346,7 @@ pub fn RuntimeWindowViewRuntime(comptime Runtime: type) type {
         pub fn createWebViewView(self: *Runtime, options: platform.ViewOptions) !platform.ViewInfo {
             if (!self.options.web_layer) return error.WebViewLayerNotBuilt;
             try @import("shell_admission_policy.zig").label(self.shell_admission_policy, 2, options.label);
-            try Self.validateWebViewUrl(self, options.url);
+            try Self.validateWebViewUrl(self, options.label, options.url);
             try @import("shell_admission_policy.zig").frame(self.shell_admission_policy, 2, options.frame);
             if (self.webview_count >= platform.max_webviews) return error.WebViewLimitReached;
             var platform_options = options;
@@ -401,7 +408,7 @@ pub fn RuntimeWindowViewRuntime(comptime Runtime: type) type {
                 self.webviews[webview_index].layer = layer;
             }
             if (patch.url) |url| {
-                try Self.validateWebViewUrl(self, url);
+                try Self.validateWebViewUrl(self, label, url);
                 try self.options.platform.services.navigateWebView(window_id, label, url);
                 self.webviews[webview_index].url = try copyInto(&self.webviews[webview_index].url_storage, url);
             }

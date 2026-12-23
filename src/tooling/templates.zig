@@ -2126,6 +2126,7 @@ fn buildZig(allocator: std.mem.Allocator, framework_path: []const u8) ![]const u
         \\    version: []const u8 = "0.0.0",
         \\    publisher: ?[]const u8 = null,
         \\    icons: []const []const u8 = &.{},
+        \\    security: MacosPrivacy.Security = .{},
         \\    webview: struct {
         \\        permissions: struct {
         \\            camera: []const u8 = "ask",
@@ -2181,8 +2182,8 @@ fn buildZig(allocator: std.mem.Allocator, framework_path: []const u8) ![]const u
         \\        .dock_visible = raw.dock_visible,
         \\        .privacy = .{
         \\            .display_name = raw.display_name orelse raw.name,
-        \\            .web_camera = !std.mem.eql(u8, raw.webview.permissions.camera, "deny"),
-        \\            .web_microphone = !std.mem.eql(u8, raw.webview.permissions.microphone, "deny"),
+        \\            .web_camera = MacosPrivacy.webViewMayRequest(raw.webview.permissions, raw.security.webviews, "camera"),
+        \\            .web_microphone = MacosPrivacy.webViewMayRequest(raw.webview.permissions, raw.security.webviews, "microphone"),
         \\            .microphone = hasManifestPermission(raw.permissions, "microphone"),
         \\            .system_audio = hasManifestPermission(raw.permissions, "system_audio"),
         \\        },

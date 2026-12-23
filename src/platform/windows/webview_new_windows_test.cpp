@@ -256,6 +256,16 @@ int main() {
     const char origins[] = "zero://inline\nhttps://own.example";
     const char external[] = "https://allowed.example/*";
     native_sdk_windows_set_security_policy(fixture, origins, sizeof(origins) - 1, external, sizeof(external) - 1, 1);
+    const char *wildcard[] = { "*" };
+    const native_sdk_webview_policy_t policy = { "browser", wildcard, 1, {} };
+    native_sdk_windows_set_webview_security(fixture, &policy, 1);
+    // The main view sends this link to the browser below. A listed child
+    // owns it, so a popup request just writes a note and opens nothing.
+    ChildWebView child;
+    child.label = "browser";
+    refuseNewWindow(fixture, &child, L"https://allowed.example/docs");
+    notes_expected = OWN_NOTE("https://allowed.example");
+    require(readNotes() == notes_expected && opened.empty(), "child popup is refused locally");
     native_sdk_windows_set_bridge_callback(fixture, bridge, nullptr);
     native_sdk_windows_run(fixture, event, nullptr);
     require(current.load() == kCaseCount, "the loop finished every case");

@@ -136,6 +136,23 @@ static NSString *policyNote(NSString *shown) {
     return [NSString stringWithFormat:@"native-sdk: blocked a new window for %@: security.navigation.external_links does not allow it\n", shown];
 }
 
+static void checkChildNavigation(WKWebView *child, NSString *target) {
+    // WKWebView can publish the URL and clear loading before it publishes
+    // the new title. Wait for all three on the original view. A system
+    // open is already a failure, even if the navigation never completes.
+    BOOL (^loaded)(void) = ^BOOL{
+        return !child.loading && [child.URL.absoluteString isEqual:target] && [child.title isEqual:@"Other page"];
+    };
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15];
+    while (!loaded() && !opened.count && deadline.timeIntervalSinceNow > 0) spin(0.015);
+    NSString *state = [NSString stringWithFormat:@"child navigation: URL=%@ loading=%d title=\"%@\"\n"
+        @"child navigation: system opens=%zu URLs=[%@]", child.URL, child.loading, child.title,
+        opened.count, [opened componentsJoinedByString:@", "]];
+    dprintf(loaded() && !opened.count ? STDOUT_FILENO : consoleFd, "%s\n", state.UTF8String);
+    check(opened.count == 0, @"child link must not open a system browser");
+    check(loaded(), @"child loaded the other site in place");
+}
+
 /* Run one request, then check what it opened, noted and navigated. */
 static void request(WKWebView *view, NSString *name, NSString *script, id result, NSString *sent, NSString *note) {
     [opened removeAllObjects];
@@ -195,6 +212,28 @@ int main(void) {
         request(view, @"window.open of the app's own page", [NSString stringWithFormat:@"window.open('%@')===null", own], @YES, nil, ownNote(origin));
         request(view, @"window.open of a URL the policy does not allow", @"window.open('https://other.example/opened')===null", @YES, nil, policyNote(@"https://other.example"));
         request(view, @"window.open with no URL", @"window.open()===null", @YES, nil, ownNote(@"about:blank"));
+        const char *origins[] = { "*" };
+        const native_sdk_webview_policy_t policy = { "browser", origins, 1, {0} };
+        native_sdk_appkit_set_webview_security(handle, &policy, 1);
+        NSString *other = [origin stringByReplacingOccurrencesOfString:@"127.0.0.1" withString:@"localhost"];
+        NSString *target = [other stringByAppendingString:@"/other"];
+        [host setAllowedNavigationOrigins:@[origin] externalURLs:@[other, @"https://allowed.example/*", @"mailto:*"] externalAction:1];
+        check([host createWebViewInWindow:1 label:@"browser" url:[origin stringByAppendingString:@"/page"]
+              x:0 y:0 width:400 height:300 layer:1 transparent:NO bridgeEnabled:NO windowDragRegions:NO], @"create child");
+        WKWebView *child = [host existingWebViewInWindow:1 label:@"browser"];
+        waitFor(@"child page", ^BOOL{ return [child.title isEqual:@"New windows"] && !child.loading; });
+        request(child, @"child popup stays closed", @"go('https://allowed.example/docs')", nil, nil, ownNote(@"https://allowed.example"));
+        NSString *mail = @"document.body.innerHTML='<a href=mailto:test@example.org>mail</a>';document.links[0].click()";
+        request(child, @"child email link", mail, nil, @"mailto:test@example.org", nil);
+        [host setAllowedNavigationOrigins:@[origin] externalURLs:@[other] externalAction:1];
+        request(child, @"blocked email", mail, nil, nil, nil);
+        NSString *link = [NSString stringWithFormat:@"document.body.innerHTML='<a href=%@>next</a>';document.links[0].click()", target];
+        request(view, @"main stays put", link, nil, target, nil);
+        [opened removeAllObjects];
+        eval(child, link);
+        checkChildNavigation(child, target);
+        check(![host navigateWebViewInWindow:1 label:@"browser" url:@"zero://app"], @"child wildcard excludes assets");
+        native_sdk_appkit_set_webview_security(handle, NULL, 0);
         check([NSApp.windows filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"visible == YES"]].count == 1, @"no other window opened");
 
         fflush(stderr);

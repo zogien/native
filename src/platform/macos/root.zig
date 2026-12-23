@@ -229,6 +229,7 @@ extern fn native_sdk_appkit_bridge_respond(host: *AppKitHost, response: [*]const
 extern fn native_sdk_appkit_bridge_respond_window(host: *AppKitHost, window_id: u64, response: [*]const u8, response_len: usize) void;
 extern fn native_sdk_appkit_bridge_respond_webview(host: *AppKitHost, window_id: u64, webview_label: [*]const u8, webview_label_len: usize, response: [*]const u8, response_len: usize) void;
 extern fn native_sdk_appkit_emit_window_event(host: *AppKitHost, window_id: u64, name: [*]const u8, name_len: usize, detail_json: [*]const u8, detail_json_len: usize) void;
+extern fn native_sdk_appkit_set_webview_security(host: *AppKitHost, views: [*]const policy_values.WebViewPolicy, count: usize) void;
 extern fn native_sdk_appkit_set_security_policy(host: *AppKitHost, allowed_origins: [*]const u8, allowed_origins_len: usize, external_urls: [*]const u8, external_urls_len: usize, external_action: c_int) void;
 extern fn native_sdk_appkit_set_menus(host: *AppKitHost, menu_titles: [*]const [*]const u8, menu_title_lens: [*]const usize, menu_count: usize, item_menu_indices: [*]const u32, item_labels: [*]const [*]const u8, item_label_lens: [*]const usize, item_commands: [*]const [*]const u8, item_command_lens: [*]const usize, item_keys: [*]const [*]const u8, item_key_lens: [*]const usize, item_modifiers: [*]const u32, item_separators: [*]const c_int, item_enabled: [*]const c_int, item_checked: [*]const c_int, item_count: usize) void;
 extern fn native_sdk_appkit_set_shortcuts(host: *AppKitHost, ids: [*]const [*]const u8, id_lens: [*]const usize, keys: [*]const [*]const u8, key_lens: [*]const usize, modifiers: [*]const u32, count: usize) void;
@@ -701,6 +702,7 @@ pub const MacPlatform = struct {
     host: *AppKitHost,
     web_engine: platform_mod.WebEngine,
     app_info: platform_mod.AppInfo,
+    webview_security: policy_values.WebViewPolicies = .{},
     surface_value: platform_mod.Surface,
     state: RunState = .{},
     /// Latched when effects teardown abandons an in-flight platform call
@@ -830,6 +832,7 @@ pub const MacPlatform = struct {
         }
         self.global_shortcuts.deinit();
         native_sdk_appkit_destroy(self.host);
+        self.webview_security.deinit();
         self.notification_records.deinit(std.heap.page_allocator);
     }
 
@@ -2695,6 +2698,8 @@ fn configureSecurityPolicy(context: ?*anyopaque, policy: security.Policy) anyerr
     var external_buffer: [4096]u8 = undefined;
     const origins = try policy_values.join(policy.navigation.allowed_origins, &origins_buffer);
     const external_urls = try policy_values.join(policy.navigation.external_links.allowed_urls, &external_buffer);
+    const views = try self.webview_security.replace(policy.webviews, self.app_info.webview_permissions);
+    native_sdk_appkit_set_webview_security(self.host, views.ptr, views.len);
     native_sdk_appkit_set_security_policy(
         self.host,
         origins.ptr,

@@ -27,3 +27,11 @@ test "runtime ignores a caller credential grant without the manifest capability"
     });
     try std.testing.expectEqual(@as(?bool, false), enabled);
 }
+
+test "manifest defaults without child WebView policies retain app navigation" {
+    const options = runner.manifestDefaults();
+    try std.testing.expectEqual(0, options.security.webviews.len);
+    try std.testing.expectEqual(2, options.security.navigation.allowed_origins.len);
+    try std.testing.expectEqualStrings("zero://app", options.security.navigation.allowed_origins[0]);
+    try std.testing.expectEqualStrings("zero://inline", options.security.navigation.allowed_origins[1]);
+}

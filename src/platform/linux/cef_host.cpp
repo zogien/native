@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include "../webview_policy.h"
 #include "../credential_status.h"
 #include <stdlib.h>
 #include <string.h>
@@ -215,10 +216,6 @@ void native_sdk_gtk_stop(Host *host) {
     if (host) host->running = false;
 }
 
-void native_sdk_gtk_load_webview(Host *host, const char *source, size_t source_len, int source_kind, const char *asset_root, size_t asset_root_len, const char *asset_entry, size_t asset_entry_len, const char *asset_origin, size_t asset_origin_len, int spa_fallback) {
-    native_sdk_gtk_load_window_webview(host, 1, source, source_len, source_kind, asset_root, asset_root_len, asset_entry, asset_entry_len, asset_origin, asset_origin_len, spa_fallback);
-}
-
 void native_sdk_gtk_load_window_webview(Host *host, uint64_t window_id, const char *source, size_t source_len, int source_kind, const char *asset_root, size_t asset_root_len, const char *asset_entry, size_t asset_entry_len, const char *asset_origin, size_t asset_origin_len, int spa_fallback) {
     (void)source;
     (void)source_len;
@@ -235,14 +232,14 @@ void native_sdk_gtk_load_window_webview(Host *host, uint64_t window_id, const ch
     if (found != host->windows.end()) emit(host, found->second, kWindowFrame);
 }
 
+void native_sdk_gtk_load_webview(Host *host, const char *source, size_t source_len, int source_kind, const char *asset_root, size_t asset_root_len, const char *asset_entry, size_t asset_entry_len, const char *asset_origin, size_t asset_origin_len, int spa_fallback) {
+    native_sdk_gtk_load_window_webview(host, 1, source, source_len, source_kind, asset_root, asset_root_len, asset_entry, asset_entry_len, asset_origin, asset_origin_len, spa_fallback);
+}
+
 void native_sdk_gtk_set_bridge_callback(Host *host, BridgeCallback callback, void *context) {
     if (!host) return;
     host->bridge_callback = callback;
     host->bridge_context = context;
-}
-
-void native_sdk_gtk_bridge_respond(Host *host, const char *response, size_t response_len) {
-    native_sdk_gtk_bridge_respond_window(host, 1, response, response_len);
 }
 
 void native_sdk_gtk_bridge_respond_window(Host *host, uint64_t window_id, const char *response, size_t response_len) {
@@ -250,6 +247,10 @@ void native_sdk_gtk_bridge_respond_window(Host *host, uint64_t window_id, const 
     (void)window_id;
     (void)response;
     (void)response_len;
+}
+
+void native_sdk_gtk_bridge_respond(Host *host, const char *response, size_t response_len) {
+    native_sdk_gtk_bridge_respond_window(host, 1, response, response_len);
 }
 
 void native_sdk_gtk_bridge_respond_webview(Host *host, uint64_t window_id, const char *webview_label, size_t webview_label_len, const char *response, size_t response_len) {
@@ -269,6 +270,8 @@ void native_sdk_gtk_emit_window_event(Host *host, uint64_t window_id, const char
     (void)detail_json;
     (void)detail_json_len;
 }
+
+void native_sdk_gtk_set_webview_security(Host *, const native_sdk_webview_policy_t *, size_t) {}
 
 void native_sdk_gtk_set_security_policy(Host *host, const char *allowed_origins, size_t allowed_origins_len, const char *external_urls, size_t external_urls_len, int external_action) {
     (void)host;

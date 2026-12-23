@@ -1324,8 +1324,8 @@ fn metadataHasPermission(metadata: manifest_tool.Metadata, name: []const u8) boo
 fn macosPrivacy(metadata: manifest_tool.Metadata) MacosPrivacy {
     return .{
         .display_name = metadata.displayName(),
-        .web_camera = !std.mem.eql(u8, metadata.webview_permissions.camera, "deny"),
-        .web_microphone = !std.mem.eql(u8, metadata.webview_permissions.microphone, "deny"),
+        .web_camera = MacosPrivacy.webViewMayRequest(metadata.webview_permissions, metadata.security.webviews, "camera"),
+        .web_microphone = MacosPrivacy.webViewMayRequest(metadata.webview_permissions, metadata.security.webviews, "microphone"),
         .microphone = metadataHasPermission(metadata, "microphone"),
         .system_audio = metadataHasPermission(metadata, "system_audio"),
     };
@@ -5957,6 +5957,25 @@ test "an external binary must cover every app architecture" {
     try checkArchitectures("tool", "arm64 x86_64\n", "x86_64 arm64\n");
     try std.testing.expectError(error.MissingMacosArchitecture, checkArchitectures("tool", "arm64 x86_64", "arm64"));
     try std.testing.expectError(error.MissingMacosArchitecture, checkArchitectures("tool", "arm64", "arm64e"));
+}
+
+test "macOS usage strings include permissions requested only by a child WebView" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "ask", "allow", "deny" }) |answer| {
+        const plist = try macosInfoPlist(allocator, .{
+            .id = "dev.example.test",
+            .name = "test",
+            .version = "1.0.0",
+            .webview_permissions = .{ .camera = "deny", .microphone = "deny" },
+            .security = .{ .webviews = &.{
+                .{ .label = "other", .allowed_origins = &.{"*"} },
+                .{ .label = "browser", .allowed_origins = &.{"*"}, .permissions = .{ .camera = answer, .microphone = "deny" } },
+            } },
+        }, "test", "11.0", .{});
+        defer allocator.free(plist);
+        try std.testing.expectEqual(!std.mem.eql(u8, answer, "deny"), std.mem.indexOf(u8, plist, "NSCameraUsageDescription") != null);
+        try std.testing.expect(std.mem.indexOf(u8, plist, "NSMicrophoneUsageDescription") == null);
+    }
 }
 
 test "macOS page capture usage follows each permission in bundles and dev builds" {

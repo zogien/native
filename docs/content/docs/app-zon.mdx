@@ -82,6 +82,13 @@ A fuller manifest for an app that also [embeds web content](/docs/frontend) and 
             .allowed_origins = .{"zero://app"},
             .external_links = .{ .action = "deny" },
         },
+        .webviews = .{
+            .{
+                .label = "browser",
+                .allowed_origins = .{"*"},
+                .permissions = .{ .camera = "deny" },
+            },
+        },
     },
     .web_engine = "system",
     .cef = .{ .dir = "third_party/cef/macos", .auto_install = false },
@@ -211,7 +218,7 @@ A fuller manifest for an app that also [embeds web content](/docs/frontend) and 
     </tr>
     <tr>
       <td><code>security</code></td>
-      <td>Navigation and external link policies (see <a href="/docs/security">Security</a>)</td>
+      <td>Navigation and external link policies. In both manifest formats, <a href="/docs/security#child-webview-policies"><code>security.webviews</code></a> takes a list of child policies. Each unique <code>label</code> selects a child in every window. Its nonempty <code>allowed_origins</code> replaces the app list. Optional <code>permissions</code> override individual answers. Keep <code>bridge: false</code> for external sites.</td>
     </tr>
     <tr>
       <td><code>web_engine</code></td>

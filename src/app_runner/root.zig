@@ -76,6 +76,7 @@ pub fn manifestDefaults() RunOptions {
         options.builtin_bridge.permissions = &.{};
         if (@hasField(@TypeOf(navigation), "allowed_origins"))
             options.security.navigation.allowed_origins = manifestStringList(navigation, "allowed_origins");
+        options.security.webviews = manifestWebViewPolicies(security);
         options.security.navigation.external_links = .{
             .action = if (@hasField(@TypeOf(external), "action"))
                 std.meta.stringToEnum(native_sdk.security.ExternalLinkAction, external.action) orelse
@@ -797,6 +798,29 @@ fn manifestWebViewDownloads() native_sdk.platform.WebViewDownloads {
     if (comptime !@hasField(@TypeOf(app_manifest.webview), "downloads")) return .ask;
     return comptime std.meta.stringToEnum(native_sdk.platform.WebViewDownloads, app_manifest.webview.downloads) orelse
         @compileError("app manifest webview.downloads must be \"ask\", \"downloads_folder\" or \"deny\"");
+}
+
+fn manifestWebViewPolicies(comptime security: anytype) []const native_sdk.WebViewPolicy {
+    comptime {
+        if (!@hasField(@TypeOf(security), "webviews")) return &.{};
+        var views: []const native_sdk.WebViewPolicy = &.{};
+        for (security.webviews) |view| {
+            var policy: native_sdk.WebViewPolicy = .{
+                .label = view.label,
+                .allowed_origins = manifestStringList(view, "allowed_origins"),
+            };
+            if (@hasField(@TypeOf(view), "permissions")) {
+                for (std.meta.fields(native_sdk.platform.WebViewPermissions)) |field| {
+                    if (@hasField(@TypeOf(view.permissions), field.name)) {
+                        @field(policy.permissions, field.name) = std.meta.stringToEnum(native_sdk.platform.WebViewPermissionPolicy, @field(view.permissions, field.name)) orelse
+                            @compileError("security.webviews permissions must be ask, allow or deny");
+                    }
+                }
+            }
+            views = views ++ &[_]native_sdk.WebViewPolicy{policy};
+        }
+        return views;
+    }
 }
 
 /// app.zon `webview.permissions`: "ask" (the default), "allow" or "deny"
@@ -1736,6 +1760,12 @@ test "shared desktop defaults reach AppInfo, runtime authorization and the web s
     try std.testing.expectEqualStrings("web/prod", source.root_path);
     try std.testing.expectEqualStrings("start.html", source.entry);
     try std.testing.expect(!source.spa_fallback);
+    const browser = options.security.webView("browser").?;
+    try std.testing.expectEqualStrings("*", browser.allowed_origins[0]);
+    try std.testing.expectEqual(.deny, browser.permissions.camera.?);
+    try std.testing.expect(browser.permissions.microphone == null);
+    try std.testing.expect(options.security.webView("docs").?.permissions.camera == null);
+    try std.testing.expect(options.security.webView("main") == null);
     try std.testing.expectEqualStrings("https://ui.example.org", options.security.navigation.allowed_origins[1]);
     try std.testing.expectEqual(2, options.security.navigation.allowed_origins.len);
     const harness = try native_sdk.runtime.TestHarness().create(std.testing.allocator, .{});

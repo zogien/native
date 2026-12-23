@@ -209,14 +209,17 @@ void setSavedState(COREWEBVIEW2_PERMISSION_KIND kind, COREWEBVIEW2_PERMISSION_ST
 VOID CALLBACK pollSavedStates(HWND, UINT, UINT_PTR timer, DWORD);
 
 /* Two saved states for one site, then the reset the first WebView runs,
- * with the manifest denying notifications and asking for geolocation. */
+ * with only a child denying notifications and all views asking for geolocation. */
 void startSavedStates() {
     phase.store(kPhaseSavedStates);
     setSavedState(COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_STATE_ALLOW, [](HRESULT saved) {
         require(SUCCEEDED(saved), "a saved notification state");
         setSavedState(COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, COREWEBVIEW2_PERMISSION_STATE_ALLOW, [](HRESULT saved_too) {
             require(SUCCEEDED(saved_too), "a saved geolocation state");
-            policies(kWebViewDownloadsAsk, kWebViewPermissionDeny);
+            policies(kWebViewDownloadsAsk, kWebViewPermissionAsk);
+            static const char *origins[] = { "*" };
+            static const native_sdk_webview_policy_t child = { "browser", origins, 1, {0, 0, 0, kWebViewPermissionDeny, 0} };
+            native_sdk_windows_set_webview_security(fixture, &child, 1);
             fixture->permission_states_reset = false;
             resetSavedPermissionStates(fixture, mainView().webview.Get());
             require(SetTimer(nullptr, 0, 100, pollSavedStates) != 0, "saved state poll timer");
@@ -536,6 +539,23 @@ int main() {
     require(fixture != nullptr, "create host");
     const char origins[] = "zero://inline";
     native_sdk_windows_set_security_policy(fixture, origins, sizeof(origins) - 1, nullptr, 0, 0);
+    const char *origins_for_child[] = { "*" };
+    const native_sdk_webview_policy_t child = { "browser", origins_for_child, 1, {0, 2, 0, 0, 0} };
+    native_sdk_windows_set_webview_security(fixture, &child, 1);
+    native_sdk_windows_set_webview_policies(fixture, 0, kWebViewPermissionAllow, 0, 0, 0, 0);
+    require(webViewPermissionPolicy(fixture, "main", COREWEBVIEW2_PERMISSION_KIND_CAMERA) == kWebViewPermissionAllow, "main camera allowed");
+    require(webViewPermissionPolicy(fixture, "browser", COREWEBVIEW2_PERMISSION_KIND_CAMERA) == kWebViewPermissionAsk, "child camera asks");
+    require(webViewPermissionPolicy(fixture, "browser", COREWEBVIEW2_PERMISSION_KIND_MICROPHONE) == kWebViewPermissionDeny, "child microphone denied");
+    require(resetPermissionKind(fixture, COREWEBVIEW2_PERMISSION_KIND_CAMERA) && resetPermissionKind(fixture, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE), "both sets of answers clear stored grants");
+    require(!childAllowsUrl(&child, virtualAssetEntryUrl("index.html")), "web wildcard excludes packaged pages");
+    ChildWebView packaged;
+    packaged.asset_origin = "zero://docs";
+    const char *docs_origins[] = { "zero://docs" };
+    const native_sdk_webview_policy_t docs = { "docs", docs_origins, 1, {} };
+    require(childAllowsUrl(&docs, virtualAssetEntryUrl("index.html"), &packaged), "match a packaged page by its logical origin");
+    require(childAllowsUrl(&child, "https://other.example/file") && !childAllowsUrl(&child, "file:///secret"), "child download URL");
+    policies(kWebViewDownloadsAsk, kWebViewPermissionAsk);
+    native_sdk_windows_set_webview_security(fixture, nullptr, 0);
     native_sdk_windows_set_bridge_callback(fixture, bridge, nullptr);
     native_sdk_windows_run(fixture, event, nullptr);
     require(phase.load() == kPhaseDone, "the loop finished every phase");

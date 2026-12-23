@@ -1452,25 +1452,8 @@ pub const WebViewDownloads = enum(u8) {
     deny = 2,
 };
 
-/// How a page's request for one permission is answered (an entry of the
-/// manifest's `webview.permissions`). Hosts take it by these values.
-pub const WebViewPermissionPolicy = enum(u8) {
-    /// The user is asked: in the engine's own prompt where it has one,
-    /// otherwise in one the SDK shows.
-    ask = 0,
-    allow = 1,
-    deny = 2,
-};
-
-/// The manifest's `webview.permissions`: one policy per permission a page
-/// can request. Requests outside these kinds keep the engine's default.
-pub const WebViewPermissions = struct {
-    camera: WebViewPermissionPolicy = .ask,
-    microphone: WebViewPermissionPolicy = .ask,
-    geolocation: WebViewPermissionPolicy = .ask,
-    notifications: WebViewPermissionPolicy = .ask,
-    clipboard_read: WebViewPermissionPolicy = .ask,
-};
+pub const WebViewPermissionPolicy = security.WebViewPermissionPolicy;
+pub const WebViewPermissions = security.WebViewPermissions;
 
 /// Where the web engine keeps cookies, storage and caches, as resolved at
 /// startup (`app_dirs.AppData.web_profile`).

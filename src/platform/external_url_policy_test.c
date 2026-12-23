@@ -12,6 +12,7 @@
  *
  * Exit status 0 means every check passed. */
 #include "external_url_policy.h"
+#include "webview_policy.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -106,6 +107,29 @@ int main(void) {
     if (native_sdk_external_url_entry_matches("*", 1, NULL, 0) != 0 || native_sdk_external_url_entry_matches(NULL, 0, "https://a/", 10) != 0) {
         failures++;
         fprintf(stderr, "FAIL: a missing entry or URL allows nothing\n");
+    }
+    const char *web[] = { "*" };
+    const char *local[] = { "zero://app", "https://example.com/docs/*" };
+    const native_sdk_webview_policy_t views[] = { { "browser", web, 1, {0} }, { "docs", local, 2, {0} } };
+    const native_sdk_webview_policies_t policies = { views, 2 };
+    if (native_sdk_webview_policy(policies, "main") || native_sdk_webview_policy(policies, "Browser") ||
+        native_sdk_webview_policy(policies, "browser") != &views[0] ||
+        native_sdk_webview_policy(policies, "docs") != &views[1] ||
+        !native_sdk_webview_allows(&views[0], "HTTPS://other.example", NULL) ||
+        !native_sdk_webview_allows(&views[0], "blob:null/id", NULL) ||
+        !native_sdk_webview_allows(&views[0], "data:text/html,x", NULL) ||
+        !native_sdk_webview_allows(&views[0], "about:blank", NULL) ||
+        native_sdk_webview_allows(&views[0], "mailto:a@example.com", NULL) ||
+        native_sdk_webview_allows(&views[0], "file:///tmp/x", "file://local") ||
+        native_sdk_webview_allows(&views[0], "zero://app/index.html", "zero://app") ||
+        !native_sdk_webview_allows(&views[1], "zero://app/index.html", "zero://app") ||
+        !native_sdk_webview_allows(&views[1], "blob:https://example.com/id", "blob:https://example.com") ||
+        !native_sdk_webview_allows(&views[1], "data:text/csv,a", "zero://inline") ||
+        !native_sdk_webview_allows(&views[1], "about:srcdoc", "zero://inline") ||
+        !native_sdk_webview_allows(&views[1], "https://example.com/docs/a", "https://example.com") ||
+        native_sdk_webview_allows(&views[1], "https://example.com/docsmith", "https://example.com")) {
+        failures++;
+        fprintf(stderr, "FAIL: child WebView origin rules\n");
     }
     if (failures) return 1;
     printf("PASS: %zu external-link rule checks\n", count + 2);

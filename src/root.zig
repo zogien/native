@@ -303,6 +303,7 @@ pub const BridgeCommandPolicy = bridge.CommandPolicy;
 pub const BridgeHandler = bridge.Handler;
 pub const BridgeRegistry = bridge.Registry;
 pub const SecurityPolicy = security.Policy;
+pub const WebViewPolicy = security.WebViewPolicy;
 pub const NavigationPolicy = security.NavigationPolicy;
 pub const ExternalLinkPolicy = security.ExternalLinkPolicy;
 pub const ExternalLinkAction = security.ExternalLinkAction;
