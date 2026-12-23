@@ -18,7 +18,8 @@ std::atomic<bool> online{false}, attempted{false};
 std::atomic<bool> main_ready{false}, child_ready{false}, first_failed{false};
 std::atomic<UINT64> pending{0};
 std::atomic<int> step{0};
-int navigations = 0, popups = 0, reloads = 0;
+int navigations = 0, popups = 0, b_reloads = 0;
+bool retry_reload_seen = false;
 int main_navigations = 0, main_popups = 0;
 bool timer_ran = false, saved = false, restored = false, main_clicked = false;
 std::string current;
@@ -100,22 +101,32 @@ void visible(bool value) {
     require(!!(GetWindowLongPtrW(child.hwnd, GWL_STYLE) & WS_VISIBLE) == value, "hit testing follows visibility");
 }
 
-void bridge(void *, uint64_t, const char *label, size_t label_len, const char *bytes, size_t length, const char *, size_t) {
-    std::string message(bytes, length);
-    if (message == "timer") timer_ran = true;
-    else if (message == "ready") {
-        require(!main_ready && std::string(label, label_len) == "main", "main page ready once");
+void bridge(void *, uint64_t window_id, const char *label, size_t label_len, const char *bytes, size_t length,
+            const char *source, size_t source_len) {
+    const std::string view(label, label_len), sender(source, source_len), message(bytes, length);
+    const bool from_main = window_id == 1 && view == "main" && sender == "zero://inline";
+    const bool from_child = window_id == 1 && view == "browser" && sender == origin;
+    if (from_main && message == "ready") {
+        require(!main_ready, "main page ready once");
         const auto url = origin + "/a";
         require(native_sdk_windows_create_webview(fixture, 1, "browser", 7, url.c_str(), url.size(), 0, 0, 320, 220, 1, 0, 1), "child");
         main_ready = true;
-    } else if (message == "webview:navigate") ++main_navigations;
-    else if (message == "webview:new-window") ++main_popups;
-    else if (message == "reload:/b") ++reloads;
-    else if (message == "saved") saved = true;
-    else if (message == "restored") restored = true;
-    else if (message == "main") main_clicked = true;
+    } else if (from_main && message == "webview:navigate") ++main_navigations;
+    else if (from_main && message == "webview:new-window") ++main_popups;
+    else if (from_main && message == "main") main_clicked = true;
+    else if (from_child && message == "reload:/a") {
+        // WebView2 can classify Navigate to the same failed URL as a reload.
+        require(step == 1 && first_failed && online && !retry_reload_seen, "unexpected /a retry report");
+        retry_reload_seen = true;
+    } else if (from_child && message == "reload:/b") {
+        require(step == 3 && !b_reloads, "unexpected /b reload report");
+        ++b_reloads;
+    } else if (from_child && message == "timer") timer_ran = true;
+    else if (from_child && message == "saved") saved = true;
+    else if (from_child && message == "restored") restored = true;
     else {
-        fprintf(stderr, "Unexpected message from %.*s: %s\n", static_cast<int>(label_len), label, message.c_str());
+        fprintf(stderr, "Unexpected message from window %llu %s (%s): %s\n",
+            static_cast<unsigned long long>(window_id), view.c_str(), sender.c_str(), message.c_str());
         require(false, "unexpected bridge message");
     }
 }
@@ -179,7 +190,7 @@ VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
             action(NATIVE_SDK_RELOAD);
             break;
         case 3:
-            if (!reloads || child.pending_navigation) return;
+            if (!b_reloads || child.pending_navigation) return;
             expectPage("/b", true, false, 2);
             action(NATIVE_SDK_GO_BACK);
             break;
@@ -228,7 +239,7 @@ VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
             if (!restored || main_navigations < 6 || main_popups < 2) return;
             require(main_navigations == 6 && main_popups == 2, "main receives both events exactly once");
             expectPage("/b", true, true, 6);
-            require(popups == 2 && reloads == 1, "two popups, one reload");
+            require(popups == 2 && b_reloads == 1, "two popups, one /b reload");
             KillTimer(nullptr, timer);
             native_sdk_windows_stop(fixture);
             break;
