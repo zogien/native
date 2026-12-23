@@ -287,6 +287,7 @@ pub fn build(b: *std.Build) void {
     const external_url_policy_test_run = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-lc", "-cflags", "-std=c11", "-Wall", "-Wextra", "-Werror", "--" });
     external_url_policy_test_run.addFileArg(b.path("src/platform/external_url_policy_test.c"));
     external_url_policy_test_run.addFileInput(b.path("src/platform/external_url_policy.h"));
+    external_url_policy_test_run.addFileInput(b.path("src/platform/webview_policy.h"));
     external_url_policy_test_run.expectExitCode(0);
     b.step("test-external-url-policy", "Run the external-link rules every host matches page links by").dependOn(&external_url_policy_test_run.step);
     // Only GLib is required, so the GTK text and shared button layout can
@@ -474,6 +475,9 @@ pub fn build(b: *std.Build) void {
         else
             sqliteCompileFlags(),
     });
+    addTestStep(b, "test-webview-security", "Run child WebView navigation, permissions and bridge tests", filteredTestArtifact(b, desktop_mod, "webview-security-tests", &.{
+        "runtime.webview_view_bridge_tests.test", "security.root.test.WebView", "platform.policy_values.test",
+    }));
     addTestStep(b, "test-external-url-runtime", "Run the Cmd.openExternalUrl runtime and platform service tests", filteredTestArtifact(b, desktop_mod, "external-url-runtime-tests", &.{"native system commands use runtime validation"}));
     const app_runner_window_placement_mod = module(b, target, optimize, "src/app_runner/window_placement.zig");
     app_runner_window_placement_mod.addImport("native_sdk", desktop_mod);
@@ -1225,6 +1229,7 @@ pub fn build(b: *std.Build) void {
             probe_run.addFileInput(b.path("src/platform/macos/sheet_parent.h"));
             probe_run.addFileInput(b.path("src/platform/dialog_buttons.h"));
             probe_run.addFileInput(b.path("src/platform/external_url_policy.h"));
+            probe_run.addFileInput(b.path("src/platform/webview_policy.h"));
             probe_run.addFileInput(b.path("src/platform/asset_range.h"));
             probe_run.addFileInput(b.path("src/platform/web_resource.h"));
             probe_run.addFileInput(b.path("src/platform/macos/open_path.h"));

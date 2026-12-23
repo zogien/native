@@ -195,6 +195,29 @@ int main(void) {
         request(view, @"window.open of the app's own page", [NSString stringWithFormat:@"window.open('%@')===null", own], @YES, nil, ownNote(origin));
         request(view, @"window.open of a URL the policy does not allow", @"window.open('https://other.example/opened')===null", @YES, nil, policyNote(@"https://other.example"));
         request(view, @"window.open with no URL", @"window.open()===null", @YES, nil, ownNote(@"about:blank"));
+        const char *origins[] = { "*" };
+        const native_sdk_webview_policy_t policy = { "browser", origins, 1, {0} };
+        native_sdk_appkit_set_webview_security(handle, &policy, 1);
+        NSString *other = [origin stringByReplacingOccurrencesOfString:@"127.0.0.1" withString:@"localhost"];
+        NSString *target = [other stringByAppendingString:@"/other"];
+        [host setAllowedNavigationOrigins:@[origin] externalURLs:@[other, @"https://allowed.example/*", @"mailto:*"] externalAction:1];
+        check([host createWebViewInWindow:1 label:@"browser" url:[origin stringByAppendingString:@"/page"]
+              x:0 y:0 width:400 height:300 layer:1 transparent:NO bridgeEnabled:NO windowDragRegions:NO], @"create child");
+        WKWebView *child = [host existingWebViewInWindow:1 label:@"browser"];
+        waitFor(@"child page", ^BOOL{ return [child.title isEqual:@"New windows"] && !child.loading; });
+        request(child, @"child popup stays closed", @"go('https://allowed.example/docs')", nil, nil, ownNote(@"https://allowed.example"));
+        NSString *mail = @"document.body.innerHTML='<a href=mailto:test@example.org>mail</a>';document.links[0].click()";
+        request(child, @"child email link", mail, nil, @"mailto:test@example.org", nil);
+        [host setAllowedNavigationOrigins:@[origin] externalURLs:@[other] externalAction:1];
+        request(child, @"blocked email", mail, nil, nil, nil);
+        NSString *link = [NSString stringWithFormat:@"document.body.innerHTML='<a href=%@>next</a>';document.links[0].click()", target];
+        request(view, @"main stays put", link, nil, target, nil);
+        [opened removeAllObjects];
+        eval(child, link);
+        waitFor(@"cross-origin child navigation", ^BOOL{ return [child.URL.absoluteString isEqual:target] && !child.loading; });
+        check([child.title isEqual:@"Other page"] && opened.count == 0, @"child loaded the other site in place");
+        check(![host navigateWebViewInWindow:1 label:@"browser" url:@"zero://app"], @"child wildcard excludes assets");
+        native_sdk_appkit_set_webview_security(handle, NULL, 0);
         check([NSApp.windows filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"visible == YES"]].count == 1, @"no other window opened");
 
         fflush(stderr);

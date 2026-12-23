@@ -126,6 +126,9 @@ struct Case {
     const wchar_t *opened;
     /* The host's note on stderr, or none. */
     const char *note;
+    bool child = false;
+    bool allow_in_view = false;
+    bool deny_mail = false;
 };
 
 #define POLICY_NOTE(origin) "native-sdk: blocked a new window for " origin ": security.navigation.external_links does not allow it\n"
@@ -143,6 +146,12 @@ const Case kCases[] = {
         L"mailto:someone@example.com", L"mailto:someone@example.com", ""},
     {"window.open of an http(s) URL", L"report(window.open('https://other.example/opened'))", true,
         L"https://other.example/opened", L"https://other.example/opened", ""},
+    {"a listed child follows a web link in place", L"location.href='https://other.example/docs'", false,
+        L"https://other.example/docs", L"", "", true, true},
+    {"a listed child sends mail to the system", L"location.href='mailto:someone@example.com'", false,
+        L"mailto:someone@example.com", L"mailto:someone@example.com", "", true},
+    {"a listed child cannot send mail without an external grant", L"location.href='mailto:someone@example.com'", false,
+        L"mailto:someone@example.com", L"", "", true, false, true},
 };
 constexpr size_t kCaseCount = sizeof(kCases) / sizeof(kCases[0]);
 
@@ -163,9 +172,9 @@ void require(bool condition, const char *message) {
     ExitProcess(1);
 }
 
-ChildWebView &mainView() {
-    auto found = fixture->webviews.find(webViewKey(1, "main"));
-    require(found != fixture->webviews.end(), "main view exists");
+ChildWebView &activeView() {
+    auto found = fixture->webviews.find(webViewKey(1, kCases[current.load()].child ? "browser" : "main"));
+    require(found != fixture->webviews.end(), "active view exists");
     return found->second;
 }
 
@@ -194,7 +203,8 @@ void startCase(size_t index) {
     settle_polls = 0;
     opened.clear();
     const Case &test = kCases[index];
-    ICoreWebView2 *webview = mainView().webview.Get();
+    if (test.deny_mail) setExternal(fixture, "*");
+    ICoreWebView2 *webview = activeView().webview.Get();
     const std::wstring script = std::wstring(L"window.action=function(){") + test.action + L"}";
     require(SUCCEEDED(webview->ExecuteScript(script.c_str(), Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
         [webview](HRESULT, LPCWSTR) -> HRESULT {
@@ -207,6 +217,8 @@ void startCase(size_t index) {
             return S_OK;
         }).Get())), "run the case's script");
 }
+
+void loadPage(bool child);
 
 /* After the request: wait for the queued open and the page's report, then
  * check nothing else happened. */
@@ -245,6 +257,11 @@ VOID CALLBACK settle(HWND, UINT, UINT_PTR timer, DWORD) {
         native_sdk_windows_stop(fixture);
         return;
     }
+    if (kCases[next].child && !test.child) {
+        current.store(next);
+        loadPage(true);
+        return;
+    }
     startCase(next);
 }
 
@@ -258,18 +275,23 @@ void noteRequest(const std::wstring &uri) {
 }
 
 void bridge(void *, uint64_t window_id, const char *label, size_t label_len, const char *message_bytes, size_t message_len, const char *, size_t) {
-    require(window_id == 1 && std::string(label, label_len) == "main", "view identity");
+    if (current.load() >= kCaseCount) return;
+    const bool child = kCases[current.load()].child;
+    require(window_id == 1 && std::string(label, label_len) == (child ? "browser" : "main"), "view identity");
     const std::string message(message_bytes, message_len);
     if (message == "loaded") {
-        require(!loaded.exchange(true), "one first document");
+        require(loaded.exchange(true) == child, "main document followed by child document");
         /* Added after the host's own handlers, so they see its answers. */
         EventRegistrationToken token = {};
-        require(SUCCEEDED(mainView().webview->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
+        require(SUCCEEDED(activeView().webview->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>(
             [](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *args) -> HRESULT {
                 if (current.load() >= kCaseCount || kCases[current.load()].new_window) return S_OK;
                 BOOL cancel = FALSE;
                 args->get_Cancel(&cancel);
-                require(cancel == TRUE, "the host cancels the navigation: the page stays");
+                const bool allowed = kCases[current.load()].allow_in_view;
+                require(cancel == (allowed ? FALSE : TRUE), "the host applies this view's navigation policy");
+                // Observe the real host decision, then keep the fixture offline.
+                if (allowed) args->put_Cancel(TRUE);
                 LPWSTR uri_bytes = nullptr;
                 args->get_Uri(&uri_bytes);
                 const std::wstring uri = uri_bytes ? uri_bytes : L"";
@@ -277,8 +299,9 @@ void bridge(void *, uint64_t window_id, const char *label, size_t label_len, con
                 noteRequest(uri);
                 return S_OK;
             }).Get(), &token)), "observe navigations");
-        require(SUCCEEDED(mainView().webview->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+        require(SUCCEEDED(activeView().webview->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>(
             [](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *args) -> HRESULT {
+                if (current.load() >= kCaseCount) return S_OK;
                 require(kCases[current.load()].new_window, "a new-window request belongs to a window.open case");
                 BOOL handled = FALSE;
                 args->get_Handled(&handled);
@@ -290,7 +313,7 @@ void bridge(void *, uint64_t window_id, const char *label, size_t label_len, con
                 noteRequest(uri);
                 return S_OK;
             }).Get(), &token)), "observe new-window requests");
-        startCase(0);
+        startCase(current.load());
         return;
     }
     if (message.rfind("open:", 0) == 0) {
@@ -304,9 +327,7 @@ void bridge(void *, uint64_t window_id, const char *label, size_t label_len, con
     require(false, "an expected page message");
 }
 
-void event(void *, const WindowsEvent *incoming) {
-    if (incoming->kind != kStart) return;
-    KillTimer(fixture->windows.find(1)->second.hwnd, kFrameTimerId);
+void loadPage(bool child) {
     const char html[] =
         "<!doctype html><title>External Links Test</title><body style=\"margin:0\">"
         "<a id=\"l\" href=\"#\" style=\"position:fixed;left:0;top:0;width:100%;height:100%;display:block\">link</a><script>"
@@ -314,7 +335,21 @@ void event(void *, const WindowsEvent *incoming) {
         "function report(w){chrome.webview.postMessage('open:'+(w===null?'null':'window'))}"
         "chrome.webview.postMessage('loaded')"
         "</script>";
+    if (child) {
+        require(native_sdk_windows_create_webview(fixture, 1, "browser", 7, "about:blank", 11, 0, 0, 300, 200, 1, 0, 1) == 1, "create child");
+        // Its controller is created asynchronously. Give it the same
+        // inline fixture as main before its first load.
+        activeView().source_kind = 0;
+        activeView().source = html;
+        return;
+    }
     require(native_sdk_windows_load_window_webview(fixture, 1, html, sizeof(html) - 1, 0, nullptr, 0, nullptr, 0, nullptr, 0, 0) == 1, "load WebView");
+}
+
+void event(void *, const WindowsEvent *incoming) {
+    if (incoming->kind != kStart) return;
+    KillTimer(fixture->windows.find(1)->second.hwnd, kFrameTimerId);
+    loadPage(false);
 }
 
 } // namespace
@@ -339,6 +374,15 @@ int main() {
 
     checkList(fixture, "*\nmailto:*\nzoommtg://zoom.us", kWildcardList);
     checkList(fixture, "https://exact.example\nzoommtg://zoom.us", kExactList);
+    const char *wildcard[] = { "*" };
+    const native_sdk_webview_policy_t policy = { "browser", wildcard, 1, {} };
+    native_sdk_windows_set_webview_security(fixture, &policy, 1);
+    ChildWebView child;
+    child.label = "browser";
+    require(webViewAllowsNavigation(fixture, child, "https://first.example") &&
+            webViewAllowsNavigation(fixture, child, "https://second.example"), "cross-site child navigation");
+    require(!webViewAllowsNavigation(fixture, child, "zero://app") &&
+            !webViewAllowsNavigation(fixture, child, kAssetVirtualOrigin), "web wildcard excludes bundled documents");
     checkOrigins(fixture);
 
     wchar_t temp[MAX_PATH] = {};

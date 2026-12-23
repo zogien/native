@@ -117,6 +117,27 @@ int main(void) {
     if (!host) return 1;
     check_list(host, "*\nmailto:*\nzoommtg://zoom.us", wildcard_list, sizeof(wildcard_list) / sizeof(wildcard_list[0]));
     check_list(host, "https://exact.example\nzoommtg://zoom.us", exact_list, sizeof(exact_list) / sizeof(exact_list[0]));
+    const char *origins_for_browser[] = { "*" };
+    const native_sdk_webview_policy_t browser = { "browser", origins_for_browser, 1, {0} };
+    native_sdk_gtk_set_webview_security(host, &browser, 1);
+    const ListCase child_links[] = {
+        { "https://other.example/docs", 1 }, { "blob:null/abcd", 1 },
+        { "data:text/html,page", 1 }, { "about:blank", 1 },
+        { "mailto:someone@example.com", 0 }, { "zero://app", 0 }, { "file:///etc/hosts", 0 },
+    };
+    for (size_t i = 0; i < sizeof(child_links) / sizeof(child_links[0]); ++i) {
+        checks++;
+        if (native_sdk_allows_view_url(host, "browser", child_links[i].url) != child_links[i].allowed) {
+            failures++;
+            fprintf(stderr, "FAIL: child navigation policy for %s\n", child_links[i].url);
+        }
+    }
+    checks++;
+    if (native_sdk_allows_view_url(host, "main", "https://other.example/docs") ||
+        native_sdk_allows_view_url(host, "Browser", "https://other.example/docs")) {
+        failures++;
+        fprintf(stderr, "FAIL: child policy applied to another label\n");
+    }
     check_origins(host);
     checks++;
     if (native_sdk_external_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, NULL)) {

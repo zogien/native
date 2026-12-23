@@ -664,3 +664,38 @@ test "runtime reports actionable unsupported webview capability errors" {
     try std.testing.expectEqualStrings("This backend does not support zooming the main WebView yet", builtinBridgeErrorMessage(error.UnsupportedMainWebViewZoom));
     try std.testing.expectEqualStrings("This backend does not support changing the main WebView layer", builtinBridgeErrorMessage(error.UnsupportedMainWebViewLayer));
 }
+
+test "WebView navigation replaces the app list by exact child label without granting the bridge" {
+    const harness = try TestHarness().create(std.testing.allocator, .{});
+    defer harness.destroy(std.testing.allocator);
+    const runtime = &harness.runtime;
+    runtime.options.js_window_api = true;
+    runtime.options.security.webviews = &.{.{ .label = "browser", .allowed_origins = &.{"*"} }};
+    const app: App = .{ .context = harness, .name = "webview", .source = platform.WebViewSource.html("<p>main</p>") };
+    try harness.start(app);
+    const api = @import("builtin_bridge.zig").RuntimeBuiltinBridge(Runtime);
+    var output: [2048]u8 = undefined;
+    _ = try api.createWebViewFromJson(runtime,
+        \\{"label":"browser","url":"https://example.com","frame":{"width":300,"height":200},"bridge":true}
+    , 1, &output);
+    _ = try api.navigateWebViewFromJson(runtime,
+        \\{"label":"browser","url":"https://example.com/next"}
+    , 1, &output);
+    try std.testing.expectEqualStrings("https://example.com/next", harness.null_platform.webviews[0].url);
+    inline for (.{ "main", "Browser", "other" }) |label| {
+        try std.testing.expectError(error.NavigationDenied, api.navigateWebViewFromJson(runtime, "{\"label\":\"" ++ label ++ "\",\"url\":\"https://example.com\"}", 1, &output));
+    }
+    try std.testing.expectError(error.NavigationDenied, api.createWebViewFromJson(runtime,
+        \\{"label":"other","url":"https://example.com","frame":{"width":300,"height":200}}
+    , 1, &output));
+    inline for (.{ "zero://app/index.html", "file:///" }) |url| {
+        try std.testing.expectError(error.NavigationDenied, api.navigateWebViewFromJson(runtime, "{\"label\":\"browser\",\"url\":\"" ++ url ++ "\"}", 1, &output));
+    }
+    try runtime.dispatchPlatformEvent(app, .{ .bridge_message = .{
+        .bytes = "{\"id\":\"1\",\"command\":\"native-sdk.webview.list\",\"payload\":{}}",
+        .origin = "https://example.com",
+        .window_id = 1,
+        .webview_label = "browser",
+    } });
+    try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "permission_denied") != null);
+}
