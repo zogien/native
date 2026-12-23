@@ -107,6 +107,22 @@ platform:
   URLs the policy doesn't allow. `window.open` returns `null`, and a line on
   stderr says what was blocked: the URL's origin, or the `about:` URL.
 
+For a child listed in `security.webviews`, a user action requesting an HTTP
+or HTTPS URL allowed by that child's list also sends `webview:new-window`
+to the window's `main` page and `Event.webview_new_window` to Zig. The
+request stays blocked. The app can choose to navigate a view or create
+another window. URLs handed to `external_links` produce no such event.
+
+```js
+window.zero.on("webview:new-window", ({ windowId, label, url }) => {
+  if (label === "preview" && url) offerToOpen(url);
+});
+```
+
+Automatic `window.open` calls do not qualify. WKWebView blocks automatic
+popups for listed views. It can still report a script calling `a.click()`
+on a `target="_blank"` link as a user action.
+
 To show another page of the app in a window, create the window from
 [JavaScript](/docs/windows#creating-windows-from-javascript) or
 [Zig](/docs/windows#creating-windows-from-zig). A page that relies on
@@ -319,7 +335,70 @@ Coordinates are logical content coordinates relative to the parent window: `x: 0
 
 `webviews.list()` includes `main` first, followed by open child WebViews in the calling window. `main` reports the current startup WebView frame, layer, bridge state, focus state, and source URL.
 
-You can also enable the helpers with an explicit `builtin_bridge` policy instead of `js_window_api`. In that mode, list every WebView command your app calls: `native-sdk.webview.create`, `native-sdk.webview.list`, `native-sdk.webview.setFrame`, `native-sdk.webview.navigate`, `native-sdk.webview.setZoom`, `native-sdk.webview.setLayer`, and `native-sdk.webview.close`.
+You can also enable the helpers with an explicit `builtin_bridge` policy instead of `js_window_api`. In that mode, list every WebView command your app calls: `native-sdk.webview.create`, `native-sdk.webview.list`, `native-sdk.webview.setFrame`, `native-sdk.webview.navigate`, `native-sdk.webview.goBack`, `native-sdk.webview.goForward`, `native-sdk.webview.reload`, `native-sdk.webview.setZoom`, `native-sdk.webview.setLayer`, and `native-sdk.webview.close`.
+
+## History and navigation
+
+Use the child label and optionally its `windowId`. Each command takes the
+`window` permission, rejects `main`, and returns the same WebView info as
+`navigate`. The command acknowledges the request. Listen for the committed
+state to update an address bar or enable buttons.
+
+```js
+const { webviews } = window.zero;
+const page = { label: "preview" };
+window.zero.on("webview:navigate", ({ windowId, label, url, canGoBack, canGoForward }) => {
+  if (label === page.label) updateControls(url, canGoBack, canGoForward);
+});
+
+// Restore the controls after reloading the app's main page.
+const info = (await webviews.list()).find(view => view.label === page.label);
+if (info) updateControls(info.currentUrl, info.canGoBack, info.canGoForward);
+
+back.onclick = () => webviews.goBack(page);
+forward.onclick = () => webviews.goForward(page);
+refresh.onclick = () => webviews.reload(page);
+```
+
+Going past either end of the history succeeds without moving. Reload uses
+the engine's current page. If the first load failed, reload retries the URL
+last assigned by the SDK. That URL remains available as `url` in
+`webviews.list()` and is still used for process recovery and reload tokens.
+`currentUrl` starts empty and tracks committed child navigation.
+
+A change to the URL, `canGoBack`, or `canGoForward` sends one event. This
+includes `pushState`, `replaceState`, and fragment changes. Failed and
+blocked navigations produce none. Both WebView events go to `main` only
+on the web side, even when the child has the bridge. If a URL exceeds the
+event's capacity the SDK logs the omission and sends an empty URL, keeping
+the other fields.
+
+In Zig, use `try runtime.webViewAction(1, "preview", .go_back)` with
+`.go_back`, `.go_forward`, or `.reload`. Handle `Event.webview_navigation`
+with `window_id`, `label`, `url`, `can_go_back`, and `can_go_forward`.
+`Event.webview_new_window` carries the first three fields.
+
+## Temporarily hiding a child
+
+Pass `visible: false` to `webviews.create` or `views.create` to start hidden.
+Use the `view` permission for `views.setVisible` and `views.update`.
+
+```js
+await window.zero.views.setVisible({ label: "preview", visible: false });
+try {
+  await showMenu();
+} finally {
+  await window.zero.views.update("preview", { visible: true });
+}
+```
+
+`views.list()` reports `visible`. Zig can call
+`try runtime.updateView(1, "preview", .{ .visible = false })` and use or
+discard the returned view info. Hiding releases mouse input and returns
+keyboard focus to `main` if the child had it. History, scroll position and
+form data stay in the live page, and audio may continue. Moving, resizing,
+changing layers, navigating or recovering the engine leaves the child
+hidden until explicitly shown. The startup view cannot be hidden this way.
 
 ## Lifecycle
 
@@ -365,6 +444,21 @@ The helper calls these built-in bridge commands internally:
       <td>Navigate a WebView to a new URL</td>
     </tr>
     <tr>
+      <td><code>window.zero.webviews.goBack(options)</code></td>
+      <td><code>native-sdk.webview.goBack</code></td>
+      <td>Go back one entry if available</td>
+    </tr>
+    <tr>
+      <td><code>window.zero.webviews.goForward(options)</code></td>
+      <td><code>native-sdk.webview.goForward</code></td>
+      <td>Go forward one entry if available</td>
+    </tr>
+    <tr>
+      <td><code>window.zero.webviews.reload(options)</code></td>
+      <td><code>native-sdk.webview.reload</code></td>
+      <td>Refresh the current page or retry a failed initial load</td>
+    </tr>
+    <tr>
       <td><code>window.zero.webviews.setZoom(options)</code> / <code>preview.setZoom(zoom)</code></td>
       <td><code>native-sdk.webview.setZoom</code></td>
       <td>Set page zoom from <code>0.25</code> to <code>5.0</code></td>
@@ -403,7 +497,7 @@ answer. macOS Chromium denies new permission requests from children.
 
 ## Backend Support
 
-System WebView stacks are implemented on macOS and Linux with layers, best-effort transparency, bridge-enabled trusted child WebViews, targeted bridge responses, and page zoom. Windows WebView2 supports child WebViews with these limits: child layers, navigation, and bridge-enabled trusted child WebViews are available when WebView2 is installed, but `main` WebView frame/zoom/layer operations reject with explicit unsupported-backend errors. macOS CEF supports layered child WebViews, page zoom, and bridge-enabled trusted child WebViews. Linux CEF explicitly rejects child WebView creation until native CEF embedding is wired in.
+System WebView stacks are implemented on macOS and Linux with layers, best-effort transparency, bridge-enabled trusted child WebViews, targeted bridge responses, and page zoom. Windows WebView2 supports child WebViews with these limits: child layers, navigation, and bridge-enabled trusted child WebViews are available when WebView2 is installed, but `main` WebView frame/zoom/layer operations reject with explicit unsupported-backend errors. macOS CEF supports layered child WebViews, page zoom, and bridge-enabled trusted child WebViews. The child history commands are unavailable on the Windows and Linux CEF backends.
 
 ## Engine process exits
 
