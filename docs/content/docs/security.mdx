@@ -354,8 +354,9 @@ downloads. A request for a new window at an allowed origin opens nothing.
 The host logs the request to stderr. The download destination and behavior
 still come from `webview.downloads`.
 
-In a child list, `*` covers HTTP and HTTPS plus page-generated `blob:`,
-`data:` and `about:` URLs. The app-wide wildcard keeps its existing meaning.
+In a child list, `*` covers HTTP and HTTPS. The `blob:`, `data:` and
+`about:` URLs that pages make themselves, such as exported files, work with
+any child list. The app-wide wildcard keeps its existing meaning.
 Links outside the child's list go through [external links](#external-links).
 For example, add `mailto:*` there to hand mail links to the system. Local
 `file:` links cannot be handed to the system.
@@ -374,7 +375,9 @@ requests from child WebViews. See [platform support](/docs/webviews#downloads-an
 
 Keep **`bridge: false`** for external content. These lists grant navigation
 only. The origin checks for `js_window_api` and bridge commands still use
-the app's policies. A script cannot add origins through `webviews.create()`.
+the app's policies. In a listed child, a page without an origin of its own,
+such as a `blob:null` page, counts as `zero://inline` only if the child's
+list names it. A script cannot add origins through `webviews.create()`.
 
 ## External links
 

@@ -123,6 +123,9 @@ int main(void) {
         native_sdk_webview_allows(&views[0], "file:///tmp/x", "file://local") ||
         native_sdk_webview_allows(&views[0], "zero://app/index.html", "zero://app") ||
         !native_sdk_webview_allows(&views[1], "zero://app/index.html", "zero://app") ||
+        !native_sdk_webview_allows(&views[1], "blob:https://example.com/id", "blob:https://example.com") ||
+        !native_sdk_webview_allows(&views[1], "data:text/csv,a", "zero://inline") ||
+        !native_sdk_webview_allows(&views[1], "about:srcdoc", "zero://inline") ||
         !native_sdk_webview_allows(&views[1], "https://example.com/docs/a", "https://example.com") ||
         native_sdk_webview_allows(&views[1], "https://example.com/docsmith", "https://example.com")) {
         failures++;

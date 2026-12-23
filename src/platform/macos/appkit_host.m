@@ -13116,7 +13116,7 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
-    BOOL inlineDownload = !policy && download && [url.scheme.lowercaseString isEqual:@"data"];
+    BOOL inlineDownload = download && [url.scheme.lowercaseString isEqual:@"data"];
     if ((mainFrame || download) && !inlineDownload && ![self allowsNavigationURL:policy ? url : policyURL policy:policy]) {
         [self openExternalURLIfAllowed:url];
         decisionHandler(WKNavigationActionPolicyCancel);

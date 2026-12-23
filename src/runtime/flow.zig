@@ -1000,7 +1000,9 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             }
         }
 
-        fn handleBridgeMessage(self: *Runtime, app: App, message: platform.BridgeMessage) anyerror!void {
+        fn handleBridgeMessage(self: *Runtime, app: App, received: platform.BridgeMessage) anyerror!void {
+            var message = received;
+            message.origin = self.options.security.bridgeOrigin(received.webview_label, received.origin);
             self.command_count += 1;
             if (try handleBuiltinBridgeMessage(self, app, message)) return;
             var dispatcher = self.options.bridge orelse bridge.Dispatcher{};

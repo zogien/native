@@ -2967,8 +2967,8 @@ void NativeSdkCefClient::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<Ce
 static BOOL DownloadAllowed(NativeSdkChromiumHost *host, uint64_t windowId, const std::string& label, const CefString& value) {
     NSString *text = CefText(value);
     const auto *policy = native_sdk_webview_policy(host.webViewPolicies, label.c_str());
-    if (policy) return [host allowsNavigationURL:[NSURL URLWithString:text] windowId:windowId policy:policy];
     if ([text hasPrefix:@"data:"]) return YES;
+    if (policy) return [host allowsNavigationURL:[NSURL URLWithString:text] windowId:windowId policy:policy];
     if ([text hasPrefix:@"blob:"]) {
         // Chromium uses file: origins for inline and bundled documents.
         text = [text substringFromIndex:5];

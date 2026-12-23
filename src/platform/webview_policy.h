@@ -26,17 +26,19 @@ static inline const native_sdk_webview_policy_t *native_sdk_webview_policy(nativ
 }
 
 /* Only for a listed child. Do not apply app-wide implicit grants (internal
- * assets, blank documents) or the unrestricted app-wide wildcard here. */
+ * assets) or the unrestricted app-wide wildcard here. */
 static inline int native_sdk_webview_allows(const native_sdk_webview_policy_t *view, const char *url, const char *origin) {
     if (!url) return 0;
     const size_t scheme = native_sdk_url_scheme_length(url, strlen(url));
     if (!scheme) return 0;
+    /* Pages make these URLs themselves (exports, embedded frames), so they
+     * pass with any list. */
+    if (native_sdk_url_scheme_is(url, scheme, "blob") || native_sdk_url_scheme_is(url, scheme, "data") ||
+        native_sdk_url_scheme_is(url, scheme, "about")) return 1;
     for (size_t i = 0; i < view->count; ++i) {
         const char *entry = view->origins[i];
         if (!strcmp(entry, "*")) {
-            if (native_sdk_url_scheme_is(url, scheme, "http") || native_sdk_url_scheme_is(url, scheme, "https") ||
-                native_sdk_url_scheme_is(url, scheme, "blob") || native_sdk_url_scheme_is(url, scheme, "data") ||
-                native_sdk_url_scheme_is(url, scheme, "about")) return 1;
+            if (native_sdk_url_scheme_is(url, scheme, "http") || native_sdk_url_scheme_is(url, scheme, "https")) return 1;
             continue;
         }
         if ((origin && !strcmp(entry, origin)) || !strcmp(entry, url)) return 1;

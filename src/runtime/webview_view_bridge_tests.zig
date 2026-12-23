@@ -698,4 +698,15 @@ test "WebView navigation replaces the app list by exact child label without gran
         .webview_label = "browser",
     } });
     try std.testing.expect(std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "permission_denied") != null);
+    // A document with no origin of its own, such as the blob:null page an
+    // outside site can move to, is not the app's inline content there.
+    for ([_]struct { []const u8, bool }{ .{ "browser", true }, .{ "other", false } }) |case| {
+        try runtime.dispatchPlatformEvent(app, .{ .bridge_message = .{
+            .bytes = "{\"id\":\"2\",\"command\":\"native-sdk.webview.list\",\"payload\":{}}",
+            .origin = "zero://inline",
+            .window_id = 1,
+            .webview_label = case[0],
+        } });
+        try std.testing.expectEqual(case[1], std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "permission_denied") != null);
+    }
 }
