@@ -209,7 +209,7 @@ Prefer exact origins over `"*"`. Use `"*"` only for local development or command
 
 The Native SDK provides built-in commands for app command routing (`native-sdk.command.*`), windows (`native-sdk.window.*`), generic native views (`native-sdk.view.*`), layered WebViews (`native-sdk.webview.*`), platform support queries (`native-sdk.platform.*`), dialogs (`native-sdk.dialog.*`), selected OS capabilities (`native-sdk.os.*`), clipboard access (`native-sdk.clipboard.*`), and credential storage (`native-sdk.credentials.*`). These are controlled separately from app-defined commands via the `builtin_bridge` field in `RuntimeOptions`.
 
-`js_window_api` exposes the JavaScript command, window, view, WebView, and platform support helpers, but it does not bypass security. Command routing (`native-sdk.command.invoke`) must come from an allowed origin and have the `command` permission when runtime permissions are configured. Generic native view commands (`native-sdk.view.create`, `list`, `update`, `setFrame`, `setVisible`, `focus`, `focusNext`, `focusPrevious`, `close`) require the `view` permission. Platform support queries, window commands (`native-sdk.window.list`, `create`, `focus`, `minimize`, `maximize`, `unmaximize`, `requestClose`, `close`), and WebView commands (`native-sdk.webview.create`, `list`, `setFrame`, `navigate`, `setZoom`, `setLayer`, `close`) require the `window` permission. The legacy `window` grant is still accepted for command and view helpers for compatibility. View and WebView commands can only target the window that sent the bridge message. WebView URLs must also be allowed by `security.navigation.allowed_origins`, and child WebViews receive `window.zero` only when created with `bridge: true`.
+`js_window_api` exposes the JavaScript command, window, view, WebView, and platform support helpers, but it does not bypass security. Command routing (`native-sdk.command.invoke`) must come from an allowed origin and have the `command` permission when runtime permissions are configured. Generic native view commands (`native-sdk.view.create`, `list`, `update`, `setFrame`, `setVisible`, `focus`, `focusNext`, `focusPrevious`, `close`) require the `view` permission. Platform support queries, window commands (`native-sdk.window.list`, `create`, `focus`, `minimize`, `maximize`, `unmaximize`, `requestClose`, `close`), and WebView commands (`native-sdk.webview.create`, `list`, `setFrame`, `navigate`, `setZoom`, `setLayer`, `close`) require the `window` permission. The legacy `window` grant is still accepted for command and view helpers for compatibility. View and WebView commands can only target the window that sent the bridge message. WebView URLs must also pass the [navigation policy for the target view](#child-webview-policies), and child WebViews receive `window.zero` only when created with `bridge: true`.
 
 For broader control, use an explicit `builtin_bridge` policy. When you choose this path, list every built-in command your app calls. Dialog commands (`native-sdk.dialog.openFile`, `saveFile`, `showMessage`), OS commands (`native-sdk.os.openUrl`, `showNotification`, `revealPath`, `addRecentDocument`, `clearRecentDocuments`), clipboard commands (`native-sdk.clipboard.readText`, `writeText`, `read`, `write`), and credential commands (`native-sdk.credentials.set`, `get`, `delete`) are **always default-deny** and require an explicit `builtin_bridge` policy with the command listed. `native-sdk.os.openUrl` also requires `security.navigation.external_links` to allow the target URL. A `showNotification` request with `actionLabel` / `actionCommand` or `activationCommand` additionally requires `native-sdk.command.invoke` and its `command` permission for the same origin:
 
@@ -322,6 +322,60 @@ Main-frame navigation is allowlisted. Packaged assets normally use `zero://app`,
 
 Unknown main-frame navigations are blocked unless the external-link policy explicitly handles them.
 
+### Child WebView policies
+
+Use `security.webviews` to let a child browse the web while the app stays on
+its packaged pages. For example, this `app.json` fragment lets the child named
+`browser` follow links between sites and denies it camera access.
+
+```json
+{
+  "security": {
+    "navigation": { "allowed_origins": ["zero://app"] },
+    "webviews": [
+      {
+        "label": "browser",
+        "allowed_origins": ["*"],
+        "permissions": { "camera": "deny" }
+      }
+    ]
+  }
+}
+```
+
+Each label matches exactly in every window. Use a unique, nonempty label
+of at most 64 UTF-8 bytes. The label `main` is reserved. The main WebView
+and unlisted children keep the app's navigation and permission settings.
+
+The child's required, nonempty `allowed_origins` **replaces** the app list.
+Include `zero://app` explicitly to let the child load packaged pages. The
+list applies to creation, navigation, links, new-window requests and
+downloads. A request for a new window at an allowed origin opens nothing.
+The host logs the request to stderr. The download destination and behavior
+still come from `webview.downloads`.
+
+In a child list, `*` covers HTTP and HTTPS plus page-generated `blob:`,
+`data:` and `about:` URLs. The app-wide wildcard keeps its existing meaning.
+Links outside the child's list go through [external links](#external-links).
+For example, add `mailto:*` there to hand mail links to the system. Local
+`file:` links cannot be handed to the system.
+
+The optional `permissions` object accepts `camera`, `microphone`,
+`geolocation`, `notifications` and `clipboard_read`. An explicit `ask`,
+`allow` or `deny` wins for that kind. An omitted kind inherits `ask` or
+`deny`. An app-wide `allow` becomes `ask` in a listed child unless the
+child explicitly grants it.
+
+On Windows, the host clears saved WebView2 answers for every permission
+set to `allow` or `deny` in the app or any listed child. On macOS, the app
+bundle includes a camera or microphone usage description if the app or
+any child can request that permission. Chromium (CEF) on macOS denies new permission
+requests from child WebViews. See [platform support](/docs/webviews#downloads-and-permissions).
+
+Keep **`bridge: false`** for external content. These lists grant navigation
+only. The origin checks for `js_window_api` and bridge commands still use
+the app's policies. A script cannot add origins through `webviews.create()`.
+
 ## External links
 
 External links are denied by default. To hand links to the system (web URLs to the default browser, other schemes to the app registered for them), opt in and list the allowed URLs:
@@ -379,7 +433,7 @@ A URL of any other scheme opens only when an entry names that scheme: `*` does n
 
 URLs of those schemes never open as external links, whatever the list says. To open a local file, use `openPath` (see [Capabilities](/docs/capabilities)), which requires the `filesystem` permission.
 
-Earlier releases matched `*` against every scheme for page links, so a page could open `mailto:` links, or any URL a system app registered, through it. On Windows and Linux, a link with no `//` after its scheme, such as `mailto:` or `tel:`, also counted as the app's own inline content and was left to the WebView engine. Such links now follow `external_links` on every platform when they navigate the page itself or ask for a new window, unless `allowed_origins` contains `*`, which leaves every URL to the WebView. An app that relies on them opening lists their schemes, for example `"allowed_urls": ["*", "mailto:*", "tel:*"]`.
+Earlier releases matched `*` against every scheme for page links, so a page could open `mailto:` links, or any URL a system app registered, through it. On Windows and Linux, a link with no `//` after its scheme, such as `mailto:` or `tel:`, also counted as the app's own inline content and was left to the WebView engine. Such links now follow `external_links` on every platform when they navigate the page itself or ask for a new window, unless the view uses the app-wide `security.navigation.allowed_origins` wildcard. A [child WebView wildcard](#child-webview-policies) still sends these schemes through `external_links`. An app that relies on them opening lists their schemes, for example `"allowed_urls": ["*", "mailto:*", "tel:*"]`.
 
 A link that navigates an iframe in place depends on the host, because the hosts check frames differently:
 

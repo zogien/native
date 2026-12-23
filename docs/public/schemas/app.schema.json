@@ -268,6 +268,36 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "webviews": {
+          "type": "array",
+          "description": "Policies for child WebViews. Each label must be unique and matches exactly in every window.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label", "allowed_origins"],
+            "properties": {
+              "label": { "type": "string", "minLength": 1, "maxLength": 64, "not": { "const": "main" }, "description": "Child label, up to 64 UTF-8 bytes." },
+              "allowed_origins": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Replaces the app navigation list for this child. * covers http, https, blob, data and about only."
+              },
+              "permissions": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Omitted permissions inherit deny or ask. An app-wide allow becomes ask.",
+                "properties": {
+                  "camera": { "$ref": "#/$defs/webviewPermissionOverride" },
+                  "microphone": { "$ref": "#/$defs/webviewPermissionOverride" },
+                  "geolocation": { "$ref": "#/$defs/webviewPermissionOverride" },
+                  "notifications": { "$ref": "#/$defs/webviewPermissionOverride" },
+                  "clipboard_read": { "$ref": "#/$defs/webviewPermissionOverride" }
+                }
+              }
+            }
+          }
+        },
         "navigation": {
           "type": "object",
           "additionalProperties": false,
@@ -581,6 +611,7 @@
         }
       }
     },
+    "webviewPermissionOverride": { "enum": ["ask", "allow", "deny"] },
     "webviewPermission": { "enum": ["ask", "allow", "deny"], "default": "ask", "description": "ask: the user decides, in the engine's own prompt where it has one (WebView2), otherwise in one the SDK shows (Linux). allow or deny answer without asking." },
     "signing": {
       "type": "object",

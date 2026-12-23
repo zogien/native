@@ -382,7 +382,24 @@ The helper calls these built-in bridge commands internally:
   </tbody>
 </table>
 
-WebView URLs are checked against the runtime navigation policy before native views are created or navigated. Add the target origin to `security.navigation.allowed_origins` before loading it.
+The runtime checks URLs before creation and navigation. By default it uses
+`security.navigation.allowed_origins`. To let one child follow links across
+sites, give its exact label a [child WebView policy](/docs/security#child-webview-policies)
+in `security.webviews`. Its list replaces the app list. Keep `bridge: false`
+when loading external content.
+
+```js
+const browser = await window.zero.webviews.create({
+  label: "browser",
+  url: "https://example.com",
+  frame: { x: 240, y: 0, width: 640, height: 480 },
+  bridge: false,
+});
+```
+
+The manifest controls which origins the child can visit. A listed child
+asks for permissions the app allows unless its own policy specifies an
+answer. macOS Chromium denies new permission requests from children.
 
 ## Backend Support
 
