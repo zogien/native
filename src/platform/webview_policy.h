@@ -3,6 +3,9 @@
 
 #include "external_url_policy.h"
 
+/* Wire values shared with platform.WebViewAction. */
+enum { NATIVE_SDK_GO_BACK, NATIVE_SDK_GO_FORWARD, NATIVE_SDK_RELOAD };
+
 /* Borrowed from policy_values.zig. The answers are already resolved in
  * camera, microphone, geolocation, notifications, clipboard_read order. */
 typedef struct {
@@ -23,6 +26,12 @@ static inline const native_sdk_webview_policy_t *native_sdk_webview_policy(nativ
         if (!strcmp(policies.views[i].label, label)) return &policies.views[i];
     }
     return NULL;
+}
+
+static inline int native_sdk_webview_http_url(const char *url) {
+    if (!url) return 0;
+    const size_t scheme = native_sdk_url_scheme_length(url, strlen(url));
+    return native_sdk_url_scheme_is(url, scheme, "http") || native_sdk_url_scheme_is(url, scheme, "https");
 }
 
 /* Only for a listed child. Do not apply app-wide implicit grants (internal

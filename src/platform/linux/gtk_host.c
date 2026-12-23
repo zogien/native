@@ -189,6 +189,10 @@ typedef struct native_sdk_gtk_webview {
     /* The URL the SDK last assigned (create or navigate): what a reload
      * after a web process exit loads again. */
     char *url;
+    char *reported_uri;
+    int reported_back;
+    int reported_forward;
+    int provisional;
 } native_sdk_gtk_webview_t;
 
 typedef struct native_sdk_gtk_native_view {
@@ -2093,6 +2097,7 @@ static void native_sdk_clear_webview(native_sdk_gtk_window_t *win, native_sdk_gt
     if (webview->web_view && win && win->stack_root) {
         gtk_overlay_remove_overlay(GTK_OVERLAY(win->stack_root), GTK_WIDGET(webview->web_view));
     }
+    g_free(webview->reported_uri);
     free(webview->label);
     free(webview->url);
     memset(webview, 0, sizeof(*webview));
@@ -2325,7 +2330,7 @@ static const char *native_sdk_bridge_script(void) {
         "function commandPayload(value){if(typeof value==='string'){return {name:ensureString(value,'command')};}value=value||{};var name=value.name!=null?value.name:value.id;return {name:ensureString(name,'command')};}"
         "function validateWebViewSelector(options){if(options.label!=null){ensureString(options.label,'label');}if(options.windowId!=null&&(typeof options.windowId!=='number'||!isFinite(options.windowId)||options.windowId<0||Math.floor(options.windowId)!==options.windowId)){throw new TypeError('windowId must be a non-negative integer');}}"
         "function framePayload(options){options=options||{};validateWebViewSelector(options);var frame=options.frame||options;return {label:options.label,windowId:options.windowId,url:options.url,frame:{x:frame.x==null?0:ensureNumber(frame.x,'frame.x'),y:frame.y==null?0:ensureNumber(frame.y,'frame.y'),width:ensureNumber(frame.width,'frame.width'),height:ensureNumber(frame.height,'frame.height')}};}"
-        "function createPayload(options){options=options||{};ensureString(options.url,'url');var payload=framePayload(options);if(options.layer!=null){payload.layer=ensureNumber(options.layer,'layer');}if(options.transparent!=null){payload.transparent=!!options.transparent;}if(options.bridge!=null){payload.bridge=!!options.bridge;}return payload;}"
+        "function createPayload(options){options=options||{};ensureString(options.url,'url');var payload=framePayload(options);if(options.layer!=null){payload.layer=ensureNumber(options.layer,'layer');}if(options.transparent!=null){payload.transparent=!!options.transparent;}if(options.bridge!=null){payload.bridge=!!options.bridge;}if(options.visible!=null){payload.visible=!!options.visible;}return payload;}"
         "function navigatePayload(options){options=options||{};validateWebViewSelector(options);ensureString(options.url,'url');return {label:options.label,windowId:options.windowId,url:options.url};}"
         "function closePayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId};}"
         "function webviewHandle(info){return Object.freeze(Object.assign({},info,{setFrame:function(frame){return webviews.setFrame({label:info.label,windowId:info.windowId,frame:frame});},navigate:function(url){return webviews.navigate({label:info.label,windowId:info.windowId,url:url});},setZoom:function(zoom){return webviews.setZoom({label:info.label,windowId:info.windowId,zoom:zoom});},setLayer:function(layer){return webviews.setLayer({label:info.label,windowId:info.windowId,layer:layer});},close:function(){return webviews.close({label:info.label,windowId:info.windowId});}}));}"
@@ -2414,6 +2419,9 @@ static const char *native_sdk_bridge_script(void) {
         "list:function(){return invoke('native-sdk.webview.list',{});},"
         "setFrame:function(options){return invoke('native-sdk.webview.setFrame',framePayload(options));},"
         "navigate:function(options){return invoke('native-sdk.webview.navigate',navigatePayload(options));},"
+        "goBack:function(options){return invoke('native-sdk.webview.goBack',closePayload(options));},"
+        "goForward:function(options){return invoke('native-sdk.webview.goForward',closePayload(options));},"
+        "reload:function(options){return invoke('native-sdk.webview.reload',closePayload(options));},"
         "setZoom:function(options){return invoke('native-sdk.webview.setZoom',zoomPayload(options));},"
         "setLayer:function(options){return invoke('native-sdk.webview.setLayer',layerPayload(options));},"
         "close:function(options){return invoke('native-sdk.webview.close',closePayload(options));}"
@@ -3532,13 +3540,60 @@ static const native_sdk_webview_policy_t *native_sdk_policy_for_view(native_sdk_
     return native_sdk_webview_policy(host->webview_policies, native_sdk_webview_identity(host, web_view, &window_id));
 }
 
+/* The URI property also changes during provisional loads. Only publish
+ * the committed history item, including same-document replacements. */
+static void native_sdk_report_navigation(WebKitWebView *view, GParamSpec *property, gpointer data) {
+    (void)property;
+    native_sdk_gtk_window_t *win = data;
+    uint64_t window_id;
+    const char *label = native_sdk_webview_identity(win->host, view, &window_id);
+    native_sdk_gtk_webview_t *child = native_sdk_find_webview(win, label);
+    if (!child || child->provisional) return;
+    WebKitBackForwardListItem *item = webkit_back_forward_list_get_current_item(webkit_web_view_get_back_forward_list(view));
+    const char *uri = item ? webkit_back_forward_list_item_get_uri(item) : NULL;
+    if (!uri || g_strcmp0(uri, webkit_web_view_get_uri(view))) return;
+    int back = webkit_web_view_can_go_back(view), forward = webkit_web_view_can_go_forward(view);
+    if (!g_strcmp0(child->reported_uri, uri) && child->reported_back == back && child->reported_forward == forward) return;
+    g_free(child->reported_uri);
+    child->reported_uri = g_strdup(uri);
+    child->reported_back = back;
+    child->reported_forward = forward;
+    native_sdk_emit(win->host, (native_sdk_gtk_event_t){
+        .kind = NATIVE_SDK_GTK_EVENT_WEBVIEW_NAVIGATION, .window_id = window_id,
+        .view_label = label, .view_label_len = strlen(label),
+        .webview_url = uri, .webview_url_len = strlen(uri),
+        .can_go_back = back, .can_go_forward = forward,
+    });
+}
+
+static void native_sdk_child_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer data) {
+    native_sdk_gtk_window_t *win = data;
+    uint64_t id;
+    native_sdk_gtk_webview_t *child = native_sdk_find_webview(win, native_sdk_webview_identity(win->host, view, &id));
+    if (!child) return;
+    if (event == WEBKIT_LOAD_STARTED) child->provisional = 1;
+    if (event == WEBKIT_LOAD_COMMITTED) {
+        child->provisional = 0;
+        native_sdk_report_navigation(view, NULL, win);
+    }
+    if (event == WEBKIT_LOAD_FINISHED) child->provisional = 0;
+}
+
+static void native_sdk_history_changed(WebKitBackForwardList *list, WebKitBackForwardListItem *added, GList *removed, gpointer data) {
+    (void)list;
+    (void)added;
+    (void)removed;
+    WebKitWebView *view = data;
+    native_sdk_report_navigation(view, NULL, g_object_get_data(G_OBJECT(view), "native-sdk-history-window"));
+}
+
 /* A page asked for a new window: a target=_blank link or form, or
  * window.open. WebViews open none of their own. An external URL that
  * security.navigation.external_links allows goes to the system browser, as
  * it would from the page itself; anything else is dropped with a note on
  * stderr. Only the origin is printed, since query strings can carry tokens.
  * A blob: URL is judged by the origin inside it. */
-static void native_sdk_refuse_new_window(native_sdk_gtk_window_t *win, WebKitWebView *web_view, const char *uri) {
+static void native_sdk_refuse_new_window(native_sdk_gtk_window_t *win, WebKitWebView *web_view, const char *uri, WebKitNavigationAction *action) {
     native_sdk_gtk_host_t *host = win->host;
     const char *policy_uri = uri && g_str_has_prefix(uri, "blob:") ? uri + 5 : uri;
     const int blank = !policy_uri || !policy_uri[0] || strncmp(policy_uri, "about:", 6) == 0;
@@ -3551,6 +3606,13 @@ static void native_sdk_refuse_new_window(native_sdk_gtk_window_t *win, WebKitWeb
         native_sdk_open_external_uri(win->gtk_window, uri);
         g_free(origin);
         return;
+    }
+    if (own && policy && native_sdk_webview_http_url(uri) && action && webkit_navigation_action_is_user_gesture(action)) {
+        native_sdk_emit(host, (native_sdk_gtk_event_t){
+            .kind = NATIVE_SDK_GTK_EVENT_WEBVIEW_NEW_WINDOW, .window_id = win->id,
+            .view_label = policy->label, .view_label_len = strlen(policy->label),
+            .webview_url = uri, .webview_url_len = strlen(uri),
+        });
     }
     const char *shown = blank ? (policy_uri && policy_uri[0] ? policy_uri : "about:blank") : origin;
     if (own)
@@ -3565,7 +3627,7 @@ static void native_sdk_refuse_new_window(native_sdk_gtk_window_t *win, WebKitWeb
  * returns null. */
 static GtkWidget *on_webview_create(WebKitWebView *web_view, WebKitNavigationAction *action, gpointer data) {
     WebKitURIRequest *request = action ? webkit_navigation_action_get_request(action) : NULL;
-    native_sdk_refuse_new_window(data, web_view, request ? webkit_uri_request_get_uri(request) : NULL);
+    native_sdk_refuse_new_window(data, web_view, request ? webkit_uri_request_get_uri(request) : NULL, action);
     return NULL;
 }
 
@@ -3574,7 +3636,8 @@ static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *
     /* A target=_blank link or form: ignoring it opens nothing and asks for
      * no new web view. */
     if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
-        native_sdk_refuse_new_window(data, web_view, native_sdk_decision_uri(decision, type));
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+        native_sdk_refuse_new_window(data, web_view, native_sdk_decision_uri(decision, type), action);
         webkit_policy_decision_ignore(decision);
         return TRUE;
     }
@@ -6780,6 +6843,20 @@ int native_sdk_gtk_set_view_frame(native_sdk_gtk_host_t *host, uint64_t window_i
 }
 
 int native_sdk_gtk_set_view_visible(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, int visible) {
+#if NATIVE_SDK_HAS_WEBKITGTK
+    native_sdk_gtk_window_t *win = native_sdk_find_window(host, window_id);
+    char *name = label_len ? native_sdk_strndup(label, label_len) : NULL;
+    native_sdk_gtk_webview_t *child = native_sdk_find_webview(win, name);
+    free(name);
+    if (child && child->web_view) {
+        GtkWidget *widget = GTK_WIDGET(child->web_view);
+        GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(win->gtk_window));
+        int focused = focus && (focus == widget || gtk_widget_is_ancestor(focus, widget));
+        gtk_widget_set_visible(widget, visible != 0);
+        if (!visible && focused && win->web_view) gtk_widget_grab_focus(GTK_WIDGET(win->web_view));
+        return 1;
+    }
+#endif
     return native_sdk_gtk_update_view(host, window_id, label, label_len, 0, 0, 0, 0, 0, 0, 0, 1, visible, 0, 1, 0, "", 0, 0, "", 0, 0, "", 0, 0, "", 0);
 }
 
@@ -6907,6 +6984,12 @@ int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_i
     g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_decide_policy), win);
     g_signal_connect(web_view, "create", G_CALLBACK(on_webview_create), win);
     g_signal_connect(web_view, "web-process-terminated", G_CALLBACK(native_sdk_web_process_terminated), win);
+    webview->provisional = 1;
+    g_signal_connect(web_view, "load-changed", G_CALLBACK(native_sdk_child_load_changed), win);
+    g_signal_connect(web_view, "notify::uri", G_CALLBACK(native_sdk_report_navigation), win);
+    g_object_set_data(G_OBJECT(web_view), "native-sdk-history-window", win);
+    g_signal_connect_object(webkit_web_view_get_back_forward_list(web_view), "changed",
+        G_CALLBACK(native_sdk_history_changed), web_view, 0);
     webview->url = url_copy;
     webkit_web_view_load_uri(web_view, url_copy);
     return 1;
@@ -6948,6 +7031,30 @@ int native_sdk_gtk_set_webview_frame(native_sdk_gtk_host_t *host, uint64_t windo
     webview->width = width;
     webview->height = height;
     native_sdk_apply_webview_frame(webview);
+    return 1;
+#endif
+}
+
+int native_sdk_gtk_webview_action(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label, size_t label_len, int action) {
+#if !NATIVE_SDK_HAS_WEBKITGTK
+    (void)host; (void)window_id; (void)label; (void)label_len; (void)action;
+    return 0;
+#else
+    native_sdk_gtk_window_t *win = native_sdk_find_window(host, window_id);
+    char *name = label_len ? native_sdk_strndup(label, label_len) : NULL;
+    native_sdk_gtk_webview_t *child = native_sdk_find_webview(win, name);
+    free(name);
+    if (!child || !child->web_view) return 0;
+    WebKitWebView *view = child->web_view;
+    switch (action) {
+        case NATIVE_SDK_GO_BACK: if (webkit_web_view_can_go_back(view)) webkit_web_view_go_back(view); break;
+        case NATIVE_SDK_GO_FORWARD: if (webkit_web_view_can_go_forward(view)) webkit_web_view_go_forward(view); break;
+        case NATIVE_SDK_RELOAD:
+            if (child->reported_uri) webkit_web_view_reload(view);
+            else webkit_web_view_load_uri(view, child->url);
+            break;
+        default: return 0;
+    }
     return 1;
 #endif
 }

@@ -36,6 +36,8 @@ function nscjEventTag(name: string): number {
     case "audio": return 24;
     case "video": return 25;
     case "webview_process_gone": return 30;
+    case "webview_navigation": return 33;
+    case "webview_new_window": return 34;
     case "webview_download": return 32;
     case "view_focused": return 26;
     case "tray_command": return 27;
@@ -73,6 +75,8 @@ function nscjEventName(tag: number): string {
     case 24: return "audio";
     case 25: return "video";
     case 30: return "webview_process_gone";
+    case 33: return "webview_navigation";
+    case 34: return "webview_new_window";
     case 32: return "webview_download";
     case 26: return "view_focused";
     case 27: return "tray_command";
@@ -111,6 +115,8 @@ function nscjSchema(record: number, name: string): NscJournalField[] {
     case "app_activated": return nscjFields([]);
     case "app_deactivated": return nscjFields([]);
     case "app_reopened": return nscjFields([["has_visible_windows", "bool", ""]]);
+    case "webview_navigation": return nscjFields([["window_id", "u64", ""], ["label", "str", ""], ["url", "str", ""], ["can_go_back", "bool", ""], ["can_go_forward", "bool", ""]]);
+    case "webview_new_window": return nscjFields([["window_id", "u64", ""], ["label", "str", ""], ["url", "str", ""]]);
     case "webview_download": return nscjFields([["window_id", "u64", ""], ["label", "str", ""], ["id", "u64", ""], ["state", "enum", "WebViewDownloadState"], ["url", "str", ""], ["path", "str", ""]]);
     case "frame_requested": return nscjFields([]);
     case "app_shutdown": return nscjFields([]);

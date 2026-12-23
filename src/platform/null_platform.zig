@@ -669,6 +669,7 @@ pub const NullPlatform = struct {
     /// zone (including DST at the requested instant); the null host uses this
     /// fixed offset so suites can pin exact output without ambient state.
     local_time_offset_minutes: i16 = 0,
+    last_webview_action: ?types.WebViewAction = null,
     webview_reload_count: usize = 0,
     webview_navigate_count: usize = 0,
     status_items: [max_status_items]NullStatusItem = [_]NullStatusItem{.{}} ** max_status_items,
@@ -1059,6 +1060,7 @@ pub const NullPlatform = struct {
                 .close_view_fn = closeView,
                 .create_webview_fn = createWebView,
                 .set_webview_frame_fn = setWebViewFrame,
+                .webview_action_fn = webViewAction,
                 .reload_webview_fn = reloadWebView,
                 .navigate_webview_fn = navigateWebView,
                 .set_webview_zoom_fn = setWebViewZoom,
@@ -1734,6 +1736,10 @@ pub const NullPlatform = struct {
 
     fn setViewVisible(context: ?*anyopaque, window_id: WindowId, label: []const u8, visible: bool) anyerror!void {
         const self: *NullPlatform = @ptrCast(@alignCast(context.?));
+        if (self.findWebViewIndex(window_id, label)) |index| {
+            self.webviews[index].visible = visible;
+            return;
+        }
         const index = self.findViewIndex(window_id, label) orelse return error.ViewNotFound;
         self.views[index].visible = visible;
     }
@@ -1791,6 +1797,7 @@ pub const NullPlatform = struct {
         self.webview_count += 1;
         var webview = &self.webviews[index];
         webview.window_id = options.window_id;
+        webview.visible = true;
         webview.frame = options.frame;
         webview.layer = options.layer;
         webview.transparent = options.transparent;
@@ -1819,6 +1826,12 @@ pub const NullPlatform = struct {
     /// Simulate a callback even after a view has been removed.
     pub fn webViewProcessGone(_: *NullPlatform, window_id: WindowId, label: []const u8, timestamp_ns: u64) Event {
         return .{ .webview_process_gone = .{ .window_id = window_id, .label = label, .process = .content, .reason = .unknown, .timestamp_ns = timestamp_ns } };
+    }
+
+    fn webViewAction(context: ?*anyopaque, window_id: WindowId, label: []const u8, action: types.WebViewAction) anyerror!void {
+        const self: *NullPlatform = @ptrCast(@alignCast(context.?));
+        if (self.findWebViewIndex(window_id, label) == null) return error.WebViewNotFound;
+        self.last_webview_action = action;
     }
 
     fn reloadWebView(context: ?*anyopaque, window_id: WindowId, label: []const u8) anyerror!void {
@@ -3602,6 +3615,7 @@ pub const NullPlatform = struct {
         while (cursor + 1 < self.webview_count) : (cursor += 1) {
             const next = self.webviews[cursor + 1];
             self.webviews[cursor] = .{
+                .visible = next.visible,
                 .window_id = next.window_id,
                 .frame = next.frame,
                 .layer = next.layer,
@@ -3950,6 +3964,7 @@ pub const NullPlatform = struct {
 };
 
 pub const NullWebView = struct {
+    visible: bool = true,
     window_drag_regions: bool = false,
     window_id: WindowId = 1,
     label: []const u8 = "",

@@ -237,6 +237,47 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
             try dispatchEvent(self, app, .{ .webview_download = download });
         }
 
+        pub fn handleWebViewEvent(self: *Runtime, app: App, value: anytype) !void {
+            const navigation = @TypeOf(value) == platform.WebViewNavigationEvent;
+            const index = WindowViewMethods().findWebViewIndex(self, value.window_id, value.label) orelse return;
+            const view = &self.webviews[index];
+            var detail = value;
+            var buffer: [platform.max_window_event_detail_bytes]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buffer);
+            try writer.print("{{\"windowId\":{d},\"label\":", .{value.window_id});
+            try json.writeString(&writer, value.label);
+            if (navigation) try writer.print(",\"canGoBack\":{},\"canGoForward\":{}", .{ value.can_go_back, value.can_go_forward });
+            try writer.writeAll(",\"url\":");
+            const start = writer.end;
+            if (value.url.len <= platform.max_webview_url_bytes) {
+                json.writeString(&writer, value.url) catch {
+                    writer.end = start;
+                };
+            }
+            const omitted = writer.end == start or writer.end == buffer.len;
+            if (omitted) {
+                writer.end = start;
+                try writer.writeAll("\"\"");
+                detail.url = "";
+            }
+            try writer.writeByte('}');
+            if (navigation) {
+                // Different oversized URLs still represent different navigations.
+                const omitted_hash = if (omitted) std.hash.Wyhash.hash(0, value.url) else null;
+                if (view.has_navigation and view.omitted_url_hash == omitted_hash and std.mem.eql(u8, view.current_url, detail.url) and
+                    view.can_go_back == value.can_go_back and view.can_go_forward == value.can_go_forward) return;
+                view.current_url = try copyInto(&view.current_url_storage, detail.url);
+                view.can_go_back = value.can_go_back;
+                view.can_go_forward = value.can_go_forward;
+                view.has_navigation = true;
+                view.omitted_url_hash = omitted_hash;
+            }
+            if (omitted) std.log.warn("webview event URL too long for window {d}, view {s}, omitting URL", .{ value.window_id, value.label });
+            const name = if (navigation) "webview:navigate" else "webview:new-window";
+            emitWindowEvent(self, value.window_id, name, writer.buffered()) catch |err| log(self, "webview.event.emit_failed", @errorName(err), &.{trace.string("event", name)});
+            try dispatchEvent(self, app, if (navigation) .{ .webview_navigation = detail } else .{ .webview_new_window = detail });
+        }
+
         fn emitDownloadEvent(self: *Runtime, download: platform.WebViewDownloadEvent) anyerror!void {
             var buffer: [platform.max_window_event_detail_bytes]u8 = undefined;
             var writer = std.Io.Writer.fixed(&buffer);
@@ -494,6 +535,8 @@ pub fn RuntimeFlow(comptime Runtime: type) type {
                     self.invalidated = true;
                 },
                 .webview_process_gone => try handleWebViewProcessGone(self, app, event_value.webview_process_gone),
+                .webview_navigation => try handleWebViewEvent(self, app, event_value.webview_navigation),
+                .webview_new_window => try handleWebViewEvent(self, app, event_value.webview_new_window),
                 .webview_download => try handleWebViewDownload(self, app, event_value.webview_download),
                 .focus_view => {
                     const focus = event_value.view_focused;

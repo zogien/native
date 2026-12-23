@@ -175,6 +175,9 @@ pub fn RuntimeWindowViewRuntime(comptime Runtime: type) type {
             try Self.validateViewParent(self, window_id);
             try @import("shell_admission_policy.zig").label(self.shell_admission_policy, 0, label);
             if (!Self.viewLabelExists(self, window_id, label)) return error.ViewNotFound;
+            if (Self.findWebViewIndex(self, window_id, label)) |index| {
+                if (!self.webviews[index].visible) return error.UnsupportedViewFocus;
+            }
             try self.options.platform.services.focusView(window_id, label);
             try Self.setFocusedView(self, window_id, label);
             self.invalidateFor(.command, null);
@@ -293,19 +296,8 @@ pub fn RuntimeWindowViewRuntime(comptime Runtime: type) type {
             var cursor = index;
             while (cursor + 1 < self.webview_count) : (cursor += 1) {
                 const next = self.webviews[cursor + 1];
-                self.webviews[cursor] = .{
-                    .id = next.id,
-                    .window_id = next.window_id,
-                    .frame = next.frame,
-                    .local_frame = next.local_frame,
-                    .layer = next.layer,
-                    .zoom = next.zoom,
-                    .transparent = next.transparent,
-                    .bridge_enabled = next.bridge_enabled,
-                    .window_drag_regions = next.window_drag_regions,
-                    .focused = next.focused,
-                    .open = next.open,
-                };
+                self.webviews[cursor] = next;
+                self.webviews[cursor].current_url = self.webviews[cursor].current_url_storage[0..next.current_url.len];
                 self.webviews[cursor].label = copyInto(&self.webviews[cursor].label_storage, next.label) catch unreachable;
                 self.webviews[cursor].parent = if (next.parent) |parent| copyInto(&self.webviews[cursor].parent_storage, parent) catch unreachable else null;
                 self.webviews[cursor].url = copyInto(&self.webviews[cursor].url_storage, next.url) catch unreachable;
@@ -357,9 +349,11 @@ pub fn RuntimeWindowViewRuntime(comptime Runtime: type) type {
                 if (reserved) {
                     if (Self.findWebViewIndex(self, options.window_id, options.label)) |index| Self.removeWebViewAt(self, index);
                 }
-                self.options.platform.services.closeView(options.window_id, options.label) catch {};
+                self.options.platform.services.closeWebView(options.window_id, options.label) catch {};
             }
+            if (!options.visible) try self.options.platform.services.setViewVisible(options.window_id, options.label, false);
             try Self.reserveWebView(self, WindowStorageMethods.allocateViewId(self), options.window_id, options.label, options.parent, options.url, options.frame, platform_options.frame, options.layer, options.transparent, options.bridge_enabled, options.window_drag_regions);
+            self.webviews[self.webview_count - 1].visible = options.visible;
             reserved = true;
             self.invalidateFor(.command, platform_options.frame);
             return viewInfoFromWebView(self.webviews[self.webview_count - 1]);
@@ -370,11 +364,22 @@ pub fn RuntimeWindowViewRuntime(comptime Runtime: type) type {
             self.windows[index].main_parent = if (parent) |value| try copyInto(&self.windows[index].main_parent_storage, value) else null;
         }
 
+        /// Operate on the engine's history without changing the SDK recovery URL.
+        pub fn webViewAction(self: *Runtime, window_id: platform.WindowId, label: []const u8, action: platform.WebViewAction) !void {
+            if (!self.options.web_layer) return error.WebViewLayerNotBuilt;
+            try Self.validateWebViewParent(self, window_id);
+            try @import("shell_admission_policy.zig").label(self.shell_admission_policy, 1, label);
+            if (isMainWebViewLabel(label)) return error.InvalidWebViewOptions;
+            if (self.options.platform.services.webview_action_fn == null) return error.UnsupportedService;
+            if (Self.findWebViewIndex(self, window_id, label) == null) return error.WebViewNotFound;
+            try self.options.platform.services.webViewAction(window_id, label, action);
+        }
+
         pub fn updateWebViewView(self: *Runtime, window_id: platform.WindowId, label: []const u8, patch: platform.ViewPatch) !platform.ViewInfo {
-            if (patch.visible != null or patch.enabled != null or patch.role != null or patch.accessibility_label != null or patch.text != null or patch.command != null) return error.InvalidViewOptions;
+            if (patch.enabled != null or patch.role != null or patch.accessibility_label != null or patch.text != null or patch.command != null) return error.InvalidViewOptions;
             if (isMainWebViewLabel(label)) {
                 const window_index = WindowStorageMethods.findWindowIndexById(self, window_id) orelse return error.WindowNotFound;
-                if (patch.url != null) return error.InvalidViewOptions;
+                if (patch.url != null or patch.visible != null) return error.InvalidViewOptions;
                 if (patch.frame) |view_frame| {
                     try @import("shell_admission_policy.zig").frame(self.shell_admission_policy, 2, view_frame);
                     if (self.windows[window_index].source != null) {
@@ -411,6 +416,11 @@ pub fn RuntimeWindowViewRuntime(comptime Runtime: type) type {
                 try Self.validateWebViewUrl(self, label, url);
                 try self.options.platform.services.navigateWebView(window_id, label, url);
                 self.webviews[webview_index].url = try copyInto(&self.webviews[webview_index].url_storage, url);
+            }
+            if (patch.visible) |visible| {
+                try self.options.platform.services.setViewVisible(window_id, label, visible);
+                self.webviews[webview_index].visible = visible;
+                if (!visible and self.webviews[webview_index].focused) try Self.setFocusedView(self, window_id, "main");
             }
             self.invalidateFor(.command, patch.frame);
             return viewInfoFromWebView(self.webviews[webview_index]);

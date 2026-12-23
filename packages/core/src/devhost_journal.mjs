@@ -10,7 +10,8 @@ import fs from "node:fs";
 // Renderer exits include a per-view identity, optional signed code and monotonic timestamp.
 // App reopen events carry the original window visibility flag.
 // WebView download steps carry their view, id, state, URL and destination.
-export const journalFormatFingerprint = 0x7b4be9bade8f0968n;
+// Child navigation and new-window events include the window, label and URL.
+export const journalFormatFingerprint = 0xffe1f10b072d8504n;
 export const automationProtocolFingerprint = 0x51f7889bbe3305e7n;
 
 const requestKeyBase = 0x5453525100000000n;

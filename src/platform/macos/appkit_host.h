@@ -45,6 +45,8 @@ typedef enum {
     NATIVE_SDK_APPKIT_EVENT_UPDATE_CHECK_FAILED = 26,
     NATIVE_SDK_APPKIT_EVENT_APP_REOPENED = 27,
     NATIVE_SDK_APPKIT_EVENT_WEBVIEW_DOWNLOAD = 28,
+    NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NAVIGATION = 29,
+    NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NEW_WINDOW = 30,
 } native_sdk_appkit_event_kind_t;
 
 /* Wire values shared with platform.WebViewProcessGoneReason. */
@@ -397,6 +399,10 @@ typedef struct {
     size_t download_url_len;
     const char *download_path;
     size_t download_path_len;
+    const char *webview_url;
+    size_t webview_url_len;
+    int can_go_back;
+    int can_go_forward;
 } native_sdk_appkit_event_t;
 
 typedef void (*native_sdk_open_urls_callback_t)(const uint8_t *fields, size_t len, uint64_t received_ms);
@@ -581,6 +587,7 @@ int native_sdk_appkit_window_chrome_insets(native_sdk_appkit_host_t *host, uint6
 int native_sdk_appkit_create_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len, double x, double y, double width, double height, int layer, int transparent, int bridge_enabled);
 int native_sdk_appkit_set_webview_frame(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, double x, double y, double width, double height);
 void native_sdk_appkit_reload_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len);
+int native_sdk_appkit_webview_action(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, int action);
 int native_sdk_appkit_navigate_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len);
 int native_sdk_appkit_set_webview_zoom(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, double zoom);
 int native_sdk_appkit_set_webview_layer(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, int layer);

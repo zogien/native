@@ -267,7 +267,7 @@ private:
     IMPLEMENT_REFCOUNTING(NativeSdkCefBridgeV8Handler);
 };
 
-class NativeSdkCefClient final : public CefClient, public CefLifeSpanHandler, public CefLoadHandler, public CefRequestHandler, public CefFocusHandler, public CefDragHandler, public CefPermissionHandler, public CefDownloadHandler {
+class NativeSdkCefClient final : public CefClient, public CefLifeSpanHandler, public CefLoadHandler, public CefDisplayHandler, public CefRequestHandler, public CefFocusHandler, public CefDragHandler, public CefPermissionHandler, public CefDownloadHandler {
 public:
     explicit NativeSdkCefClient(NativeSdkChromiumHost *host, uint64_t window_id, bool window_drag_regions) : host_(host), window_id_(window_id), window_drag_regions_(window_drag_regions) {}
     NativeSdkCefClient(NativeSdkChromiumHost *host, uint64_t window_id, std::string webview_key, uint64_t webview_generation, bool bridge_enabled, bool window_drag_regions) : host_(host), window_id_(window_id), webview_key_(webview_key), webview_generation_(webview_generation), bridge_enabled_(bridge_enabled), window_drag_regions_(window_drag_regions) {}
@@ -283,6 +283,11 @@ public:
     CefRefPtr<CefLoadHandler> GetLoadHandler() override {
         return this;
     }
+
+    CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+    void OnAddressChange(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&) override;
+    void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool, bool, bool) override;
+    bool HasCommittedPage() const { return !reported_url_.empty(); }
 
     CefRefPtr<CefFocusHandler> GetFocusHandler() override {
         return this;
@@ -321,6 +326,12 @@ private:
     NSMutableSet<NativeSdkCefPermission *> *prompts_ = [NSMutableSet set];
     std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> pending_downloads_;
     NativeSdkChromiumHost *host_;
+    void ReportNavigation(CefRefPtr<CefBrowser> browser, const std::string& url);
+    bool load_failed_ = false;
+    bool committed_ = false;
+    std::string reported_url_;
+    bool reported_back_ = false;
+    bool reported_forward_ = false;
     int browser_id_ = -1;
     uint64_t window_id_;
     std::string webview_key_;
@@ -695,7 +706,7 @@ static const char *NativeSdkCefBridgeScript() {
         "function commandPayload(value){if(typeof value==='string'){return {name:ensureString(value,'command')};}value=value||{};var name=value.name!=null?value.name:value.id;return {name:ensureString(name,'command')};}"
         "function validateWebViewSelector(options){if(options.label!=null){ensureString(options.label,'label');}if(options.windowId!=null&&(typeof options.windowId!=='number'||!isFinite(options.windowId)||options.windowId<0||Math.floor(options.windowId)!==options.windowId)){throw new TypeError('windowId must be a non-negative integer');}}"
         "function framePayload(options){options=options||{};validateWebViewSelector(options);var frame=options.frame||options;return {label:options.label,windowId:options.windowId,url:options.url,frame:{x:frame.x==null?0:ensureNumber(frame.x,'frame.x'),y:frame.y==null?0:ensureNumber(frame.y,'frame.y'),width:ensureNumber(frame.width,'frame.width'),height:ensureNumber(frame.height,'frame.height')}};}"
-        "function createPayload(options){options=options||{};ensureString(options.url,'url');var payload=framePayload(options);if(options.layer!=null){payload.layer=ensureNumber(options.layer,'layer');}if(options.transparent!=null){payload.transparent=!!options.transparent;}if(options.bridge!=null){payload.bridge=!!options.bridge;}return payload;}"
+        "function createPayload(options){options=options||{};ensureString(options.url,'url');var payload=framePayload(options);if(options.layer!=null){payload.layer=ensureNumber(options.layer,'layer');}if(options.transparent!=null){payload.transparent=!!options.transparent;}if(options.bridge!=null){payload.bridge=!!options.bridge;}if(options.visible!=null){payload.visible=!!options.visible;}return payload;}"
         "function navigatePayload(options){options=options||{};validateWebViewSelector(options);ensureString(options.url,'url');return {label:options.label,windowId:options.windowId,url:options.url};}"
         "function closePayload(options){options=options||{};validateWebViewSelector(options);return {label:options.label,windowId:options.windowId};}"
         "function webviewHandle(info){return Object.freeze(Object.assign({},info,{setFrame:function(frame){return webviews.setFrame({label:info.label,windowId:info.windowId,frame:frame});},navigate:function(url){return webviews.navigate({label:info.label,windowId:info.windowId,url:url});},setZoom:function(zoom){return webviews.setZoom({label:info.label,windowId:info.windowId,zoom:zoom});},setLayer:function(layer){return webviews.setLayer({label:info.label,windowId:info.windowId,layer:layer});},close:function(){return webviews.close({label:info.label,windowId:info.windowId});}}));}"
@@ -784,6 +795,9 @@ static const char *NativeSdkCefBridgeScript() {
         "list:function(){return invoke('native-sdk.webview.list',{});},"
         "setFrame:function(options){return invoke('native-sdk.webview.setFrame',framePayload(options));},"
         "navigate:function(options){return invoke('native-sdk.webview.navigate',navigatePayload(options));},"
+        "goBack:function(options){return invoke('native-sdk.webview.goBack',closePayload(options));},"
+        "goForward:function(options){return invoke('native-sdk.webview.goForward',closePayload(options));},"
+        "reload:function(options){return invoke('native-sdk.webview.reload',closePayload(options));},"
         "setZoom:function(options){return invoke('native-sdk.webview.setZoom',zoomPayload(options));},"
         "setLayer:function(options){return invoke('native-sdk.webview.setLayer',layerPayload(options));},"
         "close:function(options){return invoke('native-sdk.webview.close',closePayload(options));}"
@@ -2947,8 +2961,48 @@ void NativeSdkCefClient::CancelPermissions() {
     for (NativeSdkCefPermission *request in prompts_.allObjects) [request finish:CEF_PERMISSION_RESULT_DISMISS];
 }
 
+void NativeSdkCefClient::ReportNavigation(CefRefPtr<CefBrowser> browser, const std::string& url) {
+    if (webview_key_.empty() || !committed_ || load_failed_ || url.empty() || host_.didShutdown) return;
+    NSString *key = [NSString stringWithUTF8String:webview_key_.c_str()];
+    if (![host_ webViewGeneration:webview_generation_ matchesKey:key] || [host_.closingWebViewKeys containsObject:key]) return;
+    bool back = browser->CanGoBack(), forward = browser->CanGoForward();
+    if (reported_url_ == url && reported_back_ == back && reported_forward_ == forward) return;
+    reported_url_ = url;
+    reported_back_ = back;
+    reported_forward_ = forward;
+    std::string label = WebViewLabel();
+    [host_ emitEvent:(native_sdk_appkit_event_t){
+        .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NAVIGATION,
+        .window_id = window_id_, .view_label = label.c_str(), .view_label_len = label.size(),
+        .webview_url = url.c_str(), .webview_url_len = url.size(),
+        .can_go_back = back, .can_go_forward = forward,
+    }];
+}
+
+// Same-document changes skip OnLoadStart. Read the history flags again
+// when loading settles in case Chromium changed only the forward list.
+void NativeSdkCefClient::OnAddressChange(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, const CefString& url) {
+    if (!frame->IsMain() || webview_key_.empty()) return;
+    // CanGoBack and CanGoForward still describe the old entry inside
+    // OnAddressChange. Read both together on the next UI turn.
+    CefRefPtr<NativeSdkCefClient> client(this);
+    const auto address = url.ToString();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (browser->IsValid() && !browser->IsLoading()) client->ReportNavigation(browser, address);
+    });
+}
+
+void NativeSdkCefClient::OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool loading, bool, bool) {
+    if (!loading && !webview_key_.empty()) {
+        auto frame = browser->GetMainFrame();
+        if (frame) ReportNavigation(browser, frame->GetURL().ToString());
+    }
+}
+
 void NativeSdkCefClient::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType) {
     if (!frame->IsMain()) return;
+    load_failed_ = false;
+    committed_ = true;
     CancelPermissions();
     // Chromium persists ACCEPT and DENY in the shared profile and skips
     // OnShowPermissionPrompt on a subsequent visit. Re-evaluate the current
@@ -3100,6 +3154,7 @@ void NativeSdkCefClient::OnGotFocus(CefRefPtr<CefBrowser> browser) {
 void NativeSdkCefClient::OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode, const CefString& errorText, const CefString& failedUrl) {
     (void)browser;
     (void)errorText;
+    if (frame && frame->IsMain() && errorCode != ERR_ABORTED) load_failed_ = true;
     if (!frame || !frame->IsMain() || errorCode != ERR_FILE_NOT_FOUND) return;
     NSString *fallback = [host_ fallbackURLForWindowId:window_id_];
     if (fallback.length == 0) return;
@@ -3133,7 +3188,6 @@ bool NativeSdkCefClient::OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<
     (void)popup_id;
     (void)target_frame_name;
     (void)target_disposition;
-    (void)user_gesture;
     (void)popupFeatures;
     (void)windowInfo;
     (void)client;
@@ -3143,9 +3197,19 @@ bool NativeSdkCefClient::OnBeforePopup(CefRefPtr<CefBrowser> browser, CefRefPtr<
     if (host_.didShutdown) return true;
     std::string url = target_url.ToString();
     NSString *urlString = [[NSString alloc] initWithBytes:url.data() length:url.size() encoding:NSUTF8StringEncoding] ?: @"";
-    [host_ refuseNewWindowForURL:urlString.length ? [NSURL URLWithString:urlString] : nil
-                       windowId:window_id_
-                         policy:native_sdk_webview_policy(host_.webViewPolicies, WebViewLabel().c_str())];
+    NSURL *target = urlString.length ? [NSURL URLWithString:urlString] : nil;
+    std::string label = WebViewLabel();
+    const auto *policy = native_sdk_webview_policy(host_.webViewPolicies, label.c_str());
+    [host_ refuseNewWindowForURL:target windowId:window_id_ policy:policy];
+    if (user_gesture && policy && native_sdk_webview_http_url(url.c_str()) &&
+        [host_ webViewGeneration:webview_generation_ matchesKey:[NSString stringWithUTF8String:webview_key_.c_str()]] &&
+        [host_ allowsNavigationURL:target windowId:window_id_ policy:policy]) {
+        [host_ emitEvent:(native_sdk_appkit_event_t){
+            .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NEW_WINDOW,
+            .window_id = window_id_, .view_label = label.c_str(), .view_label_len = label.size(),
+            .webview_url = url.c_str(), .webview_url_len = url.size(),
+        }];
+    }
     return true;
 }
 
@@ -3499,12 +3563,18 @@ int native_sdk_appkit_set_view_frame(native_sdk_appkit_host_t *host, uint64_t wi
 }
 
 int native_sdk_appkit_set_view_visible(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, int visible) {
-    (void)host;
-    (void)window_id;
-    (void)label;
-    (void)label_len;
-    (void)visible;
-    return 0;
+    NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    NSString *name = [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding];
+    NSView *view = object.webviewViews[[object webViewKeyForWindow:window_id label:name]];
+    if (!view) return 0;
+    NSResponder *responder = view.window.firstResponder;
+    BOOL focused = [responder isKindOfClass:NSView.class] && [(NSView *)responder isDescendantOf:view];
+    view.hidden = !visible;
+    if (!visible && focused && object.browsers) {
+        auto main = object.browsers->find(window_id);
+        if (main != object.browsers->end() && main->second) main->second->GetHost()->SetFocus(true);
+    }
+    return 1;
 }
 
 int native_sdk_appkit_set_view_cursor(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, int cursor) {
@@ -3752,6 +3822,32 @@ void native_sdk_appkit_reload_webview(native_sdk_appkit_host_t *host, uint64_t w
     NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
     NSString *name = [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding];
     if (name) [object reloadWebViewInWindow:window_id label:name];
+}
+
+int native_sdk_appkit_webview_action(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, int action) {
+    NativeSdkChromiumHost *object = (__bridge NativeSdkChromiumHost *)host;
+    NSString *name = [[NSString alloc] initWithBytes:label length:label_len encoding:NSUTF8StringEncoding];
+    NSString *key = [object webViewKeyForWindow:window_id label:name];
+    if (!object.webviewViews[key] || !object.webviewBrowsers || !object.webviewCefClients) return 0;
+    const auto entry = object.webviewBrowsers->find(key.UTF8String);
+    if (entry == object.webviewBrowsers->end() || !entry->second) return 1; // still creating the browser
+    auto browser = entry->second;
+    switch (action) {
+        case NATIVE_SDK_GO_BACK:
+            // Chromium's toolbar action skips history entries created
+            // without user activation. Traverse exactly one entry.
+            if (browser->CanGoBack()) browser->GetMainFrame()->ExecuteJavaScript("history.back()", "", 0);
+            break;
+        case NATIVE_SDK_GO_FORWARD: if (browser->CanGoForward()) browser->GoForward(); break;
+        case NATIVE_SDK_RELOAD: {
+            auto client = object.webviewCefClients->find(key.UTF8String);
+            if (client != object.webviewCefClients->end() && client->second->HasCommittedPage()) browser->Reload();
+            else [object reloadWebViewInWindow:window_id label:name];
+            break;
+        }
+        default: return 0;
+    }
+    return 1;
 }
 
 int native_sdk_appkit_navigate_webview(native_sdk_appkit_host_t *host, uint64_t window_id, const char *label, size_t label_len, const char *url, size_t url_len) {

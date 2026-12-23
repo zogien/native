@@ -710,3 +710,99 @@ test "WebView navigation replaces the app list by exact child label without gran
         try std.testing.expectEqual(case[1], std.mem.indexOf(u8, harness.null_platform.lastBridgeResponse(), "permission_denied") != null);
     }
 }
+
+test "child WebView controls, visibility and committed state survive bridge refreshes" {
+    const TestApp = struct {
+        navigations: usize = 0,
+        popups: usize = 0,
+
+        fn app(self: *@This()) App {
+            return .{ .context = self, .name = "history", .source = platform.WebViewSource.html("<p>Main</p>"), .event_fn = event };
+        }
+
+        fn event(context: *anyopaque, _: *Runtime, value: Event) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            switch (value) {
+                .webview_navigation => |nav| {
+                    try std.testing.expect(nav.can_go_back);
+                    try std.testing.expectEqualStrings(if (self.navigations == 0) "https://example.org/b" else "", nav.url);
+                    self.navigations += 1;
+                },
+                .webview_new_window => |popup| {
+                    try std.testing.expectEqualStrings("reader", popup.label);
+                    try std.testing.expectEqualStrings(if (self.popups == 0) "https://example.org/c" else "", popup.url);
+                    self.popups += 1;
+                },
+                else => {},
+            }
+        }
+
+        fn call(self: *@This(), h: anytype, command: []const u8, payload: []const u8, expected: []const u8) !void {
+            var buffer: [512]u8 = undefined;
+            try h.runtime.dispatchPlatformEvent(self.app(), .{ .bridge_message = .{
+                .bytes = try std.fmt.bufPrint(&buffer, "{{\"id\":\"test\",\"command\":\"native-sdk.{s}\",\"payload\":{s}}}", .{ command, payload }),
+                .origin = "zero://inline",
+                .window_id = 1,
+            } });
+            try std.testing.expect(std.mem.indexOf(u8, h.null_platform.lastBridgeResponse(), expected) != null);
+        }
+    };
+    var state = TestApp{};
+    const h = try TestHarness().create(std.testing.allocator, .{});
+    defer h.destroy(std.testing.allocator);
+    h.runtime.options.js_window_api = true;
+    h.runtime.options.security.navigation.allowed_origins = &.{ "zero://inline", "https://example.org" };
+    try h.start(state.app());
+    const ok = "\"ok\":true";
+    const err = "\"ok\":false";
+    const reader = "{\"label\":\"reader\",\"windowId\":1}";
+    try state.call(h, "view.create", "{\"kind\":\"webview\",\"label\":\"reader\",\"url\":\"https://example.org/a\",\"frame\":{\"width\":200,\"height\":100},\"visible\":false}", "\"visible\":false");
+    try std.testing.expect(!h.null_platform.webviews[0].visible);
+    try state.call(h, "view.list", "{}", "\"visible\":false");
+    try state.call(h, "view.setVisible", "{\"label\":\"reader\",\"visible\":true}", "\"visible\":true");
+    try h.runtime.focusView(1, "reader");
+    try std.testing.expect(h.runtime.webviews[0].focused);
+    try state.call(h, "view.setVisible", "{\"label\":\"main\",\"visible\":false}", err);
+    try state.call(h, "view.update", "{\"label\":\"reader\",\"visible\":false}", "\"visible\":false");
+    try std.testing.expect(h.runtime.windows[0].main_focused and !h.runtime.webviews[0].focused);
+    try std.testing.expectError(error.UnsupportedViewFocus, h.runtime.focusView(1, "reader"));
+    _ = try h.runtime.updateView(1, "reader", .{ .layer = 3 });
+    try std.testing.expect(!h.null_platform.webviews[0].visible);
+    inline for (.{ "goBack", "goForward", "reload" }, [_]platform.WebViewAction{ .go_back, .go_forward, .reload }) |name, action| {
+        const command = "webview." ++ name;
+        h.runtime.options.security.permissions = &.{security.permission_view};
+        try state.call(h, command, reader, "permission_denied");
+        h.runtime.options.security.permissions = &.{security.permission_window};
+        for ([_][]const u8{ "{}", "{\"label\":42}", "{\"label\":\"main\"}", "{\"label\":\"missing\"}", "{\"label\":\"reader\",\"windowId\":\"1\"}", "{\"label\":\"reader\",\"windowId\":2}" }) |invalid| {
+            try state.call(h, command, invalid, err);
+        }
+        try state.call(h, command, reader, ok);
+        try std.testing.expectEqual(action, h.null_platform.last_webview_action.?);
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.null_platform.webview_reload_count);
+    var nav = platform.WebViewNavigationEvent{ .window_id = 1, .label = "reader", .url = "https://example.org/b", .can_go_back = true, .can_go_forward = false };
+    for (0..2) |_| try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    try std.testing.expectEqual(@as(usize, 1), state.navigations);
+    try std.testing.expectEqualStrings("webview:navigate", h.null_platform.lastWindowEventName());
+    try std.testing.expect(std.mem.indexOf(u8, h.null_platform.lastWindowEventDetail(), "\"canGoBack\":true") != null);
+    try state.call(h, "webview.list", "{}", "\"url\":\"https://example.org/a\",\"currentUrl\":\"https://example.org/b\",\"canGoBack\":true,\"canGoForward\":false");
+    const long = "https://example.org/" ++ "x" ** platform.max_webview_url_bytes;
+    nav.url = long;
+    try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    try std.testing.expectEqual(@as(usize, 2), state.navigations);
+    try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    nav.url = long ++ "y";
+    try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    try std.testing.expectEqual(@as(usize, 3), state.navigations);
+    try std.testing.expect(std.mem.indexOf(u8, h.null_platform.lastWindowEventDetail(), "\"url\":\"\"") != null);
+    for ([_][]const u8{ "https://example.org/c", long }) |url| {
+        try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_new_window = .{ .window_id = 1, .label = "reader", .url = url } });
+    }
+    try std.testing.expectEqual(@as(usize, 2), state.popups);
+    try std.testing.expectEqualStrings("webview:new-window", h.null_platform.lastWindowEventName());
+    try std.testing.expectEqualStrings("{\"windowId\":1,\"label\":\"reader\",\"url\":\"\"}", h.null_platform.lastWindowEventDetail());
+    try state.call(h, "webview.create", "{\"label\":\"second\",\"url\":\"https://example.org/\",\"frame\":{\"width\":120,\"height\":100},\"visible\":false}", ok);
+    try std.testing.expect(!h.null_platform.webviews[1].visible);
+    h.runtime.options.platform.services.webview_action_fn = null;
+    try std.testing.expectError(error.UnsupportedService, h.runtime.webViewAction(1, "reader", .reload));
+}
