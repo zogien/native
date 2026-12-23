@@ -1,3 +1,9 @@
+/* glibc 2.35 exposes RTLD_DEFAULT only with GNU extensions enabled
+ * before the first system header, including in tests that include this file. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+
 #include "gtk_host.h"
 #include "alert_text.h"
 #include "../dialog_buttons.h"
