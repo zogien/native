@@ -566,6 +566,7 @@ struct native_sdk_gtk_host {
      * the idle clears it as its first act. */
     guint stop_idle_source;
 
+    native_sdk_webview_policies_t webview_policies;
     char **allowed_origins;
     int allowed_origins_count;
     char **allowed_external_urls;
@@ -651,6 +652,7 @@ struct native_sdk_gtk_host {
 
 static void native_sdk_emit(native_sdk_gtk_host_t *host, native_sdk_gtk_event_t event);
 #if NATIVE_SDK_HAS_WEBKITGTK
+static const char *native_sdk_webview_identity(native_sdk_gtk_host_t *host, WebKitWebView *web_view, uint64_t *window_id);
 static gboolean native_sdk_decide_response(WebKitPolicyDecision *decision);
 static void native_sdk_end_view_downloads(native_sdk_gtk_host_t *host, uint64_t window_id, const char *label);
 #endif
@@ -2194,6 +2196,19 @@ static int native_sdk_policy_list_matches(char **values, int count, const char *
     return matched;
 }
 
+static int native_sdk_child_allows_uri(const native_sdk_webview_policy_t *policy, const char *uri) {
+    char *origin = native_sdk_origin_for_uri(uri);
+    int allowed = native_sdk_webview_allows(policy, uri, origin);
+    g_free(origin);
+    return allowed;
+}
+
+static int native_sdk_allows_view_url(native_sdk_gtk_host_t *host, const char *label, const char *uri) {
+    const native_sdk_webview_policy_t *policy = native_sdk_webview_policy(host->webview_policies, label);
+    if (policy) return native_sdk_child_allows_uri(policy, uri);
+    return native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, uri);
+}
+
 /* security.navigation.external_links.allowed_urls against a URL a page
  * navigates to or asks a new window for, by the rules in
  * ../external_url_policy.h: "*" is every http(s) URL, other schemes only
@@ -3512,18 +3527,25 @@ static void native_sdk_open_external_uri(GtkWindow *parent, const char *uri) {
 }
 
 #if NATIVE_SDK_HAS_WEBKITGTK
+static const native_sdk_webview_policy_t *native_sdk_policy_for_view(native_sdk_gtk_host_t *host, WebKitWebView *web_view) {
+    uint64_t window_id;
+    return native_sdk_webview_policy(host->webview_policies, native_sdk_webview_identity(host, web_view, &window_id));
+}
+
 /* A page asked for a new window: a target=_blank link or form, or
  * window.open. WebViews open none of their own. An external URL that
  * security.navigation.external_links allows goes to the system browser, as
  * it would from the page itself; anything else is dropped with a note on
  * stderr. Only the origin is printed, since query strings can carry tokens.
  * A blob: URL is judged by the origin inside it. */
-static void native_sdk_refuse_new_window(native_sdk_gtk_window_t *win, const char *uri) {
+static void native_sdk_refuse_new_window(native_sdk_gtk_window_t *win, WebKitWebView *web_view, const char *uri) {
     native_sdk_gtk_host_t *host = win->host;
     const char *policy_uri = uri && g_str_has_prefix(uri, "blob:") ? uri + 5 : uri;
     const int blank = !policy_uri || !policy_uri[0] || strncmp(policy_uri, "about:", 6) == 0;
     char *origin = blank ? NULL : native_sdk_origin_for_uri(policy_uri);
-    const int own = blank || (origin && native_sdk_window_allows_asset_origin(win, origin)) ||
+    const native_sdk_webview_policy_t *policy = native_sdk_policy_for_view(host, web_view);
+    const int own = policy ? native_sdk_child_allows_uri(policy, uri) :
+        blank || (origin && native_sdk_window_allows_asset_origin(win, origin)) ||
         native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, policy_uri);
     if (!own && host->external_link_action == 1 && native_sdk_external_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
         native_sdk_open_external_uri(win->gtk_window, uri);
@@ -3542,34 +3564,35 @@ static void native_sdk_refuse_new_window(native_sdk_gtk_window_t *win, const cha
  * decision first. Returning NULL opens nothing, and the page's window.open
  * returns null. */
 static GtkWidget *on_webview_create(WebKitWebView *web_view, WebKitNavigationAction *action, gpointer data) {
-    (void)web_view;
     WebKitURIRequest *request = action ? webkit_navigation_action_get_request(action) : NULL;
-    native_sdk_refuse_new_window(data, request ? webkit_uri_request_get_uri(request) : NULL);
+    native_sdk_refuse_new_window(data, web_view, request ? webkit_uri_request_get_uri(request) : NULL);
     return NULL;
 }
 
 static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
-    (void)web_view;
     if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return native_sdk_decide_response(decision);
     /* A target=_blank link or form: ignoring it opens nothing and asks for
      * no new web view. */
     if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
-        native_sdk_refuse_new_window(data, native_sdk_decision_uri(decision, type));
+        native_sdk_refuse_new_window(data, web_view, native_sdk_decision_uri(decision, type));
         webkit_policy_decision_ignore(decision);
         return TRUE;
     }
     native_sdk_gtk_window_t *win = data;
     native_sdk_gtk_host_t *host = win->host;
-    const char *uri = native_sdk_navigation_uri(decision, type);
-    if (!uri || !uri[0] || strncmp(uri, "about:", 6) == 0) {
-        webkit_policy_decision_use(decision);
-        return TRUE;
+    const native_sdk_webview_policy_t *policy = native_sdk_policy_for_view(host, web_view);
+    const char *uri = policy ? native_sdk_decision_uri(decision, type) : native_sdk_navigation_uri(decision, type);
+    int allowed;
+    if (policy) {
+        allowed = native_sdk_child_allows_uri(policy, uri);
+    } else {
+        char *origin = native_sdk_origin_for_uri(uri);
+        allowed = !uri || !uri[0] || strncmp(uri, "about:", 6) == 0 ||
+            (origin && native_sdk_window_allows_asset_origin(win, origin)) ||
+            native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, uri);
+        g_free(origin);
     }
-
-    char *origin = native_sdk_origin_for_uri(uri);
-    int internal_asset = origin && native_sdk_window_allows_asset_origin(win, origin);
-    g_free(origin);
-    if (internal_asset || native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, uri)) {
+    if (allowed) {
         webkit_policy_decision_use(decision);
         return TRUE;
     }
@@ -3580,35 +3603,6 @@ static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *
         return TRUE;
     }
 
-    webkit_policy_decision_ignore(decision);
-    return TRUE;
-}
-
-static gboolean on_webview_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
-    (void)web_view;
-    if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return native_sdk_decide_response(decision);
-    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
-        native_sdk_refuse_new_window(data, native_sdk_decision_uri(decision, type));
-        webkit_policy_decision_ignore(decision);
-        return TRUE;
-    }
-    native_sdk_gtk_window_t *win = data;
-    native_sdk_gtk_host_t *host = win->host;
-    const char *uri = native_sdk_navigation_uri(decision, type);
-    if (!uri || !uri[0] || strncmp(uri, "about:", 6) == 0) {
-        webkit_policy_decision_use(decision);
-        return TRUE;
-    }
-    char *origin = native_sdk_origin_for_uri(uri);
-    int internal_asset = origin && native_sdk_window_allows_asset_origin(win, origin);
-    g_free(origin);
-    if (internal_asset || native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, uri)) {
-        webkit_policy_decision_use(decision);
-        return TRUE;
-    }
-    if (host->external_link_action == 1 && native_sdk_external_list_matches(host->allowed_external_urls, host->allowed_external_urls_count, uri)) {
-        native_sdk_open_external_uri(win->gtk_window, uri);
-    }
     webkit_policy_decision_ignore(decision);
     return TRUE;
 }
@@ -3924,7 +3918,10 @@ static void native_sdk_download_dialog_done(GObject *source, GAsyncResult *resul
 static gboolean native_sdk_download_decide_destination(WebKitDownload *download, const char *suggested_filename, gpointer data) {
     native_sdk_gtk_download_t *entry = data;
     native_sdk_gtk_host_t *host = entry->host;
-    if (!host || host->webview_downloads == NATIVE_SDK_DOWNLOADS_DENY) {
+    const native_sdk_webview_policy_t *policy = host ? native_sdk_webview_policy(host->webview_policies, entry->label) : NULL;
+    WebKitURIResponse *response = webkit_download_get_response(download);
+    const char *uri = response ? webkit_uri_response_get_uri(response) : entry->url;
+    if (!host || host->webview_downloads == NATIVE_SDK_DOWNLOADS_DENY || (policy && !native_sdk_child_allows_uri(policy, uri))) {
         native_sdk_download_end(entry, NATIVE_SDK_DOWNLOAD_CANCELLED);
         webkit_download_cancel(download);
         return TRUE;
@@ -4134,7 +4131,8 @@ static void native_sdk_ask_permission(native_sdk_gtk_host_t *host, WebKitWebView
 static gboolean native_sdk_permission_request(WebKitWebView *web_view, WebKitPermissionRequest *request, gpointer data) {
     native_sdk_gtk_host_t *host = data;
     if (!host) return FALSE;
-    const int *policy = host->webview_permissions;
+    const native_sdk_webview_policy_t *view_policy = native_sdk_policy_for_view(host, web_view);
+    const int *policy = view_policy ? view_policy->permissions : host->webview_permissions;
     int answer = NATIVE_SDK_PERMISSION_ASK;
     native_sdk_permission_question_t question = NATIVE_SDK_ASK_CAMERA;
     if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
@@ -5902,6 +5900,10 @@ void native_sdk_gtk_emit_window_event(native_sdk_gtk_host_t *host, uint64_t wind
 #endif
 }
 
+void native_sdk_gtk_set_webview_security(native_sdk_gtk_host_t *host, const native_sdk_webview_policy_t *views, size_t count) {
+    host->webview_policies = (native_sdk_webview_policies_t){ views, count };
+}
+
 void native_sdk_gtk_set_security_policy(native_sdk_gtk_host_t *host, const char *allowed_origins, size_t allowed_origins_len, const char *external_urls, size_t external_urls_len, int external_action) {
     native_sdk_free_string_list(host->allowed_origins, host->allowed_origins_count);
     native_sdk_free_string_list(host->allowed_external_urls, host->allowed_external_urls_count);
@@ -6850,7 +6852,7 @@ int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_i
         free(url_copy);
         return 0;
     }
-    if (native_sdk_find_webview(win, label_copy) || !native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, url_copy) || !native_sdk_web_sandbox_ready(host, win->gtk_window, 1)) {
+    if (native_sdk_find_webview(win, label_copy) || !native_sdk_allows_view_url(host, label_copy, url_copy) || !native_sdk_web_sandbox_ready(host, win->gtk_window, 1)) {
         free(label_copy);
         free(url_copy);
         return 0;
@@ -6902,7 +6904,7 @@ int native_sdk_gtk_create_webview(native_sdk_gtk_host_t *host, uint64_t window_i
         webkit_web_view_set_background_color(web_view, &transparent_color);
     }
     native_sdk_reorder_overlays(win);
-    g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_webview_decide_policy), win);
+    g_signal_connect(web_view, "decide-policy", G_CALLBACK(on_decide_policy), win);
     g_signal_connect(web_view, "create", G_CALLBACK(on_webview_create), win);
     g_signal_connect(web_view, "web-process-terminated", G_CALLBACK(native_sdk_web_process_terminated), win);
     webview->url = url_copy;
@@ -6964,7 +6966,7 @@ int native_sdk_gtk_navigate_webview(native_sdk_gtk_host_t *host, uint64_t window
     char *label_copy = label_len > 0 ? native_sdk_strndup(label, label_len) : NULL;
     char *url_copy = url_len > 0 ? native_sdk_strndup(url, url_len) : NULL;
     native_sdk_gtk_webview_t *webview = native_sdk_find_webview(win, label_copy);
-    if (!webview || !url_copy || !native_sdk_policy_list_matches(host->allowed_origins, host->allowed_origins_count, url_copy)) {
+    if (!webview || !url_copy || !native_sdk_allows_view_url(host, label_copy, url_copy)) {
         free(label_copy);
         free(url_copy);
         return 0;

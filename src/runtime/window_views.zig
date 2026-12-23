@@ -386,7 +386,7 @@ pub fn RuntimeWindowViews(comptime Runtime: type) type {
                 .app_source => .{ .source = app_source, .reloads_from_app = true },
                 .app_page => |page| .{ .source = try runtime_state.appPageSource(app_source, page, url_buffer), .reloads_from_app = true, .app_page = page },
                 .url => |outside| blk: {
-                    try Self.validateWebViewUrl(self, outside);
+                    try Self.validateWebViewUrl(self, "main", outside);
                     break :blk .{ .source = platform.WebViewSource.url(outside), .reloads_from_app = false };
                 },
             };

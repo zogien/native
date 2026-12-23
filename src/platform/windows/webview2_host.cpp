@@ -38,6 +38,7 @@
 #include "../webview_window_drag.h"
 #include "../webview_launches.h"
 #include "../dialog_buttons.h"
+#include "../webview_policy.h"
 #include "../external_url_policy.h"
 #include "../asset_range.h"
 #include "../web_resource.h"
@@ -1197,6 +1198,7 @@ struct Host {
     std::shared_ptr<WindowsGpuRenderer> gpu_renderer;
     std::map<std::string, NativeView> native_views;
     uint64_t next_child_order = 1;
+    native_sdk_webview_policies_t webview_policies = {};
     std::vector<std::string> allowed_origins;
     std::vector<std::string> allowed_external_urls;
     std::vector<Shortcut> shortcuts;
@@ -6763,26 +6765,61 @@ static void applyAppWebViewSettings(const Host *host, ICoreWebView2 *webview) {
         swipe->put_IsSwipeNavigationEnabled(host->webview_swipe_navigation ? TRUE : FALSE);
 }
 
+static const native_sdk_webview_policy_t *webViewPolicy(const Host *host, const std::string &label) {
+    return native_sdk_webview_policy(host->webview_policies, label.c_str());
+}
+
+static bool childAllowsUrl(const native_sdk_webview_policy_t *policy, const std::string &uri, const ChildWebView *view = nullptr) {
+    const std::string origin = originForUrl(uri);
+    // WebView2 presents bundled pages under a synthetic HTTPS origin.
+    if (origin == kAssetVirtualOrigin) {
+        const std::string logical_origin = view ? assetOrigin(*view) : "zero://app";
+        const std::string logical = logical_origin + uri.substr(origin.size());
+        return native_sdk_webview_allows(policy, logical.c_str(), logical_origin.c_str());
+    }
+    return native_sdk_webview_allows(policy, uri.c_str(), origin.c_str());
+}
+
+static bool webViewAllowsNavigation(const Host *host, const ChildWebView &view, const std::string &uri) {
+    if (const auto *policy = webViewPolicy(host, view.label)) return childAllowsUrl(policy, uri, &view);
+    return isInternalAssetUrl(view, uri) || uri.empty() || uri.rfind("about:", 0) == 0 || policyListMatches(host->allowed_origins, uri);
+}
+
 /* The manifest's answer for one WebView2 permission kind, or ask for the
  * kinds it does not cover, which keeps WebView2's default for them. */
-static int webViewPermissionPolicy(const Host *host, COREWEBVIEW2_PERMISSION_KIND kind) {
+static int permissionForKind(const int *permissions, COREWEBVIEW2_PERMISSION_KIND kind) {
     switch (kind) {
-        case COREWEBVIEW2_PERMISSION_KIND_CAMERA: return host->webview_permissions[kPermissionCamera];
-        case COREWEBVIEW2_PERMISSION_KIND_MICROPHONE: return host->webview_permissions[kPermissionMicrophone];
-        case COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION: return host->webview_permissions[kPermissionGeolocation];
-        case COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS: return host->webview_permissions[kPermissionNotifications];
-        case COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ: return host->webview_permissions[kPermissionClipboardRead];
+        case COREWEBVIEW2_PERMISSION_KIND_CAMERA: return permissions[kPermissionCamera];
+        case COREWEBVIEW2_PERMISSION_KIND_MICROPHONE: return permissions[kPermissionMicrophone];
+        case COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION: return permissions[kPermissionGeolocation];
+        case COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS: return permissions[kPermissionNotifications];
+        case COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ: return permissions[kPermissionClipboardRead];
         default: return kWebViewPermissionAsk;
     }
+}
+
+static int webViewPermissionPolicy(const Host *host, const std::string &label, COREWEBVIEW2_PERMISSION_KIND kind) {
+    const auto *view = webViewPolicy(host, label);
+    return permissionForKind(view ? view->permissions : host->webview_permissions, kind);
+}
+
+// The profile is shared. A stored answer must not bypass any view that
+// answers this kind itself, even if the first view just asks.
+static bool resetPermissionKind(const Host *host, COREWEBVIEW2_PERMISSION_KIND kind) {
+    if (permissionForKind(host->webview_permissions, kind) != kWebViewPermissionAsk) return true;
+    for (size_t i = 0; i < host->webview_policies.count; ++i) {
+        if (permissionForKind(host->webview_policies.views[i].permissions, kind) != kWebViewPermissionAsk) return true;
+    }
+    return false;
 }
 
 /* A page's permission request. "ask" leaves the state at its default, so
  * WebView2 shows its own prompt; "allow" and "deny" answer at once and are
  * not saved in the profile, so a later manifest change takes effect. */
-static void answerPermissionRequest(const Host *host, ICoreWebView2PermissionRequestedEventArgs *args) {
+static void answerPermissionRequest(const Host *host, const std::string &label, ICoreWebView2PermissionRequestedEventArgs *args) {
     COREWEBVIEW2_PERMISSION_KIND kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
     if (FAILED(args->get_PermissionKind(&kind))) return;
-    const int policy = webViewPermissionPolicy(host, kind);
+    const int policy = webViewPermissionPolicy(host, label, kind);
     if (policy != kWebViewPermissionAllow && policy != kWebViewPermissionDeny) return;
     ComPtr<ICoreWebView2PermissionRequestedEventArgs3> saved;
     if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2PermissionRequestedEventArgs3, reinterpret_cast<void **>(saved.GetAddressOf()))) && saved)
@@ -6825,7 +6862,10 @@ static void resetSavedPermissionStates(Host *host, ICoreWebView2 *webview) {
     if (host->permission_states_reset) return;
     host->permission_states_reset = true;
     bool answers = false;
-    for (int policy : host->webview_permissions) answers = answers || policy == kWebViewPermissionAllow || policy == kWebViewPermissionDeny;
+    for (auto kind : {COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+                      COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                      COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ})
+        answers = answers || resetPermissionKind(host, kind);
     if (!answers) return;
     ComPtr<ICoreWebView2_13> with_profile;
     ComPtr<ICoreWebView2Profile> profile;
@@ -6845,8 +6885,7 @@ static void resetSavedPermissionStates(Host *host, ICoreWebView2 *webview) {
                 if (FAILED(settings->GetValueAtIndex(index, &setting)) || !setting) continue;
                 COREWEBVIEW2_PERMISSION_KIND kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
                 if (FAILED(setting->get_PermissionKind(&kind))) continue;
-                const int policy = webViewPermissionPolicy(host, kind);
-                if (policy != kWebViewPermissionAllow && policy != kWebViewPermissionDeny) continue;
+                if (!resetPermissionKind(host, kind)) continue;
                 LPWSTR origin = nullptr;
                 if (FAILED(setting->get_PermissionOrigin(&origin)) || !origin) continue;
                 ComPtr<ICoreWebView2SetPermissionStateCompletedHandler> done;
@@ -7027,7 +7066,8 @@ static void startDownload(Host *host, const std::string &key, ICoreWebView2Downl
     }
     const uint64_t id = host->next_download_id++;
     args->put_Handled(TRUE);
-    if (host->webview_downloads == kWebViewDownloadsDeny || suggested.empty()) {
+    const auto *policy = webViewPolicy(host, label);
+    if (host->webview_downloads == kWebViewDownloadsDeny || suggested.empty() || (policy && !childAllowsUrl(policy, url, &view->second))) {
         args->put_Cancel(TRUE);
         reportDownload(host, id, window_id, label, kWebViewDownloadCancelled, url, std::string());
         return;
@@ -7071,11 +7111,13 @@ static void installDownloadAndPermissionHandlers(Host *host, const std::string &
     resetSavedPermissionStates(host, webview);
     EventRegistrationToken permission_token = {};
     webview->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>(
-        [host, lifetime](ICoreWebView2 *, ICoreWebView2PermissionRequestedEventArgs *args) -> HRESULT {
+        [host, key, lifetime](ICoreWebView2 *sender, ICoreWebView2PermissionRequestedEventArgs *args) -> HRESULT {
             auto token = lifetime.lock();
             if (!token || !token->alive || !args) return S_OK;
             WebViewCallbackScope scope(host);
-            answerPermissionRequest(host, args);
+            auto view = host->webviews.find(key);
+            if (view != host->webviews.end() && view->second.webview.Get() == sender)
+                answerPermissionRequest(host, view->second.label, args);
             return S_OK;
         }).Get(), &permission_token);
     ComPtr<ICoreWebView2_4> downloads;
@@ -7937,7 +7979,9 @@ static void refuseNewWindow(Host *host, const ChildWebView *webview, const std::
     const std::string uri = narrow(uri_wide);
     const std::string policy_uri = uri.rfind("blob:", 0) == 0 ? uri.substr(5) : uri;
     const bool blank = policy_uri.empty() || policy_uri.rfind("about:", 0) == 0;
-    const bool own = blank || (webview && isInternalAssetUrl(*webview, policy_uri)) || policyListMatches(host->allowed_origins, policy_uri);
+    const auto *policy = webview ? webViewPolicy(host, webview->label) : nullptr;
+    const bool own = policy ? childAllowsUrl(policy, uri, webview)
+                            : blank || (webview && isInternalAssetUrl(*webview, policy_uri)) || policyListMatches(host->allowed_origins, policy_uri);
     if (!own && host->external_link_action == 1 && externalListMatches(host->allowed_external_urls, uri)) {
         DeferredWebViewEvent event;
         event.kind = DeferredWebViewEvent::Kind::OpenExternal;
@@ -8292,10 +8336,12 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 if (uri_bytes) CoTaskMemFree(uri_bytes);
                                 std::string uri = narrow(uri_wide);
                                 auto found = host->webviews.find(key);
-                                if ((found != host->webviews.end() && isInternalAssetUrl(found->second, uri)) ||
-                                    uri.empty() || uri.rfind("about:", 0) == 0 || policyListMatches(host->allowed_origins, uri)) {
-                                    if (found != host->webviews.end() && found->second.engine_generation == generation)
-                                        cancelViewResources(host, found->second);
+                                if (found == host->webviews.end() || found->second.engine_generation != generation) {
+                                    args->put_Cancel(TRUE);
+                                    return S_OK;
+                                }
+                                if (webViewAllowsNavigation(host, found->second, uri)) {
+                                    cancelViewResources(host, found->second);
                                     return S_OK;
                                 }
                                 if (host->external_link_action == 1 && externalListMatches(host->allowed_external_urls, uri)) {
@@ -10754,6 +10800,10 @@ void native_sdk_windows_emit_window_event(Host *host, uint64_t window_id, const 
 #endif
 }
 
+void native_sdk_windows_set_webview_security(Host *host, const native_sdk_webview_policy_t *views, size_t count) {
+    host->webview_policies = { views, count };
+}
+
 void native_sdk_windows_set_security_policy(Host *host, const char *allowed_origins, size_t allowed_origins_len, const char *external_urls, size_t external_urls_len, int external_action) {
     if (!host) return;
     host->allowed_origins = parseNewlineList(allowed_origins, allowed_origins_len);
@@ -12228,6 +12278,8 @@ int native_sdk_windows_create_webview(Host *host, uint64_t window_id, const char
     if (host->webviews.find(key) != host->webviews.end()) return 0;
 
     std::string url_string = slice(url, url_len);
+    const auto *policy = webViewPolicy(host, label_string);
+    if (policy && !childAllowsUrl(policy, url_string)) return 0;
     /* The requested frame is in logical points (frame_explicit child
      * webviews scale like native view frames); physical placement at
      * the owning window's DPI. */
@@ -12310,7 +12362,10 @@ int native_sdk_windows_navigate_webview(Host *host, uint64_t window_id, const ch
     if (!host || label_len == 0 || url_len == 0) return 0;
     auto found = host->webviews.find(webViewKey(window_id, slice(label, label_len)));
     if (found == host->webviews.end() || !found->second.hwnd) return 0;
-    found->second.url = slice(url, url_len);
+    const std::string target = slice(url, url_len);
+    const auto *policy = webViewPolicy(host, found->second.label);
+    if (policy && !childAllowsUrl(policy, target, &found->second)) return 0;
+    found->second.url = target;
     if (!inheritAssetSourceForUrl(host, window_id, found->second, found->second.url)) {
         found->second.source_kind = 1;
     }

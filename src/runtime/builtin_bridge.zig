@@ -164,7 +164,7 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
             const options = SystemServiceMethods.dialogOptionsFromJson(kind, request.payload, &storage) catch
                 return bridge.writeErrorResponse(response_buffer, request.id, .invalid_params, "cancelRole must name a labelled secondary or tertiary button");
             if (!self.options.platform.services.supportsAsyncDialogs()) return Self.answerDialogBridgeCommand(self, kind, request.id, options, result_buffer, response_buffer);
-            const slot =Self.reserveDialogBridgeResponse(self, message) catch |err| return Self.writeDialogBridgeError(self, request.id, err, response_buffer);
+            const slot = Self.reserveDialogBridgeResponse(self, message) catch |err| return Self.writeDialogBridgeError(self, request.id, err, response_buffer);
             var tag: [1 + bridge.max_id_bytes]u8 = undefined;
             tag[0] = @intFromEnum(kind);
             @memcpy(tag[1..][0..request.id.len], request.id);
@@ -681,7 +681,7 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
             const bridge_enabled = jsonBoolField(payload, "bridge") orelse false;
             try WindowViewMethods.validateWebViewParent(self, window_id);
             try @import("shell_admission_policy.zig").label(self.shell_admission_policy, 2, label);
-            try WindowViewMethods.validateWebViewUrl(self, url);
+            try WindowViewMethods.validateWebViewUrl(self, label, url);
             if (WindowViewMethods.findWebViewIndex(self, window_id, label) != null) return error.DuplicateWebViewLabel;
             if (WindowViewMethods.viewLabelExists(self, window_id, label)) return error.DuplicateViewLabel;
             if (self.webview_count >= platform.max_webviews) return error.WebViewLimitReached;
@@ -740,7 +740,7 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
             const window_id = try webViewWindowIdFromJson(self.bridge_descriptor_policy, payload, source_window_id);
             try WindowViewMethods.validateWebViewParent(self, window_id);
             try @import("shell_admission_policy.zig").label(self.shell_admission_policy, 1, label);
-            try WindowViewMethods.validateWebViewUrl(self, url);
+            try WindowViewMethods.validateWebViewUrl(self, label, url);
             if (isMainWebViewLabel(label)) return error.InvalidWebViewOptions;
             const webview_index = WindowViewMethods.findWebViewIndex(self, window_id, label) orelse return error.WebViewNotFound;
             try self.options.platform.services.navigateWebView(window_id, label, url);

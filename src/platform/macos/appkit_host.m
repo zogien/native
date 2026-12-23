@@ -1239,6 +1239,7 @@ API_AVAILABLE(macos(11.3))
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, NativeSdkStatusItemEntry *> *statusItems;
 @property(nonatomic, assign) native_sdk_appkit_tray_callback_t trayCallback;
 @property(nonatomic, assign) void *trayContext;
+@property(nonatomic) native_sdk_webview_policies_t webViewPolicies;
 @property(nonatomic, strong) NSArray<NSString *> *allowedNavigationOrigins;
 @property(nonatomic, strong) NSArray<NSString *> *allowedExternalURLs;
 @property(nonatomic, assign) NSInteger externalLinkAction;
@@ -1401,9 +1402,9 @@ API_AVAILABLE(macos(11.3))
 - (void)loadSource:(NSString *)source kind:(NSInteger)kind assetRoot:(NSString *)assetRoot entry:(NSString *)entry origin:(NSString *)origin spaFallback:(BOOL)spaFallback;
 - (void)loadSource:(NSString *)source kind:(NSInteger)kind assetRoot:(NSString *)assetRoot entry:(NSString *)entry origin:(NSString *)origin spaFallback:(BOOL)spaFallback windowId:(uint64_t)windowId;
 - (void)setAllowedNavigationOrigins:(NSArray<NSString *> *)origins externalURLs:(NSArray<NSString *> *)externalURLs externalAction:(NSInteger)externalAction;
-- (BOOL)allowsNavigationURL:(NSURL *)url;
+- (BOOL)allowsNavigationURL:(NSURL *)url policy:(const native_sdk_webview_policy_t *)policy;
 - (BOOL)openExternalURLIfAllowed:(NSURL *)url;
-- (void)refuseNewWindowForURL:(NSURL *)url;
+- (void)refuseNewWindowForURL:(NSURL *)url policy:(const native_sdk_webview_policy_t *)policy;
 - (void)emitNavigationForWebView:(WKWebView *)webView url:(NSURL *)url;
 - (void)receiveBridgeMessage:(WKScriptMessage *)message windowId:(uint64_t)windowId webViewLabel:(NSString *)webViewLabel;
 - (void)completeBridgeWithResponse:(NSString *)response;
@@ -9909,7 +9910,7 @@ static id g_native_sdk_web_data_store = nil;
     if (!window || !window.contentView) return NO;
     NSURL *targetURL = [NSURL URLWithString:url];
     if (!targetURL) return NO;
-    if (![self allowsNavigationURL:targetURL]) return NO;
+    if (![self allowsNavigationURL:targetURL policy:native_sdk_webview_policy(self.webViewPolicies, label.UTF8String)]) return NO;
     if (self.childWebViews.count >= NativeSdkMaxChildWebViews) return NO;
 
     NSString *key = [self webViewKeyForWindow:windowId label:label];
@@ -9999,7 +10000,7 @@ static id g_native_sdk_web_data_store = nil;
     if ([label isEqualToString:@"main"]) {
         WKWebView *webView = [self ensureMainWebViewForWindowId:windowId];
         if (!webView || !targetURL) return NO;
-        if (![self allowsNavigationURL:targetURL]) return NO;
+        if (![self allowsNavigationURL:targetURL policy:native_sdk_webview_policy(self.webViewPolicies, label.UTF8String)]) return NO;
         ((NativeSdkWebView *)webView).declaredURL = targetURL;
         ((NativeSdkWebView *)webView).declaredHTML = nil;
         [webView loadRequest:[NSURLRequest requestWithURL:targetURL]];
@@ -10008,7 +10009,7 @@ static id g_native_sdk_web_data_store = nil;
     }
     WKWebView *webview = self.childWebViews[[self webViewKeyForWindow:windowId label:label]];
     if (!webview || !targetURL) return NO;
-    if (![self allowsNavigationURL:targetURL]) return NO;
+    if (![self allowsNavigationURL:targetURL policy:native_sdk_webview_policy(self.webViewPolicies, label.UTF8String)]) return NO;
     ((NativeSdkWebView *)webview).declaredURL = targetURL;
     ((NativeSdkWebView *)webview).declaredHTML = nil;
     [webview loadRequest:[NSURLRequest requestWithURL:targetURL]];
@@ -13002,7 +13003,13 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
     self.externalLinkAction = externalAction;
 }
 
-- (BOOL)allowsNavigationURL:(NSURL *)url {
+- (const native_sdk_webview_policy_t *)policyForWebView:(WKWebView *)view {
+    if (![view isKindOfClass:NativeSdkWebView.class]) return NULL;
+    return native_sdk_webview_policy(self.webViewPolicies, ((NativeSdkWebView *)view).viewLabel.UTF8String);
+}
+
+- (BOOL)allowsNavigationURL:(NSURL *)url policy:(const native_sdk_webview_policy_t *)policy {
+    if (policy) return native_sdk_webview_allows(policy, url.absoluteString.UTF8String, NativeSdkOriginForURL(url).UTF8String);
     if (!url) return YES;
     NSString *scheme = url.scheme.lowercaseString ?: @"";
     if (scheme.length == 0 || [scheme isEqualToString:@"about"]) return YES;
@@ -13022,13 +13029,13 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
  * it would from the page itself; anything else is dropped with a note on
  * stderr. Only the origin is printed, since query strings can carry
  * tokens. A blob: URL is judged by the origin inside it. */
-- (void)refuseNewWindowForURL:(NSURL *)url {
+- (void)refuseNewWindowForURL:(NSURL *)url policy:(const native_sdk_webview_policy_t *)policy {
     NSURL *policyURL = url;
     if ([url.scheme.lowercaseString isEqualToString:@"blob"]) {
         NSURL *inner = [NSURL URLWithString:[url.absoluteString substringFromIndex:5]];
         if (inner.scheme.length) policyURL = inner;
     }
-    const BOOL own = [self allowsNavigationURL:policyURL];
+    const BOOL own = [self allowsNavigationURL:policy ? url : policyURL policy:policy];
     if (!own && [self openExternalURLIfAllowed:url]) return;
     NSString *scheme = policyURL.scheme.lowercaseString ?: @"";
     NSString *shown = scheme.length == 0 || [scheme isEqualToString:@"about"]
@@ -13089,6 +13096,7 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if (navigationAction.targetFrame.mainFrame && [webView isKindOfClass:NativeSdkWebView.class]) ++((NativeSdkWebView *)webView).dragPressSequence;
     NSURL *url = navigationAction.request.URL;
+    const native_sdk_webview_policy_t *policy = [self policyForWebView:webView];
     BOOL mainFrame = !navigationAction.targetFrame || navigationAction.targetFrame.isMainFrame;
     BOOL download = NO;
     NSURL *policyURL = url;
@@ -13104,12 +13112,12 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
      * no windows of their own, and no navigation is reported: this view
      * stays where it is. */
     if (!navigationAction.targetFrame && !download) {
-        [self refuseNewWindowForURL:url];
+        [self refuseNewWindowForURL:url policy:policy];
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
-    BOOL inlineDownload = download && [url.scheme.lowercaseString isEqual:@"data"];
-    if ((mainFrame || download) && !inlineDownload && ![self allowsNavigationURL:policyURL]) {
+    BOOL inlineDownload = !policy && download && [url.scheme.lowercaseString isEqual:@"data"];
+    if ((mainFrame || download) && !inlineDownload && ![self allowsNavigationURL:policy ? url : policyURL policy:policy]) {
         [self openExternalURLIfAllowed:url];
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
@@ -13127,6 +13135,11 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 - (void)webView:(WKWebView *)view decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
     decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     NSURLResponse *response = navigationResponse.response;
+    const native_sdk_webview_policy_t *policy = [self policyForWebView:view];
+    if (policy && navigationResponse.isForMainFrame && ![self allowsNavigationURL:response.URL policy:policy]) {
+        decisionHandler(WKNavigationResponsePolicyCancel);
+        return;
+    }
     if (response.URL.isFileURL) {
         BOOL directory = NO;
         if (![NSFileManager.defaultManager fileExistsAtPath:response.URL.path isDirectory:&directory] || directory) {
@@ -13139,6 +13152,10 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
         NSString *disposition = [http valueForHTTPHeaderField:@"Content-Disposition"];
         if ((!navigationResponse.canShowMIMEType && http.statusCode != 204) ||
             [disposition.lowercaseString hasPrefix:@"attachment"]) {
+            if (policy && ![self allowsNavigationURL:response.URL policy:policy]) {
+                decisionHandler(WKNavigationResponsePolicyCancel);
+                return;
+            }
             decisionHandler(WKNavigationResponsePolicyDownload);
             return;
         }
@@ -13681,6 +13698,7 @@ void native_sdk_appkit_destroy(native_sdk_appkit_host_t *host) {
     native_sdk_set_web_resource(host, NULL);
     NativeSdkAppKitHost *object = CFBridgingRelease(host);
     [object detachAllPageUI];
+    native_sdk_appkit_set_webview_security(host, NULL, 0);
 }
 
 void native_sdk_appkit_set_dock_icon_rgba(native_sdk_appkit_host_t *host, const uint8_t *pixels, size_t width, size_t height) {
@@ -14029,6 +14047,12 @@ void native_sdk_appkit_emit_window_event(native_sdk_appkit_host_t *host, uint64_
     NSString *nameString = name ? [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding] : @"";
     NSString *detailString = detail_json ? [[NSString alloc] initWithBytes:detail_json length:detail_json_len encoding:NSUTF8StringEncoding] : @"null";
     [object emitEventNamed:nameString ?: @"" detailJSON:detailString ?: @"null" windowId:window_id];
+}
+
+void native_sdk_appkit_set_webview_security(native_sdk_appkit_host_t *host, const native_sdk_webview_policy_t *views, size_t count) {
+    NativeSdkAppKitHost *object = (__bridge NativeSdkAppKitHost *)host;
+    native_sdk_webview_policies_t policies = { views, count };
+    object.webViewPolicies = policies;
 }
 
 void native_sdk_appkit_set_security_policy(native_sdk_appkit_host_t *host, const char *allowed_origins, size_t allowed_origins_len, const char *external_urls, size_t external_urls_len, int external_action) {
@@ -14817,19 +14841,21 @@ static NSString *NativeSdkPageButtonTitle(NSString *key) {
  * returns null. */
 - (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
-    if (view.UIDelegate == self && self.host && !self.host.didShutdown) [self.host refuseNewWindowForURL:action.request.URL];
+    if (view.UIDelegate == self && self.host && !self.host.didShutdown) [self.host refuseNewWindowForURL:action.request.URL policy:[self.host policyForWebView:view]];
     return nil;
 }
 
 - (void)webView:(WKWebView *)view requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
     initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type
     decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(macos(12.0)) {
+    const native_sdk_webview_policy_t *viewPolicy = [self.host policyForWebView:view];
+    int camera = viewPolicy ? viewPolicy->permissions[0] : self.host.cameraPolicy;
+    int mic = viewPolicy ? viewPolicy->permissions[1] : self.host.microphonePolicy;
     int policy = 0;
     switch (type) {
-        case WKMediaCaptureTypeCamera: policy = self.host.cameraPolicy; break;
-        case WKMediaCaptureTypeMicrophone: policy = self.host.microphonePolicy; break;
+        case WKMediaCaptureTypeCamera: policy = camera; break;
+        case WKMediaCaptureTypeMicrophone: policy = mic; break;
         case WKMediaCaptureTypeCameraAndMicrophone: {
-            int camera = self.host.cameraPolicy, mic = self.host.microphonePolicy;
             if (camera == 2 || mic == 2) policy = 2;
             else if (camera == 1 && mic == 1) policy = 1;
             break;

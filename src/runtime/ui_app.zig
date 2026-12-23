@@ -263,7 +263,7 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             /// when the webview is parented to the canvas view.
             frame: geometry.RectF = geometry.RectF.init(0, 0, 0, 0),
             /// Current URL. Changing it navigates the webview, subject to
-            /// the app's `security.navigation.allowed_origins` policy.
+            /// the navigation policy for this view.
             url: []const u8,
             /// Bump to reload the current URL without changing it (the
             /// `reloadToken` consumer shape).
@@ -3769,7 +3769,7 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
             if (!planned_patch.frame and !planned_patch.url) return;
             const patch: platform.ViewPatch = .{ .frame = if (planned_patch.frame) planned.value else null, .url = if (planned_patch.url) pane.url else null };
             const success = if (runtime.updateView(window_id, pane.label, patch)) |_| true else |err| failed: {
-                ui_app_log.warn("webview pane '{s}' update failed: {s} - the scene must declare a .webview shell view with this label and the URL's origin must be in security.navigation.allowed_origins", .{ pane.label, @errorName(err) });
+                ui_app_log.warn("webview pane '{s}' update failed: {s} - the scene must declare a .webview shell view with this label and its navigation policy must allow the URL", .{ pane.label, @errorName(err) });
                 break :failed false;
             };
             const bytes = web_pane_policy.commit(policy, success, pane.url.len, state.url_storage.len) orelse return;
@@ -3821,7 +3821,7 @@ pub fn UiAppWithFeatures(comptime ModelT: type, comptime MsgT: type, comptime fe
 
             _ = runtime.updateView(window_id, pane.label, patch) catch |err| {
                 ui_app_log.warn(
-                    "webview pane '{s}' update failed: {s} - the scene must declare a .webview shell view with this label and the URL's origin must be in security.navigation.allowed_origins",
+                    "webview pane '{s}' update failed: {s} - the scene must declare a .webview shell view with this label and its navigation policy must allow the URL",
                     .{ pane.label, @errorName(err) },
                 );
                 return;
