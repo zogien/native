@@ -958,14 +958,22 @@ pub fn build(b: *std.Build) void {
         b.step("test-windows-webview-downloads", "Verify the Windows host's page downloads and permission answers").dependOn(&downloads_run.step);
         test_step.dependOn(&downloads_run.step);
 
+        const navigation_test = windowsHostHarness(b, "windows-webview-navigation-test", "src/platform/windows/webview_navigation_test.cpp", loop_target, optimize);
+        const navigation_run = windowsHostHarnessRun(b, navigation_test, loop_target);
+        b.step("test-windows-webview-navigation", "Exercise WebView2 child history, popup events and visibility").dependOn(&navigation_run.step);
+
         // New-window requests (target=_blank, window.open, Ctrl, Shift and
         // middle clicks): no WebView2 popup, allowed external URLs to the system
         // browser, everything else dropped (see
         // src/platform/windows/webview_new_windows_test.cpp).
         const new_windows_test = windowsHostHarness(b, "windows-webview-new-windows-test", "src/platform/windows/webview_new_windows_test.cpp", loop_target, optimize);
         const new_windows_run = windowsHostHarnessRun(b, new_windows_test, loop_target);
-        b.step("test-windows-webview-new-windows", "Verify the Windows host's answer to new-window requests").dependOn(&new_windows_run.step);
-        test_step.dependOn(&new_windows_run.step);
+        // The Windows WebView CI job runs this suite. Cover both the
+        // default refusal policy and the child navigation event contract.
+        const new_windows_step = b.step("test-windows-webview-new-windows", "Verify WebView2 new-window requests and child navigation");
+        new_windows_step.dependOn(&new_windows_run.step);
+        new_windows_step.dependOn(&navigation_run.step);
+        test_step.dependOn(new_windows_step);
 
         // External links: "*" opens http(s) URLs only, other schemes open
         // when external_links names them, for page navigations and

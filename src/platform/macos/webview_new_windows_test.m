@@ -11,6 +11,7 @@
 #import <objc/runtime.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 native_sdk_update_verify_result_t native_sdk_update_verify_feed(
@@ -84,6 +85,9 @@ static id eval(WKWebView *view, NSString *script) {
 
 static NSString *origin;
 
+static atomic_bool online;
+static atomic_bool attempted;
+
 static void serve(int client) {
     char request[2048] = {0};
     size_t used = 0;
@@ -92,10 +96,14 @@ static void serve(int client) {
         if (count <= 0) return;
         used += count;
     }
+    if (strstr(request, "GET /offline ") && !online) {
+        attempted = true;
+        return;
+    }
     const char *body = strstr(request, "GET /page ")
         ? "<title>New windows</title><script>function go(href){const a=document.createElement('a');"
           "a.href=href;a.target='_blank';document.body.appendChild(a);a.click();a.remove()}</script>"
-        : "<title>Other page</title>";
+        : "<title>Other page</title><body><input><script>setTimeout(()=>{window.open('/timer');window.timerRan=true},50)</script>";
     dprintf(client, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s", strlen(body), body);
 }
 
@@ -120,7 +128,7 @@ static void startServer(void) {
 }
 
 static NSMutableArray<NSString *> *opened;
-static NSUInteger navigations;
+static int changes;
 static NSMutableString *notesExpected;
 
 static NSString *notes(void) {
@@ -156,17 +164,96 @@ static void checkChildNavigation(WKWebView *child, NSString *target) {
 /* Run one request, then check what it opened, noted and navigated. */
 static void request(WKWebView *view, NSString *name, NSString *script, id result, NSString *sent, NSString *note) {
     [opened removeAllObjects];
-    navigations = 0;
+    int before = changes;
     id value = eval(view, script);
     if (result) check([value isEqual:result], [NSString stringWithFormat:@"%@: the script's answer %@", name, value]);
     if (sent) waitFor([name stringByAppendingString:@": the system browser"], ^BOOL{ return opened.count > 0; });
     spin(0.3);
     check(sent ? [opened isEqual:@[sent]] : opened.count == 0, [NSString stringWithFormat:@"%@: opened %@", name, opened]);
-    check(navigations == 0, [name stringByAppendingString:@": no navigation is reported"]);
+    check(changes == before, [name stringByAppendingString:@": no navigation is reported"]);
     check([view.URL.path isEqual:@"/page"] && view.window.isVisible, [name stringByAppendingString:@": the view stays on its page"]);
     [notesExpected appendString:note ?: @""];
     NSString *actual = notes();
     if (![actual isEqual:notesExpected]) fail([NSString stringWithFormat:@"%@: notes\n%@expected\n%@", name, actual, notesExpected]);
+}
+
+static NSString *currentURL;
+static BOOL canBack, canForward;
+static NSMutableArray *popups;
+
+static void observe(void *context, const native_sdk_appkit_event_t *event) {
+    if (event->kind != NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NAVIGATION && event->kind != NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NEW_WINDOW) return;
+    check(event->window_id == 1 && !strcmp(event->view_label, "browser"), @"child identity");
+    const char *name = event->kind == NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NAVIGATION ? "webview:navigate" : "webview:new-window";
+    native_sdk_appkit_emit_window_event(context, event->window_id, name, strlen(name), "{}", 2);
+    NSString *url = [[NSString alloc] initWithBytes:event->webview_url length:event->webview_url_len encoding:NSUTF8StringEncoding];
+    if (event->kind == NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NEW_WINDOW) {
+        [popups addObject:url];
+        return;
+    }
+    currentURL = url;
+    canBack = event->can_go_back;
+    canForward = event->can_go_forward;
+    ++changes;
+}
+
+static void expectPage(WKWebView *child, NSString *url, BOOL back, BOOL forward, int count) {
+    waitFor(url, ^BOOL{ return [currentURL isEqual:url] && !child.loading; });
+    spin(0.1);
+    check(canBack == back && canForward == forward && changes == count,
+        [NSString stringWithFormat:@"%@ history back=%d forward=%d count=%d", currentURL, canBack, canForward, changes]);
+}
+
+static void checkHistory(NativeSdkAppKitHost *host, WKWebView *main, WKWebView *child, NSString *target) {
+    native_sdk_appkit_host_t *handle = (__bridge native_sdk_appkit_host_t *)host;
+    NSString *page = [origin stringByAppendingString:@"/page"];
+    expectPage(child, target, YES, NO, 2);
+    waitFor(@"automatic popup attempted", ^BOOL{ return [eval(child, @"!!window.timerRan") boolValue]; });
+    check(popups.count == 2, @"timer did not open a window");
+    eval(child, @"window.marker=true");
+    check(native_sdk_appkit_webview_action(handle, 1, "browser", 7, NATIVE_SDK_RELOAD), @"reload B");
+    waitFor(@"new document", ^BOOL{ return !child.loading && ![eval(child, @"!!window.marker") boolValue]; });
+    expectPage(child, target, YES, NO, 2);
+    native_sdk_appkit_webview_action(handle, 1, "browser", 7, NATIVE_SDK_GO_BACK);
+    expectPage(child, page, NO, YES, 3);
+    native_sdk_appkit_webview_action(handle, 1, "browser", 7, NATIVE_SDK_GO_FORWARD);
+    expectPage(child, target, YES, NO, 4);
+    eval(child, @"history.pushState({},'', '#one')");
+    expectPage(child, [target stringByAppendingString:@"#one"], YES, NO, 5);
+    eval(child, @"history.replaceState({},'', '#two')");
+    expectPage(child, [target stringByAppendingString:@"#two"], YES, NO, 6);
+    native_sdk_appkit_webview_action(handle, 1, "browser", 7, NATIVE_SDK_GO_BACK);
+    expectPage(child, target, YES, YES, 7);
+    eval(child, @"location.hash='three'");
+    expectPage(child, [target stringByAppendingString:@"#three"], YES, NO, 8);
+    eval(child, @"document.querySelector('input').value='kept'");
+    [child.window makeFirstResponder:child];
+    check(native_sdk_appkit_set_view_visible(handle, 1, "browser", 7, 0), @"hide");
+    check(native_sdk_appkit_set_webview_layer(handle, 1, "browser", 7, 2), @"change hidden layer");
+    check(child.hidden, @"still hidden");
+    NSView *content = main.window.contentView;
+    NSView *hit = [content hitTest:NSMakePoint(60, content.bounds.size.height - 60)];
+    check([hit isDescendantOf:main], @"main receives the hit");
+    eval(main, @"window.clicked=false;document.onclick=()=>{window.clicked=true};1");
+    NSPoint point = [content convertPoint:NSMakePoint(60, content.bounds.size.height - 60) toView:nil];
+    for (NSNumber *type in @[@(NSEventTypeLeftMouseDown), @(NSEventTypeLeftMouseUp)]) {
+        [main.window sendEvent:[NSEvent mouseEventWithType:type.unsignedIntegerValue location:point modifierFlags:0
+            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:main.window.windowNumber context:nil
+            eventNumber:1 clickCount:1 pressure:1]];
+    }
+    waitFor(@"main clicked", ^BOOL{ return [eval(main, @"window.clicked") boolValue]; });
+    check(native_sdk_appkit_set_view_visible(handle, 1, "browser", 7, 1), @"show");
+    check([eval(child, @"document.querySelector('input').value") isEqual:@"kept"], @"input retained");
+    check([host closeWebViewInWindow:1 label:@"browser"], @"close");
+    NSString *offline = [origin stringByAppendingString:@"/offline"];
+    check([host createWebViewInWindow:1 label:@"browser" url:offline x:0 y:0 width:400 height:300 layer:1
+        transparent:NO bridgeEnabled:NO windowDragRegions:NO], @"create while offline");
+    WKWebView *retry = [host existingWebViewInWindow:1 label:@"browser"];
+    waitFor(@"initial load failure", ^BOOL{ return attempted && !retry.loading; });
+    check(changes == 8, @"failed navigation emitted nothing");
+    online = true;
+    native_sdk_appkit_webview_action(handle, 1, "browser", 7, NATIVE_SDK_RELOAD);
+    expectPage(retry, offline, NO, NO, 9);
 }
 
 int main(void) {
@@ -179,23 +266,23 @@ int main(void) {
                 [opened addObject:url.absoluteString];
                 return YES;
             }));
-        IMP report = method_getImplementation(class_getInstanceMethod(NativeSdkAppKitHost.class, @selector(emitNavigationForWebView:url:)));
-        method_setImplementation(class_getInstanceMethod(NativeSdkAppKitHost.class, @selector(emitNavigationForWebView:url:)),
-            imp_implementationWithBlock(^(NativeSdkAppKitHost *host, WKWebView *webView, NSURL *url) {
-                navigations += 1;
-                ((void (*)(id, SEL, WKWebView *, NSURL *))report)(host, @selector(emitNavigationForWebView:url:), webView, url);
-            }));
-
         native_sdk_appkit_host_t *handle = native_sdk_appkit_create(
             "new-windows", 11, "New windows", 11, "", 0, "", 0, 1, 0, 1,
             "New windows", 11, "dev.native.new-windows", 22, "", 0, "main", 4,
             0, 0, 640, 480, 0, 0, 0, 1, 0, 0, 0);
         NativeSdkAppKitHost *host = CFBridgingRelease(handle);
+        host.callback = observe;
+        host.context = handle;
+        popups = [NSMutableArray array];
         [host focusWindowWithId:1];
         [host setAllowedNavigationOrigins:@[origin] externalURLs:@[@"https://allowed.example/*"] externalAction:1];
         WKWebView *view = [host ensureMainWebViewForWindowId:1];
         [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:[origin stringByAppendingString:@"/page"]]]];
         waitFor(@"the page", ^BOOL{ return [view.title isEqual:@"New windows"] && !view.loading; });
+
+        NSString *listen = @"window.events=[];for(const name of ['webview:navigate','webview:new-window'])"
+                            "zero.on(name,()=>window.events.push(name));true";
+        eval(view, listen);
 
         notesPath = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         fflush(stderr);
@@ -219,10 +306,16 @@ int main(void) {
         NSString *target = [other stringByAppendingString:@"/other"];
         [host setAllowedNavigationOrigins:@[origin] externalURLs:@[other, @"https://allowed.example/*", @"mailto:*"] externalAction:1];
         check([host createWebViewInWindow:1 label:@"browser" url:[origin stringByAppendingString:@"/page"]
-              x:0 y:0 width:400 height:300 layer:1 transparent:NO bridgeEnabled:NO windowDragRegions:NO], @"create child");
+              x:0 y:0 width:400 height:300 layer:1 transparent:NO bridgeEnabled:YES windowDragRegions:NO], @"create child");
         WKWebView *child = [host existingWebViewInWindow:1 label:@"browser"];
         waitFor(@"child page", ^BOOL{ return [child.title isEqual:@"New windows"] && !child.loading; });
+        eval(child, listen);
         request(child, @"child popup stays closed", @"go('https://allowed.example/docs')", nil, nil, ownNote(@"https://allowed.example"));
+        expectPage(child, [origin stringByAppendingString:@"/page"], NO, NO, 1);
+        request(child, @"child window.open", @"window.open('/own')===null", @YES, nil, ownNote(origin));
+        check([popups isEqual:@[@"https://allowed.example/docs", own]], @"one event per popup, none for main");
+        check([eval(view, @"window.events.join(',')") isEqual:@"webview:navigate,webview:new-window,webview:new-window"], @"main delivery");
+        check([eval(child, @"window.events.length") intValue] == 0, @"private events did not reach the bridged child");
         NSString *mail = @"document.body.innerHTML='<a href=mailto:test@example.org>mail</a>';document.links[0].click()";
         request(child, @"child email link", mail, nil, @"mailto:test@example.org", nil);
         [host setAllowedNavigationOrigins:@[origin] externalURLs:@[other] externalAction:1];
@@ -232,6 +325,8 @@ int main(void) {
         [opened removeAllObjects];
         eval(child, link);
         checkChildNavigation(child, target);
+        checkHistory(host, view, child, target);
+        waitFor(@"main receives both events", ^BOOL{ return [eval(view, @"window.events.length") intValue] == 11; });
         check(![host navigateWebViewInWindow:1 label:@"browser" url:@"zero://app"], @"child wildcard excludes assets");
         native_sdk_appkit_set_webview_security(handle, NULL, 0);
         check([NSApp.windows filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"visible == YES"]].count == 1, @"no other window opened");
