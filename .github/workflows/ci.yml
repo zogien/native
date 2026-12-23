@@ -604,32 +604,20 @@ jobs:
       # data read back.
       - name: Linux clipboard harness
         run: GTK_A11Y=none GDK_BACKEND=x11 xvfb-run -a zig build test-linux-clipboard
-      # Durable receipt that gtk_host.c needs nothing newer than GLib
-      # 2.72, GTK 4.10's own GLib floor: no stock image
-      # pairs an old glib with GTK >= 4.10 (only backport distros do),
-      # and ubuntu 22.04 ships GTK 4.6 — so a clean compile is
-      # impossible here by design. This pins the error SET instead:
-      # every diagnostic must match a GTK-age shape (the allowlist
-      # script holds the shapes, why cascades are allowed, and the
-      # positive-evidence floor) — a 2.74+ glib symbol, type, or
-      # member used without a version-checked fallback surfaces as a
-      # rejected diagnostic and fails this step, and so does a compile
-      # that produced no classifiable error set at all. If this compile ever succeeds outright, the premise
-      # changed (newer GTK in the image) and the receipt must be
-      # re-verified rather than trusted.
-      - name: GTK host GLib 2.72 fallback holds (error-set receipt)
+      # Pin both dependency versions so an image upgrade cannot silently
+      # skip the old GTK dialog code or the pre-2.74 GLib fallback.
+      - name: Compile the GTK host with GTK 4.6 and GLib 2.72
         run: |
           docker run --rm -v "$PWD:/src" -v "$(dirname "$(which zig)"):/zig" ubuntu:22.04 bash -ec '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -q >/dev/null && apt-get install -y -q libgtk-4-dev pkg-config >/dev/null
             export ZIG_GLOBAL_CACHE_DIR=$(mktemp -d) ZIG_LOCAL_CACHE_DIR=$(mktemp -d)
-            status=0
-            out=$(/zig/zig cc -c /src/src/platform/linux/gtk_host.c -DNATIVE_SDK_ALLOW_WEBKITGTK_STUB $(pkg-config --cflags gtk4) -ferror-limit=0 -o /tmp/gtk_host_2272.o 2>&1) || status=$?
-            if [ "$status" -eq 0 ]; then
-              echo "unexpected clean compile on ubuntu 22.04 - this receipt assumes GTK-age errors; re-verify what it proves now"
-              exit 1
-            fi
-            echo "$out" | python3 /src/.github/scripts/glib272_error_allowlist.py
+            pkg-config --modversion gtk4 glib-2.0
+            [[ $(pkg-config --modversion gtk4) == 4.6.* ]]
+            [[ $(pkg-config --modversion glib-2.0) == 2.72.* ]]
+            /zig/zig cc -Werror -c /src/src/platform/linux/gtk_host.c -DNATIVE_SDK_ALLOW_WEBKITGTK_STUB \
+              $(pkg-config --cflags gtk4) -o /tmp/gtk_host_2272.o
+            test -s /tmp/gtk_host_2272.o
           '
 
   linux-dev-smoke:

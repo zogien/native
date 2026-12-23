@@ -7,6 +7,7 @@
 #include "gtk_pixels.h"
 
 #include <gtk/gtk.h>
+#include "gtk_dialog_compat.h"
 #include <glib/gstdio.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -8907,10 +8908,6 @@ static char *native_sdk_bytes_to_string(const char *bytes, size_t len) {
     return bytes && len > 0 ? native_sdk_strndup(bytes, len) : NULL;
 }
 
-/* The dialog builders hand back plain GObjects, keeping the GTK 4.10
- * dialog types out of file-scope signatures: against an older GTK this
- * file then fails only with the GTK-age diagnostics the GLib 2.72 receipt
- * allows (.github/scripts/glib272_error_allowlist.py). */
 static GObject *native_sdk_new_open_dialog(const native_sdk_gtk_open_dialog_opts_t *opts) {
     GtkFileDialog *dialog = gtk_file_dialog_new();
     char *title = native_sdk_bytes_to_string(opts->title, opts->title_len);
@@ -9186,11 +9183,7 @@ static void native_sdk_dialog_files_done(GObject *source, GAsyncResult *result, 
 static void native_sdk_dialog_file_done(GObject *source, GAsyncResult *result, gpointer data) {
     native_sdk_gtk_dialog_t *entry = data;
     GError *error = NULL;
-    /* Assigned rather than initialized, like `files` above: against an
-     * older GTK that keeps the diagnostic to the receipt's
-     * assignment-from-int shape (see the dialog builders). */
-    GFile *file = NULL;
-    file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
+    GFile *file = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(source), result, &error);
     if (file) {
         native_sdk_dialog_add_file(entry, file);
         g_object_unref(file);
