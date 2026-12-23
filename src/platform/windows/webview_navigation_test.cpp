@@ -1,7 +1,9 @@
-/* A real WebView2 child with a deliberately unavailable first page. Drive
- * links with CDP mouse input so IsUserInitiated distinguishes the timer. */
+/* Run a fresh A -> B history and a failed first load (--retry) in separate
+ * WebViews. Drive links with CDP mouse input so IsUserInitiated distinguishes
+ * the timer. */
 #define NOMINMAX
 #include <winsock2.h>
+#include <optional>
 #include "webview2_host.cpp"
 
 namespace {
@@ -11,6 +13,7 @@ template <> struct WebView2HandlerIid<ICoreWebView2CallDevToolsProtocolMethodCom
 
 Host *fixture;
 std::string origin;
+bool retry;
 HANDLE drop_request;
 std::atomic<bool> online{false}, attempted{false};
 // Publish snapshots for the watchdog without reading WebView2 objects
@@ -24,11 +27,16 @@ int main_navigations = 0, main_popups = 0;
 bool timer_ran = false, saved = false, restored = false, main_clicked = false;
 std::string current;
 bool back, forward;
+struct {
+    bool available, cancelled, completed, succeeded;
+    UINT64 id;
+    std::string target;
+} retry_back;
 
 void require(bool ok, const char *message) {
     if (ok) return;
     const int current_step = step.load();
-    fprintf(stderr, "FAIL at step %d: %s\n", current_step, message);
+    fprintf(stderr, "FAIL (%s) at step %d: %s\n", retry ? "retry" : "direct", current_step, message);
     if (!current_step) {
         fprintf(stderr, "main_ready=%d child_ready=%d attempted=%d pending_navigation=%llu first_failed=%d\n",
             main_ready.load(), child_ready.load(), attempted.load(),
@@ -116,10 +124,10 @@ void bridge(void *, uint64_t window_id, const char *label, size_t label_len, con
     else if (from_main && message == "main") main_clicked = true;
     else if (from_child && message == "reload:/a") {
         // WebView2 can classify Navigate to the same failed URL as a reload.
-        require(step == 1 && first_failed && online && !retry_reload_seen, "unexpected /a retry report");
+        require(retry && step == 1 && first_failed && online && !retry_reload_seen, "unexpected /a retry report");
         retry_reload_seen = true;
     } else if (from_child && message == "reload:/b") {
-        require(step == 3 && !b_reloads, "unexpected /b reload report");
+        require(!retry && step == 3 && !b_reloads, "unexpected /b reload report");
         ++b_reloads;
     } else if (from_child && message == "timer") timer_ran = true;
     else if (from_child && message == "saved") saved = true;
@@ -136,6 +144,75 @@ void expectPage(const char *path, bool can_back, bool can_forward, int count) {
         fprintf(stderr, "Got %s back=%d forward=%d count=%d\n", current.c_str(), back, forward, navigations);
     require(current == origin + path && back == can_back && forward == can_forward, "committed URL and history flags");
     require(navigations == count, "one event per state change");
+}
+
+// Sample WebView2 independently of the SDK event, and wait for the CDP
+// entries before issuing another command that could change the history.
+struct EnginePage {
+    std::string url;
+    bool back, forward;
+};
+
+std::optional<EnginePage> history(ChildWebView &child, const char *stage) {
+    static int requested = -1, recorded = -1;
+    const int index = step.load();
+    if (requested != index) {
+        requested = index;
+        require(SUCCEEDED(child.webview->CallDevToolsProtocolMethod(L"Page.getNavigationHistory", L"{}",
+            Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+                [stage, index](HRESULT hr, LPCWSTR json) -> HRESULT {
+                    require(SUCCEEDED(hr) && json, "get WebView2 history entries");
+                    fprintf(stderr, "%s history: %s\n", stage, narrow(json).c_str());
+                    recorded = index;
+                    return S_OK;
+                }).Get())), "request WebView2 history entries");
+    }
+    if (recorded != index) return std::nullopt;
+    LPWSTR source = nullptr;
+    BOOL can_back = FALSE, can_forward = FALSE;
+    require(SUCCEEDED(child.webview->get_Source(&source)) && source, "read WebView2 source");
+    std::string url = narrow(source);
+    CoTaskMemFree(source);
+    require(SUCCEEDED(child.webview->get_CanGoBack(&can_back)) &&
+            SUCCEEDED(child.webview->get_CanGoForward(&can_forward)), "read WebView2 history flags");
+    const EnginePage page{url, !!can_back, !!can_forward};
+    fprintf(stderr, "%s engine=%s back=%d forward=%d SDK=%s back=%d forward=%d count=%d\n",
+        stage, page.url.c_str(), page.back, page.forward, current.c_str(), back, forward, navigations);
+    if (navigations)
+        require(page.url == current && page.back == back && page.forward == forward, "SDK event matches WebView2");
+    return page;
+}
+
+// A retry may have a prior entry. Observe the actual GoBack request even
+// when the previous URI is refused by the child's navigation policy.
+void observeBack(ChildWebView &child) {
+    EventRegistrationToken token{};
+    require(SUCCEEDED(child.webview->add_NavigationStarting(
+        Callback<ICoreWebView2NavigationStartingEventHandler>(
+            [](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *args) -> HRESULT {
+                LPWSTR uri = nullptr;
+                require(SUCCEEDED(args->get_NavigationId(&retry_back.id)), "read back navigation ID");
+                require(SUCCEEDED(args->get_Uri(&uri)) && uri, "read back target");
+                retry_back.target = narrow(uri);
+                CoTaskMemFree(uri);
+                BOOL cancelled = FALSE;
+                require(SUCCEEDED(args->get_Cancel(&cancelled)), "read host navigation decision");
+                retry_back.cancelled = !!cancelled;
+                fprintf(stderr, "retry GoBack target=%s cancelled=%d\n", retry_back.target.c_str(), retry_back.cancelled);
+                return S_OK;
+            }).Get(), &token)), "observe back target");
+    require(SUCCEEDED(child.webview->add_NavigationCompleted(
+        Callback<ICoreWebView2NavigationCompletedEventHandler>(
+            [](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
+                UINT64 id = 0;
+                require(SUCCEEDED(args->get_NavigationId(&id)) && id == retry_back.id, "matching back completion");
+                BOOL success = FALSE;
+                require(SUCCEEDED(args->get_IsSuccess(&success)), "read GoBack outcome");
+                retry_back.succeeded = !!success;
+                retry_back.completed = true;
+                fprintf(stderr, "retry GoBack success=%d\n", retry_back.succeeded);
+                return S_OK;
+            }).Get(), &token)), "observe back completion");
 }
 
 // Observe the matching completion directly. A zero pending ID on its own
@@ -173,34 +250,72 @@ VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
                 return;
             }
             if (!first_failed || child.pending_navigation) return;
+            if (!history(child, "failed A")) return;
             require(!navigations && !child.committed, "failed first page emitted nothing");
             online = true;
             action(NATIVE_SDK_RELOAD);
             break;
         }
-        case 1:
-            if (!navigations || !timer_ran) return;
-            expectPage("/a", false, false, 1);
+        case 1: {
+            if (!navigations || !timer_ran || child.pending_navigation) return;
+            if (retry && !main_navigations) return;
+            const auto page = history(child, retry ? "retry A" : "direct A");
+            if (!page) return;
             require(!popups, "script popup ignored");
-            click(child, 20);
+            if (retry) {
+                require(first_failed && child.committed && main_navigations == 1, "one successful recovery");
+                retry_back.available = page->back;
+                expectPage("/a", retry_back.available, false, 1);
+                fprintf(stderr, "retry A reload report=%d\n", retry_reload_seen);
+                observeBack(child);
+                action(NATIVE_SDK_GO_BACK);
+            } else {
+                expectPage("/a", false, false, 1);
+                click(child, 20);
+            }
             break;
+        }
         case 2:
+            if (retry) {
+                if (child.pending_navigation || (retry_back.available && !retry_back.completed)) return;
+                const auto page = history(child, "back from retry A");
+                if (!page) return;
+                if (!retry_back.available) {
+                    require(!retry_back.id, "empty history starts no navigation");
+                    expectPage("/a", false, false, 1);
+                } else if (retry_back.succeeded) {
+                    require(!retry_back.cancelled && page->url == retry_back.target, "GoBack reached its target");
+                    // The fixture has only ever requested /a in this WebView.
+                    expectPage("/a", page->back, true, 2);
+                } else {
+                    require(retry_back.cancelled && !webViewAllowsNavigation(fixture, child, retry_back.target),
+                        "only a policy-blocked GoBack may fail");
+                    expectPage("/a", true, false, 1);
+                }
+                KillTimer(nullptr, timer);
+                native_sdk_windows_stop(fixture);
+                break;
+            }
             if (navigations < 2) return;
+            if (!history(child, "direct A to B")) return;
             expectPage("/b", true, false, 2);
             action(NATIVE_SDK_RELOAD);
             break;
         case 3:
             if (!b_reloads || child.pending_navigation) return;
+            if (!history(child, "reload B")) return;
             expectPage("/b", true, false, 2);
             action(NATIVE_SDK_GO_BACK);
             break;
         case 4:
             if (navigations < 3) return;
+            if (!history(child, "back from B")) return;
             expectPage("/a", false, true, 3);
             action(NATIVE_SDK_GO_FORWARD);
             break;
         case 5:
             if (navigations < 4) return;
+            if (!history(child, "forward to B")) return;
             expectPage("/b", true, false, 4);
             child.webview->ExecuteScript(L"history.pushState({},'', '/state')", nullptr);
             break;
@@ -271,6 +386,8 @@ void event(void *, const WindowsEvent *e) {
             current = url;
             back = e->can_go_back;
             forward = e->can_go_forward;
+            fprintf(stderr, "%s SDK event %d: %s back=%d forward=%d\n",
+                retry ? "retry" : "direct", navigations, current.c_str(), back, forward);
         } else {
             require(url == origin + (popups ? "/button" : "/link"), "popup target and gesture");
             ++popups;
@@ -281,7 +398,11 @@ void event(void *, const WindowsEvent *e) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    retry = argc == 2 && strcmp(argv[1], "--retry") == 0;
+    require(argc == 1 || retry, "expected no arguments or --retry");
+    online = !retry;
+    step = retry ? 0 : 1;
     WSADATA data;
     require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "winsock");
     SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -309,7 +430,7 @@ int main() {
     native_sdk_windows_set_webview_security(fixture, &policy, 1);
     native_sdk_windows_set_bridge_callback(fixture, bridge, nullptr);
     native_sdk_windows_run(fixture, event, nullptr);
-    require(step == 13, "all steps completed");
+    require(step == (retry ? 3 : 13), "all steps completed");
     native_sdk_windows_destroy(fixture);
     closesocket(listener);
     server.join();

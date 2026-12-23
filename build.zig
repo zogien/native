@@ -960,7 +960,12 @@ pub fn build(b: *std.Build) void {
 
         const navigation_test = windowsHostHarness(b, "windows-webview-navigation-test", "src/platform/windows/webview_navigation_test.cpp", loop_target, optimize);
         const navigation_run = windowsHostHarnessRun(b, navigation_test, loop_target);
-        b.step("test-windows-webview-navigation", "Exercise WebView2 child history, popup events and visibility").dependOn(&navigation_run.step);
+        const retry_run = windowsHostHarnessRun(b, navigation_test, loop_target);
+        retry_run.addArg("--retry");
+        retry_run.setName("WebView2 failed initial navigation and retry");
+        const navigation_step = b.step("test-windows-webview-navigation", "Exercise WebView2 child history, retry, popup events and visibility");
+        navigation_step.dependOn(&navigation_run.step);
+        navigation_step.dependOn(&retry_run.step);
 
         // New-window requests (target=_blank, window.open, Ctrl, Shift and
         // middle clicks): no WebView2 popup, allowed external URLs to the system
@@ -972,7 +977,7 @@ pub fn build(b: *std.Build) void {
         // default refusal policy and the child navigation event contract.
         const new_windows_step = b.step("test-windows-webview-new-windows", "Verify WebView2 new-window requests and child navigation");
         new_windows_step.dependOn(&new_windows_run.step);
-        new_windows_step.dependOn(&navigation_run.step);
+        new_windows_step.dependOn(navigation_step);
         test_step.dependOn(new_windows_step);
 
         // External links: "*" opens http(s) URLs only, other schemes open
