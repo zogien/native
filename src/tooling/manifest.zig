@@ -157,6 +157,7 @@ pub const Metadata = struct {
                 allocator.free(dev.ready_path);
             }
         }
+        freeWebViewSecurity(allocator, self.security.webviews);
         for (self.security.navigation.allowed_origins) |value| allocator.free(value);
         if (self.security.navigation.allowed_origins.len > 0) allocator.free(self.security.navigation.allowed_origins);
         if (!std.mem.eql(u8, self.security.navigation.external_links.action, "deny") or self.security.navigation.external_links.allowed_urls.len > 0) {
@@ -659,6 +660,7 @@ pub const NavigationMetadata = struct {
 };
 
 pub const SecurityMetadata = struct {
+    webviews: []const app_manifest.WebViewSecurity = &.{},
     navigation: NavigationMetadata = .{},
 };
 
@@ -864,6 +866,13 @@ pub fn validateFileWithEngine(allocator: std.mem.Allocator, io: std.Io, path: []
         .ok = false,
         .message = switch (err) {
             error.MissingTrayCapability => "app manifest dock_visible = false requires the \"tray\" capability: an accessory app has no Dock/app-switcher route back to hidden windows - add \"tray\" to capabilities and install a status item, or keep dock_visible = true (the default)",
+            error.InvalidWebViewPolicyLabel => "app manifest security.webviews label must be nonempty, without NUL bytes",
+            error.WebViewPolicyLabelTooLong => "app manifest security.webviews label exceeds 64 bytes",
+            error.ReservedWebViewPolicyLabel => "app manifest security.webviews label main is reserved for the app",
+            error.DuplicateWebViewPolicyLabel => "app manifest security.webviews labels must be unique",
+            error.MissingWebViewPolicyOrigins => "app manifest security.webviews allowed_origins is required and must contain at least one origin",
+            error.InvalidWebViewPolicyOrigin => "app manifest security.webviews allowed_origins contains an invalid origin",
+            error.InvalidWebViewPolicyPermission => "app manifest security.webviews permissions must use ask, allow or deny",
             error.WebViewLayerConflict => web_layer_conflict_message,
             else => "manifest fields failed semantic validation",
         },
@@ -1232,6 +1241,32 @@ fn convertPersist(persist: ?PersistMetadata) ?app_manifest.PersistConfig {
     };
 }
 
+fn freeWebViewSecurity(allocator: std.mem.Allocator, views: []const app_manifest.WebViewSecurity) void {
+    for (views) |view| {
+        allocator.free(view.label);
+        for (view.allowed_origins) |origin| allocator.free(origin);
+        allocator.free(view.allowed_origins);
+        inline for (std.meta.fields(app_manifest.WebViewPermissionOverrides)) |field| {
+            if (@field(view.permissions, field.name)) |value| allocator.free(value);
+        }
+    }
+    allocator.free(views);
+}
+
+fn duplicateWebViewSecurity(allocator: std.mem.Allocator, views: []const raw_manifest.RawWebViewSecurity) ![]const app_manifest.WebViewSecurity {
+    const copy = try allocator.alloc(app_manifest.WebViewSecurity, views.len);
+    @memset(copy, .{});
+    errdefer freeWebViewSecurity(allocator, copy);
+    for (views, copy) |view, *target| {
+        target.label = try allocator.dupe(u8, view.label);
+        target.allowed_origins = try duplicateStringList(allocator, view.allowed_origins);
+        inline for (std.meta.fields(app_manifest.WebViewPermissionOverrides)) |field| {
+            if (@field(view.permissions, field.name)) |value| @field(target.permissions, field.name) = try allocator.dupe(u8, value);
+        }
+    }
+    return copy;
+}
+
 fn convertRawSecurity(allocator: std.mem.Allocator, security: RawSecurity) !SecurityMetadata {
     const external_action = if (security.navigation.external_links.allowed_urls.len == 0 and
         std.mem.eql(u8, security.navigation.external_links.action, "deny"))
@@ -1239,6 +1274,7 @@ fn convertRawSecurity(allocator: std.mem.Allocator, security: RawSecurity) !Secu
     else
         try allocator.dupe(u8, security.navigation.external_links.action);
     return .{
+        .webviews = try duplicateWebViewSecurity(allocator, security.webviews),
         .navigation = .{
             .allowed_origins = try duplicateStringList(allocator, security.navigation.allowed_origins),
             .external_links = .{
@@ -1507,6 +1543,7 @@ fn convertFrontend(frontend: FrontendMetadata) app_manifest.FrontendConfig {
 
 fn convertSecurity(security: SecurityMetadata) !app_manifest.SecurityConfig {
     return .{
+        .webviews = security.webviews,
         .navigation = .{
             .allowed_origins = if (security.navigation.allowed_origins.len > 0) security.navigation.allowed_origins else &.{ "zero://app", "zero://inline" },
             .external_links = .{
@@ -5019,4 +5056,52 @@ test "info_plist.macos accepts a project-relative file in JSON and ZON" {
     try std.testing.expectError(error.InvalidInfoPlistType, parseText(a, zon ++ ".{ .macos=null }}"));
     try std.testing.expectError(error.InvalidInfoPlistPath, parseJsonText(a, json ++ "{\"macos\":\"/Info.plist\"}}"));
     try std.testing.expectError(error.InvalidInfoPlistPath, parseText(a, zon ++ ".{ .macos=\"../Info.plist\" }}"));
+}
+
+test "security.webviews survives both manifest formats and keeps omitted permissions unset" {
+    const allocator = std.testing.allocator;
+    const json = try parseJsonText(allocator,
+        \\{"id":"dev.example.app","name":"app","version":"1.0.0","security":{"webviews":[{"label":"browser","allowed_origins":["*"],"permissions":{"camera":"deny"}}]}}
+    );
+    defer json.deinit(allocator);
+    const zon = try parseText(allocator,
+        \\.{ .id = "dev.example.app", .name = "app", .version = "1.0.0", .security = .{ .webviews = .{.{ .label = "browser", .allowed_origins = .{"*"}, .permissions = .{ .camera = "deny" } }} } }
+    );
+    defer zon.deinit(allocator);
+    for ([_]SecurityMetadata{ json.security, zon.security }) |config| {
+        const security = try convertSecurity(config);
+        try app_manifest.validateSecurity(security);
+        try std.testing.expectEqual(1, security.webviews.len);
+        const view = security.webviews[0];
+        try std.testing.expectEqualStrings("browser", view.label);
+        try std.testing.expectEqualStrings("*", view.allowed_origins[0]);
+        try std.testing.expectEqualStrings("deny", view.permissions.camera.?);
+        try std.testing.expect(view.permissions.microphone == null);
+    }
+}
+
+test "file validation explains invalid security.webviews" {
+    const cwd = std.Io.Dir.cwd();
+    const root = ".zig-cache/test-validate-webview-security";
+    try cwd.createDirPath(std.testing.io, root);
+    defer cwd.deleteTree(std.testing.io, root) catch {};
+    const valid = "{\"label\":\"browser\",\"allowed_origins\":[\"*\"]}";
+    for ([_][2][]const u8{
+        .{ valid, "" },
+        .{ "{\"label\":\"\",\"allowed_origins\":[\"*\"]}", "nonempty" },
+        .{ "{\"label\":\"" ++ "x" ** 65 ++ "\",\"allowed_origins\":[\"*\"]}", "64 bytes" },
+        .{ "{\"label\":\"main\",\"allowed_origins\":[\"*\"]}", "reserved" },
+        .{ valid ++ "," ++ valid, "unique" },
+        .{ "{\"label\":\"browser\"}", "required" },
+        .{ "{\"label\":\"browser\",\"allowed_origins\":[]}", "at least one" },
+        .{ "{\"label\":\"browser\",\"allowed_origins\":[\"invalid\"]}", "invalid origin" },
+        .{ "{\"label\":\"browser\",\"allowed_origins\":[\"*\"],\"permissions\":{\"camera\":\"yes\"}}", "ask, allow or deny" },
+    }) |case| {
+        const data = try std.mem.concat(std.testing.allocator, u8, &.{ "{\"id\":\"dev.example.app\",\"name\":\"app\",\"version\":\"1.0.0\",\"security\":{\"webviews\":[", case[0], "]}}" });
+        defer std.testing.allocator.free(data);
+        try cwd.writeFile(std.testing.io, .{ .sub_path = root ++ "/app.json", .data = data });
+        const result = try validateFile(std.testing.allocator, std.testing.io, root ++ "/app.json");
+        try std.testing.expectEqual(case[1].len == 0, result.ok);
+        try std.testing.expect(std.mem.indexOf(u8, result.message, case[1]) != null);
+    }
 }

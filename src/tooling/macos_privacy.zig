@@ -8,6 +8,26 @@ pub const MacosPrivacy = struct {
     microphone: bool = false,
     system_audio: bool = false,
 
+    /// Minimal shape shared by the SDK and standalone build graphs.
+    pub const Security = struct {
+        webviews: []const struct {
+            permissions: struct {
+                camera: ?[]const u8 = null,
+                microphone: ?[]const u8 = null,
+            } = .{},
+        } = &.{},
+    };
+
+    pub fn webViewMayRequest(app: anytype, views: anytype, comptime permission: []const u8) bool {
+        if (!lib.mem.eql(u8, @field(app, permission), "deny")) return true;
+        for (views) |view| {
+            if (@field(view.permissions, permission)) |answer| {
+                if (!lib.mem.eql(u8, answer, "deny")) return true;
+            }
+        }
+        return false;
+    }
+
     pub fn write(self: MacosPrivacy, w: *lib.Io.Writer, dev: bool, custom_keys: []const []const u8) !void {
         const capture_name = if (dev) "This app" else self.display_name;
         if (self.web_camera) try usage(w, custom_keys, "NSCameraUsageDescription", self.display_name, " uses the camera when a page asks for it.");

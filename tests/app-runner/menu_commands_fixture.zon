@@ -7,10 +7,16 @@
     .permissions = .{ "window", "credentials" },
     .capabilities = .{"credentials"},
     .bridge = .{ .commands = .{.{ .name = "native-sdk.window.focus", .permissions = .{"window"}, .origins = .{"zero://app"} }} },
-    .security = .{ .navigation = .{
-        .allowed_origins = .{ "zero://app", "https://ui.example.org" },
-        .external_links = .{ .action = "open_system_browser", .allowed_urls = .{"https://example.org/docs/*"} },
-    } },
+    .security = .{
+        .webviews = .{
+            .{ .label = "browser", .allowed_origins = .{"*"}, .permissions = .{ .camera = "deny" } },
+            .{ .label = "docs", .allowed_origins = .{"https://docs.example.org"} },
+        },
+        .navigation = .{
+            .allowed_origins = .{ "zero://app", "https://ui.example.org" },
+            .external_links = .{ .action = "open_system_browser", .allowed_urls = .{"https://example.org/docs/*"} },
+        },
+    },
     .frontend = .{ .dist = "web/prod", .entry = "start.html", .spa_fallback = false },
     .updates = .{
         .channels = .{ "stable", "beta" },

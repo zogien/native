@@ -662,6 +662,25 @@ fn validateFreeText(text: []const u8) ValidationError!void {
 }
 
 pub fn validateSecurity(security: SecurityConfig) ValidationError!void {
+    for (security.webviews, 0..) |view, index| {
+        if (view.label.len == 0 or std.mem.indexOfScalar(u8, view.label, 0) != null) return error.InvalidWebViewPolicyLabel;
+        if (view.label.len > types.max_view_label_bytes) return error.WebViewPolicyLabelTooLong;
+        if (std.mem.eql(u8, view.label, "main")) return error.ReservedWebViewPolicyLabel;
+        for (security.webviews[0..index]) |previous| {
+            if (std.mem.eql(u8, previous.label, view.label)) return error.DuplicateWebViewPolicyLabel;
+        }
+        if (view.allowed_origins.len == 0) return error.MissingWebViewPolicyOrigins;
+        for (view.allowed_origins) |origin| {
+            if (std.mem.indexOfAny(u8, origin, "\x00\r\n") != null) return error.InvalidWebViewPolicyOrigin;
+            validateBridgeOrigin(origin) catch return error.InvalidWebViewPolicyOrigin;
+        }
+        inline for (std.meta.fields(types.WebViewPermissionOverrides)) |field| {
+            if (@field(view.permissions, field.name)) |value| {
+                if (!std.mem.eql(u8, value, "ask") and !std.mem.eql(u8, value, "allow") and !std.mem.eql(u8, value, "deny"))
+                    return error.InvalidWebViewPolicyPermission;
+            }
+        }
+    }
     for (security.navigation.allowed_origins) |origin| try validateBridgeOrigin(origin);
     for (security.navigation.external_links.allowed_urls) |url| try validateExternalUrlPattern(url);
 }

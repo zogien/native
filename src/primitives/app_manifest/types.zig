@@ -18,6 +18,13 @@ pub const ValidationError = error{
     DuplicateShortcut,
     DuplicateFileAssociation,
     DuplicateUrlScheme,
+    InvalidWebViewPolicyLabel,
+    WebViewPolicyLabelTooLong,
+    ReservedWebViewPolicyLabel,
+    DuplicateWebViewPolicyLabel,
+    MissingWebViewPolicyOrigins,
+    InvalidWebViewPolicyOrigin,
+    InvalidWebViewPolicyPermission,
     InvalidViewKind,
     InvalidLayout,
     InvalidUrl,
@@ -282,7 +289,22 @@ pub const NavigationPolicy = struct {
     external_links: ExternalLinkPolicy = .{},
 };
 
+pub const WebViewPermissionOverrides = struct {
+    camera: ?[]const u8 = null,
+    microphone: ?[]const u8 = null,
+    geolocation: ?[]const u8 = null,
+    notifications: ?[]const u8 = null,
+    clipboard_read: ?[]const u8 = null,
+};
+
+pub const WebViewSecurity = struct {
+    label: []const u8 = "",
+    allowed_origins: []const []const u8 = &.{},
+    permissions: WebViewPermissionOverrides = .{},
+};
+
 pub const SecurityConfig = struct {
+    webviews: []const WebViewSecurity = &.{},
     navigation: NavigationPolicy = .{},
 };
 

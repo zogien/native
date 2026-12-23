@@ -212,7 +212,22 @@ pub const RawFrontendDev = struct {
     timeout_ms: u32 = 30_000,
 };
 
+pub const RawWebViewPermissionOverrides = struct {
+    camera: ?[]const u8 = null,
+    microphone: ?[]const u8 = null,
+    geolocation: ?[]const u8 = null,
+    notifications: ?[]const u8 = null,
+    clipboard_read: ?[]const u8 = null,
+};
+
+pub const RawWebViewSecurity = struct {
+    label: []const u8 = "",
+    allowed_origins: []const []const u8 = &.{},
+    permissions: RawWebViewPermissionOverrides = .{},
+};
+
 pub const RawSecurity = struct {
+    webviews: []const RawWebViewSecurity = &.{},
     navigation: RawNavigation = .{},
 };
 
@@ -488,7 +503,9 @@ test "every manifest field has an entry point or tooling owner" {
     classify(RawWebViewPermissions, .{ .shared = "camera microphone geolocation notifications clipboard_read" });
     classify(RawBridge, .{ .shared = "commands" });
     classify(RawBridgeCommand, .{ .shared = "name permissions origins" });
-    classify(RawSecurity, .{ .shared = "navigation" });
+    classify(RawSecurity, .{ .shared = "navigation webviews" });
+    classify(RawWebViewSecurity, .{ .shared = "label allowed_origins permissions" });
+    classify(RawWebViewPermissionOverrides, .{ .shared = "camera microphone geolocation notifications clipboard_read" });
     classify(RawNavigation, .{ .shared = "allowed_origins external_links" });
     classify(RawExternalLinks, .{ .shared = "action allowed_urls" });
     classify(RawImages, .{ .shared = "max_image_pixel_bytes" });
