@@ -4778,9 +4778,12 @@ pub fn build(b: *std.Build) void {
         const check = b.addSystemCommand(&.{"env"});
         check.addFileArg(policy_test);
         const limits = b.addSystemCommand(&.{ "node", "tests/macos-cef/limits.mjs" });
+        const navigation = b.addSystemCommand(&.{ "python3", "tests/macos-cef/navigation.py", cef_dir });
+        b.step("test-macos-cef-webview-navigation", "Traverse consecutive script-created entries in a CEF child").dependOn(&navigation.step);
         for ([_]*std.Build.Step{ webview_cef_link_step, webview_cef_smoke_step }) |step| {
             step.dependOn(&check.step);
             step.dependOn(&limits.step);
+            step.dependOn(&navigation.step);
         }
     }
     const webview_cef_smoke_build = b.addSystemCommand(&.{ "zig", "build", "install", "prepare-cef-runtime", "-Dplatform=macos", "-Dweb-engine=chromium", b.fmt("-Dcef-dir={s}", .{exampleCefDir(b, cef_dir)}), "-Dautomation=true", "-Djs-bridge=true" });

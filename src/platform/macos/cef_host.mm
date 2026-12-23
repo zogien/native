@@ -3834,11 +3834,16 @@ int native_sdk_appkit_webview_action(native_sdk_appkit_host_t *host, uint64_t wi
     auto browser = entry->second;
     switch (action) {
         case NATIVE_SDK_GO_BACK:
-            // Chromium's toolbar action skips history entries created
-            // without user activation. Traverse exactly one entry.
-            if (browser->CanGoBack()) browser->GetMainFrame()->ExecuteJavaScript("history.back()", "", 0);
+        case NATIVE_SDK_GO_FORWARD: {
+            // Chromium's toolbar actions can skip entries created without
+            // user activation in either direction. Traverse one entry.
+            const bool back = action == NATIVE_SDK_GO_BACK;
+            if (back ? browser->CanGoBack() : browser->CanGoForward()) {
+                auto frame = browser->GetMainFrame();
+                if (frame) frame->ExecuteJavaScript(back ? "history.back()" : "history.forward()", "", 0);
+            }
             break;
-        case NATIVE_SDK_GO_FORWARD: if (browser->CanGoForward()) browser->GoForward(); break;
+        }
         case NATIVE_SDK_RELOAD: {
             auto client = object.webviewCefClients->find(key.UTF8String);
             if (client != object.webviewCefClients->end() && client->second->HasCommittedPage()) browser->Reload();
