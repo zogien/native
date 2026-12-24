@@ -4,7 +4,16 @@
 #include "external_url_policy.h"
 
 /* Wire values shared with platform.WebViewAction. */
-enum { NATIVE_SDK_GO_BACK, NATIVE_SDK_GO_FORWARD, NATIVE_SDK_RELOAD };
+enum { NATIVE_SDK_GO_BACK, NATIVE_SDK_GO_FORWARD, NATIVE_SDK_RELOAD, NATIVE_SDK_STOP };
+
+/* platform.WebViewErrorReason; zero means the view has no load error. */
+enum {
+    NATIVE_SDK_WEBVIEW_ERROR_NETWORK = 1,
+    NATIVE_SDK_WEBVIEW_ERROR_HOST_NOT_FOUND,
+    NATIVE_SDK_WEBVIEW_ERROR_TIMEOUT,
+    NATIVE_SDK_WEBVIEW_ERROR_CERTIFICATE,
+    NATIVE_SDK_WEBVIEW_ERROR_OTHER,
+};
 
 /* Borrowed from policy_values.zig. The answers are already resolved in
  * camera, microphone, geolocation, notifications, clipboard_read order. */

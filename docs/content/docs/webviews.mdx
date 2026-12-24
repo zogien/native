@@ -335,47 +335,79 @@ Coordinates are logical content coordinates relative to the parent window: `x: 0
 
 `webviews.list()` includes `main` first, followed by open child WebViews in the calling window. `main` reports the current startup WebView frame, layer, bridge state, focus state, and source URL.
 
-You can also enable the helpers with an explicit `builtin_bridge` policy instead of `js_window_api`. In that mode, list every WebView command your app calls: `native-sdk.webview.create`, `native-sdk.webview.list`, `native-sdk.webview.setFrame`, `native-sdk.webview.navigate`, `native-sdk.webview.goBack`, `native-sdk.webview.goForward`, `native-sdk.webview.reload`, `native-sdk.webview.setZoom`, `native-sdk.webview.setLayer`, and `native-sdk.webview.close`.
+You can also enable the helpers with an explicit `builtin_bridge` policy instead of `js_window_api`. In that mode, list every WebView command your app calls: `native-sdk.webview.create`, `native-sdk.webview.list`, `native-sdk.webview.setFrame`, `native-sdk.webview.navigate`, `native-sdk.webview.goBack`, `native-sdk.webview.goForward`, `native-sdk.webview.reload`, `native-sdk.webview.stop`, `native-sdk.webview.setZoom`, `native-sdk.webview.setLayer`, and `native-sdk.webview.close`.
 
 ## History and navigation
 
-Use the child label and optionally its `windowId`. Each command takes the
-`window` permission, rejects `main`, and returns the same WebView info as
-`navigate`. The command acknowledges the request. Listen for the committed
-state to update an address bar or enable buttons.
+Use the child label and optionally its `windowId`. Each history command and
+`stop` requires the `window` permission, rejects `main`, and returns WebView info
+like `navigate`. The command acknowledges the request. Update controls from
+`webview:navigate` as the page changes.
 
 ```js
 const { webviews } = window.zero;
 const page = { label: "preview" };
-window.zero.on("webview:navigate", ({ windowId, label, url, canGoBack, canGoForward }) => {
-  if (label === page.label) updateControls(url, canGoBack, canGoForward);
+function display(url, state) {
+  address.value = url;
+  heading.textContent = state.title;
+  back.disabled = !state.canGoBack;
+  forward.disabled = !state.canGoForward;
+  stopButton.disabled = !state.loading;
+  message.textContent = state.error
+    ? `Could not open ${state.error.url} (${state.error.reason})`
+    : "";
+}
+window.zero.on("webview:navigate", state => {
+  if (state.label === page.label) display(state.url, state);
 });
 
-// Restore the controls after reloading the app's main page.
+// Restore controls after reloading the app's main page.
 const info = (await webviews.list()).find(view => view.label === page.label);
-if (info) updateControls(info.currentUrl, info.canGoBack, info.canGoForward);
+if (info) display(info.currentUrl, info);
 
 back.onclick = () => webviews.goBack(page);
 forward.onclick = () => webviews.goForward(page);
 refresh.onclick = () => webviews.reload(page);
+stopButton.onclick = () => webviews.stop(page);
 ```
 
-Going past either end of the history succeeds without moving. Reload uses
-the engine's current page. If the first load failed, reload retries the URL
-last assigned by the SDK. That URL remains available as `url` in
-`webviews.list()` and is still used for process recovery and reload tokens.
-`currentUrl` starts empty and tracks committed child navigation.
+Only `main` receives child navigation and new-window events on the web side.
+A navigation snapshot identifies the child by `windowId` and `label`. The SDK
+sends one when any of the following values changes.
 
-A change to the URL, `canGoBack`, or `canGoForward` sends one event. This
-includes `pushState`, `replaceState`, and fragment changes. Failed and
-blocked navigations produce none. Both WebView events go to `main` only
-on the web side, even when the child has the bridge. If a URL exceeds the
-event's capacity the SDK logs the omission and sends an empty URL, keeping
-the other fields.
+- `url` tracks the last page that actually opened, including `pushState`,
+  `replaceState`, and fragment changes. It starts empty. In `webviews.list()`
+  this field is called `currentUrl`. The list's `url` remains the last SDK target
+  used for process recovery and reload tokens.
+- `canGoBack` and `canGoForward` describe the available history. Going past
+  either end succeeds without moving.
+- `loading` is true from the start of a load until it finishes, fails, stops,
+  or loses its process. The URL and title can change while a resource is still
+  pending. Stopping keeps whichever page has committed at that point. Stopping
+  an idle view succeeds without changing it.
+- `title` tracks changes made by the page. It is empty for an untitled document
+  and truncated at a character boundary to 512 UTF-8 bytes. Treat external
+  titles as untrusted text. Use `textContent` and never interpret them as HTML.
+- `error` is normally `null`. When a page cannot open, it holds `{ url, reason }`
+  with the failed address. The snapshot's own URL and title still describe
+  the last page that opened. The engine may show its own error page. Its title
+  and loading activity stay private. Reload retries the failed address. A new
+  load, including an automatic retry, clears the error.
 
-In Zig, use `try runtime.webViewAction(1, "preview", .go_back)` with
+The reasons are `network` (offline, refused or interrupted connection),
+`host-not-found`, `timeout`, `certificate`, and `other`. Stopping or replacing a
+load, a download, HTTP 204, a blocked link, or a system handoff does not count
+as a failure. A site's own 404 or 500 page counts as a page. A connection loss
+after the document switch also leaves `error` null.
+
+If a navigation event exceeds 8192 bytes, the SDK logs the omission, empties
+`error.url` first, then empties `url` if needed. Other fields remain available.
+
+In Zig, call `try runtime.webViewAction(1, "preview", .stop)` or pass
 `.go_back`, `.go_forward`, or `.reload`. Handle `Event.webview_navigation`
-with `window_id`, `label`, `url`, `can_go_back`, and `can_go_forward`.
+with `window_id`, `label`, `url`, `can_go_back`, `can_go_forward`, `loading`,
+`title`, and `@"error"` (optional `WebViewLoadError` with `url` and `reason`).
+The Zig reason for `host-not-found` is `.host_not_found`.
 `Event.webview_new_window` carries the first three fields.
 
 ## Temporarily hiding a child
@@ -456,7 +488,12 @@ The helper calls these built-in bridge commands internally:
     <tr>
       <td><code>window.zero.webviews.reload(options)</code></td>
       <td><code>native-sdk.webview.reload</code></td>
-      <td>Refresh the current page or retry a failed initial load</td>
+      <td>Refresh the current page or retry a failed load</td>
+    </tr>
+    <tr>
+      <td><code>window.zero.webviews.stop(options)</code></td>
+      <td><code>native-sdk.webview.stop</code></td>
+      <td>Stop loading and keep the last committed page</td>
     </tr>
     <tr>
       <td><code>window.zero.webviews.setZoom(options)</code> / <code>preview.setZoom(zoom)</code></td>

@@ -379,6 +379,12 @@ struct WindowsEvent {
     size_t webview_url_len;
     int can_go_back;
     int can_go_forward;
+    int webview_loading;
+    const char *webview_title;
+    size_t webview_title_len;
+    int webview_error_reason;
+    const char *webview_error_url;
+    size_t webview_error_url_len;
 };
 
 /* One context-menu entry crossing the C ABI (the same shape the macOS
@@ -589,8 +595,14 @@ struct ChildWebView {
     bool visible = true;
     bool committed = false;
     bool same_document = false;
-    uint64_t pending_navigation = 0;
+    uint64_t pending_navigation = 0; // provisional, until ContentLoading
+    uint64_t loading_navigation = 0; // includes outstanding resources
+    uint64_t title_request = 0;
+    std::string pending_url;
     std::string reported_url;
+    std::string reported_title;
+    std::string failed_url;
+    int load_error = 0;
     BOOL reported_back = FALSE;
     BOOL reported_forward = FALSE;
     bool window_drag_script_ready = false;
@@ -1042,6 +1054,10 @@ struct DeferredWebViewEvent {
     std::string webview_url;
     BOOL can_go_back = FALSE;
     BOOL can_go_forward = FALSE;
+    bool webview_loading = false;
+    std::string webview_title;
+    int webview_error_reason = 0;
+    std::string webview_error_url;
 };
 
 struct WindowIconPair {
@@ -2806,6 +2822,23 @@ static void shellOpenExternalUrl(const std::wstring &url) {
 using OpenExternalUrlFn = void (*)(const std::wstring &);
 OpenExternalUrlFn g_open_external_url = shellOpenExternalUrl;
 
+static DeferredWebViewEvent navigationSnapshot(const std::string &key, const ChildWebView &view) {
+    DeferredWebViewEvent event;
+    event.kind = DeferredWebViewEvent::Kind::Navigation;
+    event.window_id = view.window_id;
+    event.view_key = key;
+    event.label = view.label;
+    event.generation = view.engine_generation;
+    event.webview_url = view.reported_url;
+    event.can_go_back = view.reported_back;
+    event.can_go_forward = view.reported_forward;
+    event.webview_loading = view.loading_navigation != 0;
+    event.webview_title = view.reported_title;
+    event.webview_error_reason = view.load_error;
+    event.webview_error_url = view.failed_url;
+    return event;
+}
+
 static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
     switch (event.kind) {
         case DeferredWebViewEvent::Kind::ProcessGone: {
@@ -2827,6 +2860,10 @@ static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
                 cancelViewResources(host, view->second);
             }
             if (!host->callback) return;
+            if (view->second.loading_navigation) {
+                view->second.loading_navigation = view->second.pending_navigation = 0;
+                deliverWebViewEvent(host, navigationSnapshot(event.view_key, view->second));
+            }
             WindowsEvent gone = {};
             gone.kind = kWebViewProcessGone;
             gone.window_id = event.window_id;
@@ -2925,6 +2962,12 @@ static void deliverWebViewEvent(Host *host, const DeferredWebViewEvent &event) {
             detail.webview_url_len = event.webview_url.size();
             detail.can_go_back = event.can_go_back;
             detail.can_go_forward = event.can_go_forward;
+            detail.webview_loading = event.webview_loading;
+            detail.webview_title = event.webview_title.c_str();
+            detail.webview_title_len = event.webview_title.size();
+            detail.webview_error_reason = event.webview_error_reason;
+            detail.webview_error_url = event.webview_error_url.c_str();
+            detail.webview_error_url_len = event.webview_error_url.size();
             host->callback(host->callback_context, &detail);
             return;
         }
@@ -6694,6 +6737,12 @@ template <> struct WebView2HandlerIid<ICoreWebView2WebResourceRequestedEventHand
 template <> struct WebView2HandlerIid<ICoreWebView2NavigationStartingEventHandler> {
     static const GUID &value() { return kNativeSdkIID_NavigationStartingHandler; }
 };
+template <> struct WebView2HandlerIid<ICoreWebView2DocumentTitleChangedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2DocumentTitleChangedEventHandler; }
+};
+template <> struct WebView2HandlerIid<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler> {
+    static const GUID &value() { return IID_ICoreWebView2CallDevToolsProtocolMethodCompletedHandler; }
+};
 template <> struct WebView2HandlerIid<ICoreWebView2ContentLoadingEventHandler> {
     static const GUID &value() { return IID_ICoreWebView2ContentLoadingEventHandler; }
 };
@@ -7422,6 +7471,7 @@ static const wchar_t *nativeSdkBridgeScript() {
 	goBack:function(options){return invoke('native-sdk.webview.goBack',closePayload(options));},
 	goForward:function(options){return invoke('native-sdk.webview.goForward',closePayload(options));},
 	reload:function(options){return invoke('native-sdk.webview.reload',closePayload(options));},
+	stop:function(options){return invoke('native-sdk.webview.stop',closePayload(options));},
 	setZoom:function(options){return invoke('native-sdk.webview.setZoom',zoomPayload(options));},
 	setLayer:function(options){return invoke('native-sdk.webview.setLayer',layerPayload(options));},
 	close:function(options){return invoke('native-sdk.webview.close',closePayload(options));}
@@ -8045,39 +8095,97 @@ static void refuseNewWindow(Host *host, const ChildWebView *webview, const std::
         fprintf(stderr, "native-sdk: blocked a new window for %s: security.navigation.external_links does not allow it\n", shown.c_str());
 }
 
-static void reportNavigation(Host *host, const std::string &key, ChildWebView &view) {
-    if (!view.committed || view.pending_navigation || !view.webview || view.label == "main") return;
-    LPWSTR source = nullptr;
-    if (FAILED(view.webview->get_Source(&source)) || !source) return;
-    std::string url = narrow(source);
-    CoTaskMemFree(source);
-    BOOL back = FALSE, forward = FALSE;
-    if (FAILED(view.webview->get_CanGoBack(&back)) || FAILED(view.webview->get_CanGoForward(&forward))) return;
-    if (view.reported_url == url && view.reported_back == back && view.reported_forward == forward) return;
-    view.reported_url = url;
-    view.reported_back = back;
-    view.reported_forward = forward;
-    DeferredWebViewEvent event;
-    event.kind = DeferredWebViewEvent::Kind::Navigation;
-    event.window_id = view.window_id;
-    event.view_key = key;
-    event.label = view.label;
-    event.generation = view.engine_generation;
-    event.webview_url = std::move(url);
-    event.can_go_back = back;
-    event.can_go_forward = forward;
-    // SourceChanged can precede the HistoryChanged with the new flags.
-    // Complete the queued snapshot for this entry before delivery.
+static void reportNavigation(Host *host, const std::string &key, ChildWebView &view, bool read_source = false) {
+    if (!view.webview || view.label == "main") return;
+    if (read_source && view.committed && !view.pending_navigation && !view.load_error) {
+        LPWSTR source = nullptr;
+        if (SUCCEEDED(view.webview->get_Source(&source)) && source) {
+            view.reported_url = narrow(source);
+            CoTaskMemFree(source);
+        }
+        view.webview->get_CanGoBack(&view.reported_back);
+        view.webview->get_CanGoForward(&view.reported_forward);
+    }
+    auto event = navigationSnapshot(key, view);
+    // SourceChanged can precede HistoryChanged. Coalesce only the flags,
+    // never a load transition, title change or failure.
     if (!host->webview_events.empty()) {
         auto &last = host->webview_events.back();
         if (last.kind == event.kind && last.view_key == key && last.generation == event.generation &&
-            last.webview_url == event.webview_url) {
-            last.can_go_back = back;
-            last.can_go_forward = forward;
+            last.webview_url == event.webview_url && last.webview_loading == event.webview_loading &&
+            last.webview_title == event.webview_title && last.webview_error_reason == event.webview_error_reason &&
+            last.webview_error_url == event.webview_error_url) {
+            last.can_go_back = event.can_go_back;
+            last.can_go_forward = event.can_go_forward;
             return;
         }
     }
     queueWebViewEvent(host, std::move(event));
+}
+
+static int webViewLoadError(ICoreWebView2NavigationCompletedEventArgs *args) {
+    COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+    args->get_WebErrorStatus(&status);
+    switch (status) {
+        // WebView2 reports a refused connection as UNKNOWN. Nothing
+        // answered, so there is no HTTP status either.
+        case COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN: {
+            int http = 0;
+            ComPtr<ICoreWebView2NavigationCompletedEventArgs2> details;
+            if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2,
+                    reinterpret_cast<void **>(details.GetAddressOf())))) details->get_HttpStatusCode(&http);
+            return http ? NATIVE_SDK_WEBVIEW_ERROR_OTHER : NATIVE_SDK_WEBVIEW_ERROR_NETWORK;
+        }
+        // Chromium aborts the load for stop, a download and HTTP 204. A
+        // connection the system aborts looks the same and also ends quietly.
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED: return 0;
+        case COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED: return NATIVE_SDK_WEBVIEW_ERROR_HOST_NOT_FOUND;
+        case COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT: return NATIVE_SDK_WEBVIEW_ERROR_TIMEOUT;
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID: return NATIVE_SDK_WEBVIEW_ERROR_CERTIFICATE;
+        // Also a connection closed before the first response byte.
+        case COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED:
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT: return NATIVE_SDK_WEBVIEW_ERROR_NETWORK;
+        default: return NATIVE_SDK_WEBVIEW_ERROR_OTHER;
+    }
+}
+
+// DocumentTitle names an untitled page after its URL, so read the page's own
+// title. ExecuteScript would count as a click and let page timers open
+// windows; userGesture=false does not.
+static void readWebViewTitle(Host *host, const std::string &key, ChildWebView &view) {
+    if (!view.committed || view.pending_navigation || view.load_error) return;
+    const auto request = ++view.title_request, generation = view.engine_generation;
+    std::weak_ptr<HostLifetime> lifetime = host->lifetime;
+    view.webview->CallDevToolsProtocolMethod(L"Runtime.evaluate",
+        LR"json({"expression":"encodeURIComponent(document.title)","returnByValue":true,"silent":true,"userGesture":false})json",
+        Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [host, key, lifetime, generation, request](HRESULT hr, LPCWSTR result) -> HRESULT {
+                auto alive = lifetime.lock();
+                if (!alive || !alive->alive || FAILED(hr) || !result) return S_OK;
+                WebViewCallbackScope scope(host);
+                auto it = host->webviews.find(key);
+                if (it == host->webviews.end() || it->second.engine_generation != generation ||
+                    it->second.title_request != request || it->second.pending_navigation || it->second.load_error) return S_OK;
+                // {"result":{"type":"string","value":"Page%20title"}}
+                static const std::string marker = "\"value\":\"";
+                const std::string reply = narrow(result);
+                const size_t found = reply.find(marker);
+                if (found == std::string::npos) return S_OK;
+                const size_t start = found + marker.size();
+                std::string title;
+                if (!urlDecodePath(reply.substr(start, reply.find('"', start) - start), &title)) return S_OK;
+                it->second.reported_title = title;
+                reportNavigation(host, key, it->second, true);
+                return S_OK;
+            }).Get());
 }
 
 /* Start the view's engine. A failure returned here happened before any
@@ -8092,7 +8200,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
     found->second.creating = true;
     found->second.browser_released = false;
     found->second.committed = false;
-    found->second.pending_navigation = 0;
+    found->second.pending_navigation = found->second.loading_navigation = 0;
     std::weak_ptr<HostLifetime> lifetime = host->lifetime;
     HRESULT hr = factory(nullptr, webViewUserDataFolder(host), nullptr, Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [host, key, parent, lifetime, generation](HRESULT result, ICoreWebView2Environment *environment) -> HRESULT {
@@ -8426,10 +8534,25 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                     args->put_Cancel(TRUE);
                                     return S_OK;
                                 }
-                                if (webViewAllowsNavigation(host, found->second, uri)) {
-                                    args->get_NavigationId(&found->second.pending_navigation);
+                                UINT64 id = 0;
+                                args->get_NavigationId(&id);
+                                auto &view = found->second;
+                                if (webViewAllowsNavigation(host, view, uri)) {
+                                    if (view.label != "main" && id) {
+                                        ++view.title_request; // discard outstanding reads, even if the load is cancelled
+                                        view.pending_navigation = view.loading_navigation = id;
+                                        view.pending_url = uri;
+                                        view.load_error = 0;
+                                        view.failed_url.clear();
+                                        reportNavigation(host, key, view);
+                                    }
                                     cancelViewResources(host, found->second);
                                     return S_OK;
+                                }
+                                // A blocked redirect ends an already-started navigation.
+                                if (id && id == view.pending_navigation) {
+                                    view.pending_navigation = view.loading_navigation = 0;
+                                    reportNavigation(host, key, view);
                                 }
                                 if (host->external_link_action == 1 && externalListMatches(host->allowed_external_urls, uri)) {
                                     DeferredWebViewEvent event;
@@ -8453,7 +8576,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 auto view = host->webviews.find(key);
                                 if (view != host->webviews.end() && view->second.engine_generation == generation) {
                                     if (same_document) view->second.same_document = true;
-                                    reportNavigation(host, key, view->second);
+                                    reportNavigation(host, key, view->second, true);
                                 }
                                 return S_OK;
                             };
@@ -8465,6 +8588,16 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                     BOOL document = TRUE;
                                     if (args && SUCCEEDED(args->get_IsNewDocument(&document)) && !document)
                                         return changed(true);
+                                    return S_OK;
+                                }).Get(), &token);
+                            engine->add_DocumentTitleChanged(Callback<ICoreWebView2DocumentTitleChangedEventHandler>(
+                                [host, key, lifetime, generation](ICoreWebView2 *, IUnknown *) -> HRESULT {
+                                    auto alive = lifetime.lock();
+                                    if (!alive || !alive->alive) return S_OK;
+                                    WebViewCallbackScope scope(host);
+                                    auto view = host->webviews.find(key);
+                                    if (view != host->webviews.end() && view->second.engine_generation == generation)
+                                        readWebViewTitle(host, key, view->second);
                                     return S_OK;
                                 }).Get(), &token);
                             engine->add_ContentLoading(Callback<ICoreWebView2ContentLoadingEventHandler>(
@@ -8481,6 +8614,11 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                     view->second.pending_navigation = 0;
                                     view->second.committed = true;
                                     view->second.same_document = false;
+                                    view->second.reported_title.clear();
+                                    // Keep the commit even when Stop races HistoryChanged.
+                                    // The following history notification supplies the new flags.
+                                    view->second.reported_url = view->second.pending_url;
+                                    readWebViewTitle(host, key, view->second);
                                     return S_OK;
                                 }).Get(), &token);
                             engine->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>(
@@ -8490,13 +8628,20 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                     WebViewCallbackScope scope(host);
                                     auto view = host->webviews.find(key);
                                     UINT64 id = 0;
-                                    BOOL success = FALSE;
                                     if (view == host->webviews.end() || view->second.engine_generation != generation ||
                                         FAILED(args->get_NavigationId(&id))) return S_OK;
-                                    // Still pending: it ended before any page switched.
-                                    if (id == view->second.pending_navigation) view->second.pending_navigation = 0;
-                                    else if (SUCCEEDED(args->get_IsSuccess(&success)) && success)
-                                        reportNavigation(host, key, view->second);
+                                    auto &child = view->second;
+                                    if (id != child.loading_navigation) return S_OK; // superseded
+                                    BOOL success = FALSE;
+                                    args->get_IsSuccess(&success);
+                                    // Only failures before the document switch count.
+                                    if (!success && child.pending_navigation) {
+                                        child.load_error = webViewLoadError(args);
+                                        if (child.load_error) child.failed_url = child.pending_url;
+                                    }
+                                    child.pending_navigation = child.loading_navigation = 0;
+                                    reportNavigation(host, key, child, !!success);
+                                    if (success) readWebViewTitle(host, key, child);
                                     return S_OK;
                                 }).Get(), &token);
                         }
@@ -12548,6 +12693,9 @@ int native_sdk_windows_webview_action(Host *host, uint64_t window_id, const char
     auto found = host->webviews.find(webViewKey(window_id, slice(label, label_len)));
     if (found == host->webviews.end() || found->second.label == "main") return 0;
     auto &view = found->second;
+    if (action == NATIVE_SDK_STOP) {
+        return !view.webview || !view.loading_navigation || SUCCEEDED(view.webview->Stop());
+    }
     if (action == NATIVE_SDK_RELOAD) {
         if (view.committed && view.webview) return SUCCEEDED(view.webview->Reload());
         loadOrRelaunchChildWebView(host, found->first);

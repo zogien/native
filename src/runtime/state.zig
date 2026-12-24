@@ -93,7 +93,12 @@ pub const RuntimeMainWebViewState = struct {
 pub const RuntimeWebView = struct {
     visible: bool = true,
     current_url: []const u8 = "",
-    current_url_storage: [platform.max_webview_url_bytes]u8 = undefined,
+    // Both URLs and the title fit together once the event has been serialized.
+    navigation_storage: [platform.max_window_event_detail_bytes]u8 = undefined,
+    loading: bool = false,
+    title: []const u8 = "",
+    @"error": ?platform.WebViewLoadError = null,
+    omitted_error_url_hash: ?u64 = null,
     can_go_back: bool = false,
     can_go_forward: bool = false,
     has_navigation: bool = false,
@@ -117,6 +122,42 @@ pub const RuntimeWebView = struct {
     label_storage: [platform.max_webview_label_bytes]u8 = undefined,
     parent_storage: [platform.max_view_label_bytes]u8 = undefined,
     url_storage: [platform.max_webview_url_bytes]u8 = undefined,
+
+    pub fn bindNavigation(self: *RuntimeWebView) void {
+        const title_end = self.current_url.len + self.title.len;
+        self.current_url = self.navigation_storage[0..self.current_url.len];
+        self.title = self.navigation_storage[self.current_url.len..title_end];
+        if (self.@"error") |*failure| failure.url = self.navigation_storage[title_end..][0..failure.url.len];
+    }
+
+    fn sameLoadError(self: *const RuntimeWebView, failure: ?platform.WebViewLoadError) bool {
+        const previous = self.@"error" orelse return failure == null;
+        const next = failure orelse return false;
+        return previous.reason == next.reason and std.mem.eql(u8, previous.url, next.url);
+    }
+
+    pub fn updateNavigation(self: *RuntimeWebView, nav: platform.WebViewNavigationEvent, url_hash: ?u64, error_hash: ?u64) bool {
+        if (self.has_navigation and self.omitted_url_hash == url_hash and self.omitted_error_url_hash == error_hash and
+            self.can_go_back == nav.can_go_back and self.can_go_forward == nav.can_go_forward and self.loading == nav.loading and
+            std.mem.eql(u8, self.current_url, nav.url) and std.mem.eql(u8, self.title, nav.title) and
+            self.sameLoadError(nav.@"error")) return false;
+
+        self.has_navigation = true;
+        self.omitted_url_hash = url_hash;
+        self.omitted_error_url_hash = error_hash;
+        self.can_go_back = nav.can_go_back;
+        self.can_go_forward = nav.can_go_forward;
+        self.loading = nav.loading;
+        self.current_url = nav.url;
+        self.title = nav.title;
+        self.@"error" = nav.@"error";
+        var stream = std.Io.Writer.fixed(&self.navigation_storage);
+        stream.writeAll(nav.url) catch unreachable;
+        stream.writeAll(nav.title) catch unreachable;
+        if (nav.@"error") |failure| stream.writeAll(failure.url) catch unreachable;
+        self.bindNavigation();
+        return true;
+    }
 };
 
 pub const RuntimeTrayItem = struct {

@@ -160,6 +160,12 @@ const WindowsEvent = extern struct {
     webview_url_len: usize,
     can_go_back: c_int,
     can_go_forward: c_int,
+    webview_loading: c_int,
+    webview_title: [*]const u8,
+    webview_title_len: usize,
+    webview_error_reason: c_int,
+    webview_error_url: [*]const u8,
+    webview_error_url_len: usize,
 };
 
 const WindowsCallback = *const fn (context: ?*anyopaque, event: *const WindowsEvent) callconv(.c) void;
@@ -775,13 +781,7 @@ fn windowsCallback(context: ?*anyopaque, event: *const WindowsEvent) callconv(.c
             .platform_code = if (event.has_process_code != 0) event.process_code else null,
             .timestamp_ns = event.timestamp_ns,
         } }),
-        .webview_navigation => state.emit(.{ .webview_navigation = .{
-            .window_id = event.window_id,
-            .label = event.view_label[0..event.view_label_len],
-            .url = event.webview_url[0..event.webview_url_len],
-            .can_go_back = event.can_go_back != 0,
-            .can_go_forward = event.can_go_forward != 0,
-        } }),
+        .webview_navigation => state.emit(.{ .webview_navigation = platform_mod.WebViewNavigationEvent.fromNative(event) }),
         .webview_new_window => state.emit(.{ .webview_new_window = .{
             .window_id = event.window_id,
             .label = event.view_label[0..event.view_label_len],

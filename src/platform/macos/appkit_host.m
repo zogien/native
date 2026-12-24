@@ -475,8 +475,11 @@ static char NativeSdkWebViewHistoryContext;
 @interface NativeSdkWebView : WKWebView <NSDraggingDestination>
 @property(nonatomic, copy) NSURL *declaredURL;
 @property(nonatomic, copy) NSURL *reportedURL;
-@property(nonatomic, assign) BOOL reportedBack;
-@property(nonatomic, assign) BOOL reportedForward;
+@property(nonatomic, copy) NSString *reportedTitle;
+@property(nonatomic, strong) WKNavigation *activeNavigation;
+@property(nonatomic, strong) NSURL *provisionalURL;
+@property(nonatomic, strong) NSURL *failedURL;
+@property(nonatomic, assign) int loadErrorReason;
 @property(nonatomic, copy) NSString *declaredHTML;
 @property(nonatomic, assign) BOOL windowDragRegions;
 @property(nonatomic, assign) uint64_t dragPressSequence;
@@ -1410,7 +1413,7 @@ API_AVAILABLE(macos(11.3))
 - (BOOL)allowsNavigationURL:(NSURL *)url policy:(const native_sdk_webview_policy_t *)policy;
 - (BOOL)openExternalURLIfAllowed:(NSURL *)url;
 - (void)refuseNewWindowForURL:(NSURL *)url inView:(WKWebView *)webView;
-- (void)emitNavigationForWebView:(WKWebView *)webView url:(NSURL *)url;
+- (void)emitNavigationForWebView:(NativeSdkWebView *)view;
 - (void)receiveBridgeMessage:(WKScriptMessage *)message windowId:(uint64_t)windowId webViewLabel:(NSString *)webViewLabel;
 - (void)completeBridgeWithResponse:(NSString *)response;
 - (void)completeBridgeWithResponse:(NSString *)response windowId:(uint64_t)windowId;
@@ -9976,7 +9979,7 @@ static id g_native_sdk_web_data_store = nil;
     [webview loadRequest:[NSURLRequest requestWithURL:targetURL]];
     ((NativeSdkWebView *)webview).declaredURL = targetURL;
     self.childWebViews[key] = webview;
-    for (NSString *property in @[@"URL", @"canGoBack", @"canGoForward"]) {
+    for (NSString *property in @[@"URL", @"canGoBack", @"canGoForward", @"title"]) {
         [webview addObserver:self forKeyPath:property options:0 context:&NativeSdkWebViewHistoryContext];
     }
     if (bridgeEnabled) [self.bridgeEnabledChildWebViewKeys addObject:key];
@@ -10502,6 +10505,7 @@ static NSString *NativeSdkAppKitBridgeScript(void) {
         "goBack:function(options){return invoke('native-sdk.webview.goBack',closePayload(options));},"
         "goForward:function(options){return invoke('native-sdk.webview.goForward',closePayload(options));},"
         "reload:function(options){return invoke('native-sdk.webview.reload',closePayload(options));},"
+        "stop:function(options){return invoke('native-sdk.webview.stop',closePayload(options));},"
         "setZoom:function(options){return invoke('native-sdk.webview.setZoom',zoomPayload(options));},"
         "setLayer:function(options){return invoke('native-sdk.webview.setLayer',layerPayload(options));},"
         "close:function(options){return invoke('native-sdk.webview.close',closePayload(options));}"
@@ -11149,7 +11153,10 @@ static void NativeSdkApplyProcessDisplayName(NSString *displayName) {
         dispatch_async(dispatch_get_main_queue(), ^{
             NativeSdkWebView *view = object;
             NSURL *url = view.backForwardList.currentItem.URL;
-            if (view.reportedURL && [url isEqual:view.URL]) [self emitNavigationForWebView:view url:url];
+            if (!view.reportedURL || view.provisionalURL || view.failedURL || ![url isEqual:view.URL]) return;
+            view.reportedURL = url;
+            view.reportedTitle = view.title;
+            [self emitNavigationForWebView:view];
         });
         return;
     }
@@ -13009,6 +13016,11 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     if (self.resources) self.resources->cancel(self.resources, (__bridge void *)webView, NULL);
     NativeSdkWebView *view = (NativeSdkWebView *)webView;
+    if (view.activeNavigation) {
+        view.activeNavigation = nil;
+        view.provisionalURL = nil;
+        [self emitNavigationForWebView:view];
+    }
     uint64_t timestamp = NativeSdkTimestampNanoseconds();
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.didShutdown || self.stopRequested || [self existingWebViewInWindow:view.windowId label:view.viewLabel] != view) return;
@@ -13082,30 +13094,96 @@ static void NativeSdkVideoFittedSize(double naturalWidth, double naturalHeight, 
         fprintf(stderr, "native-sdk: blocked a new window for %s: security.navigation.external_links does not allow it\n", shown.UTF8String);
 }
 
-- (void)emitNavigationForWebView:(WKWebView *)webView url:(NSURL *)url {
-    if (![webView isKindOfClass:NativeSdkWebView.class] || !url) return;
-    NativeSdkWebView *view = (NativeSdkWebView *)webView;
+- (void)emitNavigationForWebView:(NativeSdkWebView *)view {
     if ([view.viewLabel isEqual:@"main"] || [self existingWebViewInWindow:view.windowId label:view.viewLabel] != view) return;
-    if ([view.reportedURL isEqual:url] && view.reportedBack == view.canGoBack && view.reportedForward == view.canGoForward) return;
-    view.reportedURL = url;
-    view.reportedBack = view.canGoBack;
-    view.reportedForward = view.canGoForward;
     const char *label = view.viewLabel.UTF8String;
-    const char *target = url.absoluteString.UTF8String;
+    const char *target = view.reportedURL.absoluteString.UTF8String ?: "";
+    const char *failure = view.failedURL.absoluteString.UTF8String ?: "";
+    NSString *title = view.reportedTitle ?: @"";
     [self emitEvent:(native_sdk_appkit_event_t){
         .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NAVIGATION,
         .window_id = view.windowId, .view_label = label, .view_label_len = strlen(label),
         .webview_url = target, .webview_url_len = strlen(target),
         .can_go_back = view.canGoBack, .can_go_forward = view.canGoForward,
+        .webview_loading = view.activeNavigation != nil,
+        .webview_title = title.UTF8String, .webview_title_len = [title lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+        .webview_error_reason = view.loadErrorReason,
+        .webview_error_url = failure, .webview_error_url_len = strlen(failure),
     }];
 }
 
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    if (![webView isKindOfClass:NativeSdkWebView.class]) return;
+    NativeSdkWebView *view = (NativeSdkWebView *)webView;
+    if ([view.viewLabel isEqual:@"main"]) return;
+    view.activeNavigation = navigation;
+    view.provisionalURL = view.URL;
+    view.failedURL = nil;
+    view.loadErrorReason = 0;
+    [self emitNavigationForWebView:view];
+}
+
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
-    [self emitNavigationForWebView:webView url:webView.URL];
+    if (![webView isKindOfClass:NativeSdkWebView.class]) return;
+    NativeSdkWebView *view = (NativeSdkWebView *)webView;
+    if (view.activeNavigation != navigation) return;
+    view.provisionalURL = nil;
+    view.reportedURL = view.URL;
+    view.reportedTitle = nil;
+    [self emitNavigationForWebView:view];
+}
+
+static int NativeSdkWebViewErrorReason(NSError *error) {
+    // WebKit's policy interruption covers downloads and HTTP 204.
+    if ([error.domain isEqual:@"WebKitErrorDomain"] && error.code == 102) return 0;
+    if (![error.domain isEqual:NSURLErrorDomain]) return NATIVE_SDK_WEBVIEW_ERROR_OTHER;
+    switch (error.code) {
+        case NSURLErrorCancelled: return 0;
+        case NSURLErrorCannotFindHost:
+        case NSURLErrorDNSLookupFailed: return NATIVE_SDK_WEBVIEW_ERROR_HOST_NOT_FOUND;
+        case NSURLErrorTimedOut: return NATIVE_SDK_WEBVIEW_ERROR_TIMEOUT;
+        case NSURLErrorNotConnectedToInternet:
+        case NSURLErrorNetworkConnectionLost:
+        case NSURLErrorCannotConnectToHost: return NATIVE_SDK_WEBVIEW_ERROR_NETWORK;
+        case NSURLErrorSecureConnectionFailed:
+        case NSURLErrorServerCertificateHasBadDate:
+        case NSURLErrorServerCertificateUntrusted:
+        case NSURLErrorServerCertificateHasUnknownRoot:
+        case NSURLErrorServerCertificateNotYetValid:
+        case NSURLErrorClientCertificateRejected:
+        case NSURLErrorClientCertificateRequired: return NATIVE_SDK_WEBVIEW_ERROR_CERTIFICATE;
+        default: return NATIVE_SDK_WEBVIEW_ERROR_OTHER;
+    }
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    if (![webView isKindOfClass:NativeSdkWebView.class]) return;
+    NativeSdkWebView *view = (NativeSdkWebView *)webView;
+    if (view.activeNavigation != navigation) return;
+    view.loadErrorReason = NativeSdkWebViewErrorReason(error);
+    if (view.loadErrorReason) view.failedURL = error.userInfo[NSURLErrorFailingURLErrorKey] ?: view.provisionalURL;
+    view.activeNavigation = nil;
+    view.provisionalURL = nil;
+    [self emitNavigationForWebView:view];
+}
+
+- (void)finishNavigation:(WKNavigation *)navigation inWebView:(WKWebView *)webView {
+    if (![webView isKindOfClass:NativeSdkWebView.class]) return;
+    NativeSdkWebView *view = (NativeSdkWebView *)webView;
+    if (view.activeNavigation != navigation) return;
+    view.activeNavigation = nil;
+    view.provisionalURL = nil;
+    view.reportedTitle = view.title;
+    [self emitNavigationForWebView:view];
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    // The new document is already visible.
+    [self finishNavigation:navigation inWebView:webView];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    (void)navigation;
+    [self finishNavigation:navigation inWebView:webView];
     for (NSNumber *key in self.webViews) {
         if (self.webViews[key] == webView) {
             [self updateCoveredMouseRectsInWindow:key.unsignedLongLongValue];
@@ -14407,8 +14485,12 @@ int native_sdk_appkit_webview_action(native_sdk_appkit_host_t *host, uint64_t wi
     switch (action) {
         case NATIVE_SDK_GO_BACK: if (view.canGoBack) [view goBack]; break;
         case NATIVE_SDK_GO_FORWARD: if (view.canGoForward) [view goForward]; break;
+        case NATIVE_SDK_STOP:
+            if (view.loading) [view stopLoading];
+            break;
         case NATIVE_SDK_RELOAD:
-            if (view.reportedURL) [view reload];
+            if (view.failedURL) [view loadRequest:[NSURLRequest requestWithURL:view.failedURL]];
+            else if (view.reportedURL) [view reload];
             else [object reloadWebViewInWindow:window_id label:name];
             break;
         default: return 0;

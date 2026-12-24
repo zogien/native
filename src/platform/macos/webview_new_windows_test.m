@@ -179,6 +179,7 @@ static void request(WKWebView *view, NSString *name, NSString *script, id result
 
 static NSString *currentURL;
 static BOOL canBack, canForward;
+static int navigationEvents, failureReason;
 static NSMutableArray *popups;
 
 static void observe(void *context, const native_sdk_appkit_event_t *event) {
@@ -191,6 +192,9 @@ static void observe(void *context, const native_sdk_appkit_event_t *event) {
         [popups addObject:url];
         return;
     }
+    ++navigationEvents;
+    failureReason = event->webview_error_reason;
+    if (!url.length || ([url isEqual:currentURL] && canBack == event->can_go_back && canForward == event->can_go_forward)) return;
     currentURL = url;
     canBack = event->can_go_back;
     canForward = event->can_go_forward;
@@ -250,7 +254,7 @@ static void checkHistory(NativeSdkAppKitHost *host, WKWebView *main, WKWebView *
         transparent:NO bridgeEnabled:NO windowDragRegions:NO], @"create while offline");
     WKWebView *retry = [host existingWebViewInWindow:1 label:@"browser"];
     waitFor(@"initial load failure", ^BOOL{ return attempted && !retry.loading; });
-    check(changes == 8, @"failed navigation emitted nothing");
+    check(changes == 8 && failureReason == NATIVE_SDK_WEBVIEW_ERROR_NETWORK, @"first failure reported without committing");
     online = true;
     native_sdk_appkit_webview_action(handle, 1, "browser", 7, NATIVE_SDK_RELOAD);
     expectPage(retry, offline, NO, NO, 9);
@@ -314,7 +318,7 @@ int main(void) {
         expectPage(child, [origin stringByAppendingString:@"/page"], NO, NO, 1);
         request(child, @"child window.open", @"window.open('/own')===null", @YES, nil, ownNote(origin));
         check([popups isEqual:@[@"https://allowed.example/docs", own]], @"one event per popup, none for main");
-        check([eval(view, @"window.events.join(',')") isEqual:@"webview:navigate,webview:new-window,webview:new-window"], @"main delivery");
+        check([eval(view, @"window.events.slice(-2).join(',')") isEqual:@"webview:new-window,webview:new-window"], @"main delivery");
         check([eval(child, @"window.events.length") intValue] == 0, @"private events did not reach the bridged child");
         NSString *mail = @"document.body.innerHTML='<a href=mailto:test@example.org>mail</a>';document.links[0].click()";
         request(child, @"child email link", mail, nil, @"mailto:test@example.org", nil);
@@ -326,7 +330,7 @@ int main(void) {
         eval(child, link);
         checkChildNavigation(child, target);
         checkHistory(host, view, child, target);
-        waitFor(@"main receives both events", ^BOOL{ return [eval(view, @"window.events.length") intValue] == 11; });
+        waitFor(@"main receives both events", ^BOOL{ return [eval(view, @"window.events.length") intValue] == navigationEvents + 2; });
         check(![host navigateWebViewInWindow:1 label:@"browser" url:@"zero://app"], @"child wildcard excludes assets");
         native_sdk_appkit_set_webview_security(handle, NULL, 0);
         check([NSApp.windows filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"visible == YES"]].count == 1, @"no other window opened");

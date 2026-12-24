@@ -83,12 +83,25 @@ export interface NativeSdkWebViewNewWindowDetail {
   url: string;
 }
 
-export interface NativeSdkWebViewNavigationDetail extends NativeSdkWebViewNewWindowDetail {
+export interface NativeSdkWebViewLoadError {
+  /** The failed target. Empty if it exceeded the event budget. */
+  url: string;
+  reason: "network" | "host-not-found" | "timeout" | "certificate" | "other";
+}
+
+export interface NativeSdkWebViewLoadState {
+  loading: boolean;
+  /** Untrusted page text, at most 512 UTF-8 bytes. Render with textContent. */
+  title: string;
+  error: NativeSdkWebViewLoadError | null;
+}
+
+export interface NativeSdkWebViewNavigationDetail extends NativeSdkWebViewNewWindowDetail, NativeSdkWebViewLoadState {
   canGoBack: boolean;
   canGoForward: boolean;
 }
 
-export interface NativeSdkWebViewInfo {
+export interface NativeSdkWebViewInfo extends NativeSdkWebViewLoadState {
   label: string;
   windowId: number;
   /** The last URL assigned by the SDK. */
@@ -765,6 +778,7 @@ export interface NativeSdkApi {
     goBack(options: NativeSdkWebViewActionOptions): Promise<NativeSdkWebViewInfo>;
     goForward(options: NativeSdkWebViewActionOptions): Promise<NativeSdkWebViewInfo>;
     reload(options: NativeSdkWebViewActionOptions): Promise<NativeSdkWebViewInfo>;
+    stop(options: NativeSdkWebViewActionOptions): Promise<NativeSdkWebViewInfo>;
     setZoom(options: NativeSdkSetWebViewZoomOptions): Promise<NativeSdkWebViewInfo>;
     setLayer(options: NativeSdkSetWebViewLayerOptions): Promise<NativeSdkWebViewInfo>;
     close(options?: NativeSdkCloseWebViewOptions): Promise<NativeSdkWebViewInfo>;

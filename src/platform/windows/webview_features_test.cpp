@@ -27,9 +27,6 @@
 
 namespace {
 
-template <> struct WebView2HandlerIid<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler> {
-    static const GUID &value() { return IID_ICoreWebView2CallDevToolsProtocolMethodCompletedHandler; }
-};
 template <> struct WebView2HandlerIid<ICoreWebView2ExecuteScriptCompletedHandler> {
     static const GUID &value() { return IID_ICoreWebView2ExecuteScriptCompletedHandler; }
 };

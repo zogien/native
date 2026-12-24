@@ -403,6 +403,12 @@ typedef struct {
     size_t webview_url_len;
     int can_go_back;
     int can_go_forward;
+    int webview_loading;
+    const char *webview_title;
+    size_t webview_title_len;
+    int webview_error_reason;
+    const char *webview_error_url;
+    size_t webview_error_url_len;
 } native_sdk_appkit_event_t;
 
 typedef void (*native_sdk_open_urls_callback_t)(const uint8_t *fields, size_t len, uint64_t received_ms);

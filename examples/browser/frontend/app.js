@@ -53,8 +53,10 @@ function setStatus(message, autohide) {
   }
 }
 
-function setLoading(loading) {
+function renderLoading(loading) {
+  if (isLoading === loading) return;
   isLoading = loading;
+  reloadButton.setAttribute("aria-label", loading ? "Stop loading" : "Reload");
   if (loading) {
     addressBar.classList.remove("load-complete");
     addressBar.classList.add("loading");
@@ -99,6 +101,7 @@ function toolbarHeight() {
 }
 
 function chromeHeight() {
+  if (!errorState.hidden) return browserViewport.height;
   var height = toolbarHeight();
   if (!suggestions.hidden) {
     var suggestionsRect = suggestions.getBoundingClientRect();
@@ -188,7 +191,6 @@ function updateAddressFromPage(detail) {
   currentUrl = url;
   addressInput.value = url;
   updateSecurityIndicator(url);
-  hideError();
   trackVisited(url);
 }
 
@@ -313,10 +315,13 @@ function showError(url, message) {
   errorDetail.textContent = message || "The site could not be reached. Check the address or try again.";
   errorState.hidden = false;
   emptyState.hidden = true;
+  scheduleResize();
 }
 
 function hideError() {
+  if (errorState.hidden) return;
   errorState.hidden = true;
+  scheduleResize();
 }
 
 async function closePageWebView() {
@@ -361,14 +366,9 @@ async function navigateTo(url) {
   addressInput.value = target;
   updateSecurityIndicator(target);
   hideError();
-  setLoading(true);
-  setStatus("Loading " + hostFromUrl(target) + "\u2026");
   try {
     await ensurePageWebView(target);
-    setLoading(false);
-    setStatus(hostFromUrl(target), 2000);
   } catch (error) {
-    setLoading(false);
     await closePageWebView();
     var msg = error && error.message ? error.message : "Navigation failed";
     showError(target, msg);
@@ -428,7 +428,30 @@ window.zero.on("resize", function (detail) {
 
 window.zero.on("webview:navigate", function (detail) {
   if (!detail || detail.label !== PAGE_WEBVIEW_LABEL) return;
+  renderLoading(detail.loading);
   updateAddressFromPage(detail);
+  document.title = detail.title || "Zero Browser";
+  if (detail.error) {
+    var messages = {
+      network: "Check your connection and try again.",
+      "host-not-found": "The site could not be found. Check the address.",
+      timeout: "The site took too long to respond.",
+      certificate: "The site's certificate could not be verified.",
+      other: "The page could not be opened.",
+    };
+    var failed = detail.error.url || addressInput.value;
+    addressInput.value = failed;
+    updateSecurityIndicator("");
+    showError(failed, messages[detail.error.reason]);
+    setStatus(messages[detail.error.reason]);
+  } else {
+    hideError();
+    if (!detail.loading && detail.url && document.activeElement !== addressInput) {
+      addressInput.value = detail.url;
+      updateSecurityIndicator(detail.url);
+    }
+    setStatus(detail.loading ? "Loading…" : detail.title || hostFromUrl(detail.url), detail.loading ? 0 : 2000);
+  }
 });
 
 // ── Event listeners ──
@@ -506,8 +529,7 @@ forwardButton.addEventListener("click", function () {
 
 reloadButton.addEventListener("click", function () {
   if (isLoading) {
-    setLoading(false);
-    setStatus("Stopped", 2000);
+    runPageAction(window.zero.webviews.stop);
     return;
   }
   reloadPage();

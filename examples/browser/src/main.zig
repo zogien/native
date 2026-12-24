@@ -16,6 +16,7 @@ const builtin_policies = [_]native_sdk.BridgeCommandPolicy{
     .{ .name = "native-sdk.webview.goBack", .permissions = &window_permission, .origins = &bridge_origins },
     .{ .name = "native-sdk.webview.goForward", .permissions = &window_permission, .origins = &bridge_origins },
     .{ .name = "native-sdk.webview.reload", .permissions = &window_permission, .origins = &bridge_origins },
+    .{ .name = "native-sdk.webview.stop", .permissions = &window_permission, .origins = &bridge_origins },
     .{ .name = "native-sdk.webview.setZoom", .permissions = &window_permission, .origins = &bridge_origins },
     .{ .name = "native-sdk.webview.setLayer", .permissions = &window_permission, .origins = &bridge_origins },
     .{ .name = "native-sdk.webview.close", .permissions = &window_permission, .origins = &bridge_origins },

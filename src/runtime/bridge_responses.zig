@@ -247,6 +247,18 @@ pub fn viewInfoFromWebView(webview: anytype) platform.ViewInfo {
     };
 }
 
+pub fn writeWebViewNavigationFields(view: anytype, writer: *std.Io.Writer) !void {
+    try writer.print(",\"canGoBack\":{},\"canGoForward\":{},\"loading\":{},\"title\":", .{ view.can_go_back, view.can_go_forward, view.loading });
+    try json.writeString(writer, view.title);
+    try writer.writeAll(",\"error\":");
+    if (view.@"error") |failure| {
+        try writer.writeAll("{\"url\":");
+        try json.writeString(writer, failure.url);
+        const reason = if (failure.reason == .host_not_found) "host-not-found" else @tagName(failure.reason);
+        try writer.print(",\"reason\":\"{s}\"}}", .{reason});
+    } else try writer.writeAll("null");
+}
+
 pub fn writeWebViewJsonToWriter(webview: anytype, writer: anytype) !void {
     try writer.writeAll("{\"label\":");
     try json.writeString(writer, webview.label);
@@ -254,7 +266,7 @@ pub fn writeWebViewJsonToWriter(webview: anytype, writer: anytype) !void {
     try json.writeString(writer, webview.url);
     try writer.writeAll(",\"currentUrl\":");
     try json.writeString(writer, webview.current_url);
-    try writer.print(",\"canGoBack\":{},\"canGoForward\":{}", .{ webview.can_go_back, webview.can_go_forward });
+    try writeWebViewNavigationFields(webview, writer);
     try writer.print(",\"x\":{d},\"y\":{d},\"width\":{d},\"height\":{d},\"layer\":{d},\"zoom\":{d},\"transparent\":{},\"bridge\":{},\"focused\":{},\"open\":{}}}", .{
         webview.frame.x,
         webview.frame.y,

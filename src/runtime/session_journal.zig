@@ -675,10 +675,23 @@ fn roundTripEvent(event: platform.Event) !platform.Event {
 }
 
 test "event codec round-trips every payload variant" {
-    const navigation = (try roundTripEvent(.{ .webview_navigation = .{ .window_id = 7, .label = "page", .url = "https://example.com/#a", .can_go_back = true, .can_go_forward = false } })).webview_navigation;
+    const navigation = (try roundTripEvent(.{ .webview_navigation = .{
+        .window_id = 7,
+        .label = "page",
+        .url = "https://example.com/#a",
+        .can_go_back = true,
+        .can_go_forward = false,
+        .title = "Example",
+        .@"error" = .{ .url = "https://bad.example/", .reason = .host_not_found },
+    } })).webview_navigation;
+    try testing.expectEqualStrings("Example", navigation.title);
+    try testing.expectEqualStrings("https://bad.example/", navigation.@"error".?.url);
+    try testing.expectEqual(platform.WebViewErrorReason.host_not_found, navigation.@"error".?.reason);
     try testing.expect(navigation.window_id == 7 and navigation.can_go_back and !navigation.can_go_forward);
     try testing.expectEqualStrings("page", navigation.label);
     try testing.expectEqualStrings("https://example.com/#a", navigation.url);
+    const started = (try roundTripEvent(.{ .webview_navigation = .{ .window_id = 7, .label = "page", .url = "", .can_go_back = false, .can_go_forward = false, .loading = true } })).webview_navigation;
+    try testing.expect(started.loading and started.@"error" == null);
     const popup = (try roundTripEvent(.{ .webview_new_window = .{ .window_id = 2, .label = "tab", .url = "https://example.com/b" } })).webview_new_window;
     try testing.expectEqual(@as(u64, 2), popup.window_id);
     try testing.expectEqualStrings("tab", popup.label);

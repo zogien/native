@@ -224,7 +224,12 @@ View commands are available through `window.zero.views.*` when `js_window_api` i
     <tr>
       <td><code>native-sdk.webview.reload</code></td>
       <td><code>window</code></td>
-      <td>Refresh the current page or retry a failed initial load</td>
+      <td>Refresh the current page or retry a failed load</td>
+    </tr>
+    <tr>
+      <td><code>native-sdk.webview.stop</code></td>
+      <td><code>window</code></td>
+      <td>Stop loading a child WebView</td>
     </tr>
     <tr>
       <td><code>native-sdk.webview.setZoom</code></td>
@@ -246,15 +251,33 @@ View commands are available through `window.zero.views.*` when `js_window_api` i
 
 WebView commands are available through `window.zero.webviews.*` when `js_window_api` is `true`. They use the same origin and `window` permission checks as window commands. WebView URLs are also checked against `security.navigation.allowed_origins`. Backend-specific gaps reject with `invalid_request` and an actionable unsupported-backend message.
 
-Call `webviews.goBack({ label })`, `webviews.goForward({ label })`, or
-`webviews.reload({ label })` for children. Each accepts an optional
-`windowId`, rejects `main`, and returns WebView info like `navigate`.
-An empty history in the requested direction is a successful no-op.
-`webviews.list()` keeps `url` as the last SDK target and adds `currentUrl`,
-`canGoBack`, and `canGoForward` for committed state.
+Call `webviews.goBack({ label })`, `webviews.goForward({ label })`,
+`webviews.reload({ label })`, or `webviews.stop({ label })` for children.
+Each accepts an optional `windowId`, rejects `main`, and returns WebView info
+like `navigate`. An empty history in the requested direction and stopping an
+idle view are successful no-ops. Stop keeps the old page if the new document
+has yet to commit, and the new page after the switch.
 
-Listen on `main` for `webview:navigate` with `windowId`, `label`, `url`,
-`canGoBack`, and `canGoForward` when any of the last three changes.
+Listen on `main` for `webview:navigate`. Each snapshot identifies `windowId`
+and `label` and reports changes to `url`, `canGoBack`, `canGoForward`,
+`loading`, `title`, or `error`. In `webviews.list()`, the committed URL is
+`currentUrl` and `url` remains the last SDK target. The other fields match.
+
+- `loading` stays true while resources are pending and ends on completion,
+  failure, stop, or process exit. The URL updates as soon as the page switches.
+- `title` follows page edits, is empty when absent, and fits 512 UTF-8 bytes.
+  Render this untrusted website text with `textContent`. Never use it as HTML.
+- `error` is `null` or `{ url, reason }` for a failed target. Reasons are
+  `network` (offline, refused or interrupted connection), `host-not-found`,
+  `timeout`, `certificate`, and `other`. The last committed URL and title
+  survive a failure, even if the engine displays an error page. The next
+  load clears the error. Reload retries the failed address.
+
+Stopping, replacing a request, downloads, HTTP 204, policy blocks, system
+handoffs, a site's own 404 or 500 page, and disconnections after commit do
+not count as failures. If a snapshot exceeds 8192 bytes the SDK logs the
+omission and empties `error.url`, then `url` if necessary.
+
 `webview:new-window` carries `windowId`, `label`, and `url` for a user
 request to open an allowed HTTP(S) page from a listed child. The host
 refuses the window. System handoffs emit no event. Children never receive

@@ -714,6 +714,7 @@ test "WebView navigation replaces the app list by exact child label without gran
 test "child WebView controls, visibility and committed state survive bridge refreshes" {
     const TestApp = struct {
         navigations: usize = 0,
+        expected_url: []const u8 = "https://example.org/b",
         popups: usize = 0,
 
         fn app(self: *@This()) App {
@@ -725,7 +726,7 @@ test "child WebView controls, visibility and committed state survive bridge refr
             switch (value) {
                 .webview_navigation => |nav| {
                     try std.testing.expect(nav.can_go_back);
-                    try std.testing.expectEqualStrings(if (self.navigations == 0) "https://example.org/b" else "", nav.url);
+                    try std.testing.expectEqualStrings(self.expected_url, nav.url);
                     self.navigations += 1;
                 },
                 .webview_new_window => |popup| {
@@ -768,7 +769,7 @@ test "child WebView controls, visibility and committed state survive bridge refr
     try std.testing.expectError(error.UnsupportedViewFocus, h.runtime.focusView(1, "reader"));
     _ = try h.runtime.updateView(1, "reader", .{ .layer = 3 });
     try std.testing.expect(!h.null_platform.webviews[0].visible);
-    inline for (.{ "goBack", "goForward", "reload" }, [_]platform.WebViewAction{ .go_back, .go_forward, .reload }) |name, action| {
+    inline for (.{ "goBack", "goForward", "reload", "stop" }, [_]platform.WebViewAction{ .go_back, .go_forward, .reload, .stop }) |name, action| {
         const command = "webview." ++ name;
         h.runtime.options.security.permissions = &.{security.permission_view};
         try state.call(h, command, reader, "permission_denied");
@@ -786,14 +787,35 @@ test "child WebView controls, visibility and committed state survive bridge refr
     try std.testing.expectEqualStrings("webview:navigate", h.null_platform.lastWindowEventName());
     try std.testing.expect(std.mem.indexOf(u8, h.null_platform.lastWindowEventDetail(), "\"canGoBack\":true") != null);
     try state.call(h, "webview.list", "{}", "\"url\":\"https://example.org/a\",\"currentUrl\":\"https://example.org/b\",\"canGoBack\":true,\"canGoForward\":false");
-    const long = "https://example.org/" ++ "x" ** platform.max_webview_url_bytes;
+    nav.loading = true;
+    try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    try state.call(h, "webview.list", "{}", "\"loading\":true,\"title\":\"\",\"error\":null");
+    nav.title = "x" ** 510 ++ "界";
+    for (0..2) |_| try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    try std.testing.expectEqualStrings("x" ** 510, h.runtime.webviews[0].title);
+    nav.loading = false;
+    nav.title = "A & B";
+    nav.@"error" = .{ .url = "https://bad.example/", .reason = .host_not_found };
+    try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    try state.call(h, "webview.list", "{}", "\"loading\":false,\"title\":\"A & B\",\"error\":{\"url\":\"https://bad.example/\",\"reason\":\"host-not-found\"}");
+    nav.@"error".?.reason = .network;
+    for (0..2) |_| try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    try std.testing.expectEqual(@as(usize, 5), state.navigations);
+    const long = "https://example.org/" ++ "x" ** platform.max_window_event_detail_bytes;
+    nav.@"error".?.url = long;
+    for (0..2) |_| try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    try std.testing.expectEqual(@as(usize, 6), state.navigations);
+    try std.testing.expect(std.mem.indexOf(u8, h.null_platform.lastWindowEventDetail(), "\"error\":{\"url\":\"\",\"reason\":\"network\"},\"url\":\"https://example.org/b\"") != null);
+    nav.@"error".?.url = "https://example.org/c";
+    state.expected_url = "";
     nav.url = long;
     try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
-    try std.testing.expectEqual(@as(usize, 2), state.navigations);
+    try std.testing.expectEqual(@as(usize, 7), state.navigations);
+    try std.testing.expect(std.mem.indexOf(u8, h.null_platform.lastWindowEventDetail(), "\"title\":\"A & B\",\"error\":{\"url\":\"\",\"reason\":\"network\"},\"url\":\"\"") != null);
     try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
     nav.url = long ++ "y";
     try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
-    try std.testing.expectEqual(@as(usize, 3), state.navigations);
+    try std.testing.expectEqual(@as(usize, 8), state.navigations);
     try std.testing.expect(std.mem.indexOf(u8, h.null_platform.lastWindowEventDetail(), "\"url\":\"\"") != null);
     for ([_][]const u8{ "https://example.org/c", long }) |url| {
         try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_new_window = .{ .window_id = 1, .label = "reader", .url = url } });
@@ -805,4 +827,22 @@ test "child WebView controls, visibility and committed state survive bridge refr
     try std.testing.expect(!h.null_platform.webviews[1].visible);
     h.runtime.options.platform.services.webview_action_fn = null;
     try std.testing.expectError(error.UnsupportedService, h.runtime.webViewAction(1, "reader", .reload));
+
+    // Together these fit in raw bytes, but escaping the failed URL makes
+    // the event too large. Keep the long committed address and exact title.
+    nav.label = "second";
+    nav.url = "https://example.org/" ++ "a" ** 4200;
+    nav.title = "😀" ** 128 ++ "!";
+    nav.@"error" = .{ .url = "\"" ** 2000, .reason = .certificate };
+    state.expected_url = nav.url;
+    try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    try std.testing.expectEqualStrings("", h.runtime.webviews[1].@"error".?.url);
+    nav.@"error".?.url = "https://example.org/failed";
+    try h.runtime.dispatchPlatformEvent(state.app(), .{ .webview_navigation = nav });
+    try h.runtime.closeView(1, "reader");
+    // The moved view must own all three strings even after its old slot is reused.
+    try state.call(h, "webview.create", "{\"label\":\"third\",\"url\":\"https://example.org/\",\"frame\":{\"width\":120,\"height\":100}}", ok);
+    try std.testing.expectEqualStrings(nav.url, h.runtime.webviews[0].current_url);
+    try std.testing.expectEqualStrings("😀" ** 128, h.runtime.webviews[0].title);
+    try std.testing.expectEqualStrings("https://example.org/failed", h.runtime.webviews[0].@"error".?.url);
 }

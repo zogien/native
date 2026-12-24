@@ -285,6 +285,7 @@ public:
     }
 
     CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+    void OnTitleChange(CefRefPtr<CefBrowser>, const CefString&) override;
     void OnAddressChange(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&) override;
     void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool, bool, bool) override;
     bool HasCommittedPage() const { return !reported_url_.empty(); }
@@ -326,12 +327,13 @@ private:
     NSMutableSet<NativeSdkCefPermission *> *prompts_ = [NSMutableSet set];
     std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> pending_downloads_;
     NativeSdkChromiumHost *host_;
-    void ReportNavigation(CefRefPtr<CefBrowser> browser, const std::string& url);
-    bool load_failed_ = false;
-    bool committed_ = false;
+    void ReportNavigation(CefRefPtr<CefBrowser> browser);
+    bool loading_ = false;
+    bool provisional_ = false;
     std::string reported_url_;
-    bool reported_back_ = false;
-    bool reported_forward_ = false;
+    std::string title_;
+    std::string failed_url_;
+    int load_error_ = 0;
     int browser_id_ = -1;
     uint64_t window_id_;
     std::string webview_key_;
@@ -798,6 +800,7 @@ static const char *NativeSdkCefBridgeScript() {
         "goBack:function(options){return invoke('native-sdk.webview.goBack',closePayload(options));},"
         "goForward:function(options){return invoke('native-sdk.webview.goForward',closePayload(options));},"
         "reload:function(options){return invoke('native-sdk.webview.reload',closePayload(options));},"
+        "stop:function(options){return invoke('native-sdk.webview.stop',closePayload(options));},"
         "setZoom:function(options){return invoke('native-sdk.webview.setZoom',zoomPayload(options));},"
         "setLayer:function(options){return invoke('native-sdk.webview.setLayer',layerPayload(options));},"
         "close:function(options){return invoke('native-sdk.webview.close',closePayload(options));}"
@@ -2982,51 +2985,65 @@ private:
     IMPLEMENT_REFCOUNTING(NativeSdkCefHistory);
 };
 
-void NativeSdkCefClient::ReportNavigation(CefRefPtr<CefBrowser> browser, const std::string& url) {
-    if (webview_key_.empty() || !committed_ || load_failed_ || url.empty() || host_.didShutdown) return;
+void NativeSdkCefClient::ReportNavigation(CefRefPtr<CefBrowser> browser) {
+    if (webview_key_.empty() || host_.didShutdown) return;
     NSString *key = [NSString stringWithUTF8String:webview_key_.c_str()];
     if (![host_ webViewGeneration:webview_generation_ matchesKey:key] || [host_.closingWebViewKeys containsObject:key]) return;
     const auto history = NativeSdkCefHistory::Read(browser);
-    const bool back = history->back, forward = history->forward;
-    if (reported_url_ == url && reported_back_ == back && reported_forward_ == forward) return;
-    reported_url_ = url;
-    reported_back_ = back;
-    reported_forward_ = forward;
     std::string label = WebViewLabel();
     [host_ emitEvent:(native_sdk_appkit_event_t){
         .kind = NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NAVIGATION,
         .window_id = window_id_, .view_label = label.c_str(), .view_label_len = label.size(),
-        .webview_url = url.c_str(), .webview_url_len = url.size(),
-        .can_go_back = back, .can_go_forward = forward,
+        .webview_url = reported_url_.c_str(), .webview_url_len = reported_url_.size(),
+        .can_go_back = history->back, .can_go_forward = history->forward,
+        .webview_loading = loading_,
+        .webview_title = title_.c_str(), .webview_title_len = title_.size(),
+        .webview_error_reason = load_error_,
+        .webview_error_url = failed_url_.c_str(), .webview_error_url_len = failed_url_.size(),
     }];
 }
 
-// Same-document changes skip OnLoadStart. Read the history flags again
-// when loading settles in case Chromium changed only the forward list.
+void NativeSdkCefClient::OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString&) {
+    if (webview_key_.empty() || provisional_ || load_error_ || !HasCommittedPage()) return;
+    // OnTitleChange substitutes a formatted URL when the page has no title.
+    auto entry = browser->GetHost()->GetVisibleNavigationEntry();
+    if (!entry || entry->GetURL().ToString() != reported_url_) return;
+    title_ = entry->GetTitle().ToString();
+    ReportNavigation(browser);
+}
+
+// Same-document changes skip OnLoadStart. Wait one UI turn for history
+// flags, without waiting for the document's resources.
 void NativeSdkCefClient::OnAddressChange(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, const CefString& url) {
-    if (!frame->IsMain() || webview_key_.empty()) return;
-    // Report on the next UI turn, outside Chromium's navigation callbacks,
-    // but without waiting for the page's resources. A later change reports itself.
+    if (!frame->IsMain() || webview_key_.empty() || load_error_ || provisional_ || !HasCommittedPage()) return;
     CefRefPtr<NativeSdkCefClient> client(this);
     const auto address = url.ToString();
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!browser->IsValid()) return;
+        if (!browser->IsValid() || client->load_error_ || client->provisional_) return;
         auto main = browser->GetMainFrame();
-        if (main && main->GetURL().ToString() == address) client->ReportNavigation(browser, address);
+        if (!main || main->GetURL().ToString() != address) return;
+        client->reported_url_ = address;
+        auto entry = browser->GetHost()->GetVisibleNavigationEntry();
+        if (entry && entry->GetURL().ToString() == address) client->title_ = entry->GetTitle().ToString();
+        client->ReportNavigation(browser);
     });
 }
 
 void NativeSdkCefClient::OnLoadingStateChange(CefRefPtr<CefBrowser> browser, bool loading, bool, bool) {
-    if (!loading && !webview_key_.empty()) {
-        auto frame = browser->GetMainFrame();
-        if (frame) ReportNavigation(browser, frame->GetURL().ToString());
-    }
+    if (webview_key_.empty() || loading) return;
+    provisional_ = false;
+    loading_ = false;
+    ReportNavigation(browser);
 }
 
 void NativeSdkCefClient::OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType) {
     if (!frame->IsMain()) return;
-    load_failed_ = false;
-    committed_ = true;
+    if (!webview_key_.empty() && !load_error_) {
+        provisional_ = false;
+        reported_url_ = frame->GetURL().ToString();
+        title_.clear();
+        ReportNavigation(browser);
+    }
     CancelPermissions();
     // Chromium persists ACCEPT and DENY in the shared profile and skips
     // OnShowPermissionPrompt on a subsequent visit. Re-evaluate the current
@@ -3130,6 +3147,10 @@ void NativeSdkCefClient::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
 }
 
 void NativeSdkCefClient::OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser, TerminationStatus status, int error_code, const CefString&) {
+    if (loading_) {
+        loading_ = provisional_ = false;
+        ReportNavigation(browser);
+    }
     // Downloads belong to the browser process and survive a renderer restart.
     CancelPermissions();
     native_sdk_process_gone_reason_t reason;
@@ -3175,10 +3196,36 @@ void NativeSdkCefClient::OnGotFocus(CefRefPtr<CefBrowser> browser) {
     [host_ emitViewFocusedForWindowId:window_id_ label:labelString ?: @""];
 }
 
+static int NativeSdkCefLoadError(cef_errorcode_t error) {
+    if (error <= ERR_CERT_COMMON_NAME_INVALID && error > ERR_CERT_END) return NATIVE_SDK_WEBVIEW_ERROR_CERTIFICATE;
+    switch (error) {
+        case ERR_NAME_NOT_RESOLVED:
+        case ERR_NAME_RESOLUTION_FAILED: return NATIVE_SDK_WEBVIEW_ERROR_HOST_NOT_FOUND;
+        case ERR_TIMED_OUT:
+        case ERR_DNS_TIMED_OUT:
+        case ERR_CONNECTION_TIMED_OUT: return NATIVE_SDK_WEBVIEW_ERROR_TIMEOUT;
+        case ERR_INTERNET_DISCONNECTED:
+        case ERR_NETWORK_CHANGED:
+        case ERR_CONNECTION_RESET:
+        case ERR_CONNECTION_CLOSED:
+        case ERR_CONNECTION_REFUSED:
+        case ERR_CONNECTION_ABORTED:
+        case ERR_CONNECTION_FAILED:
+        case ERR_EMPTY_RESPONSE:
+        case ERR_ADDRESS_UNREACHABLE: return NATIVE_SDK_WEBVIEW_ERROR_NETWORK;
+        default: return NATIVE_SDK_WEBVIEW_ERROR_OTHER;
+    }
+}
+
 void NativeSdkCefClient::OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode errorCode, const CefString& errorText, const CefString& failedUrl) {
-    (void)browser;
     (void)errorText;
-    if (frame && frame->IsMain() && errorCode != ERR_ABORTED) load_failed_ = true;
+    // Downloads, HTTP 204, policy denials, stop and replacement all abort.
+    if (frame && frame->IsMain() && provisional_ && errorCode != ERR_ABORTED) {
+        loading_ = provisional_ = false;
+        load_error_ = NativeSdkCefLoadError(errorCode);
+        failed_url_ = failedUrl.ToString();
+        ReportNavigation(browser);
+    }
     if (!frame || !frame->IsMain() || errorCode != ERR_FILE_NOT_FOUND) return;
     NSString *fallback = [host_ fallbackURLForWindowId:window_id_];
     if (fallback.length == 0) return;
@@ -3189,15 +3236,22 @@ void NativeSdkCefClient::OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<Ce
 }
 
 bool NativeSdkCefClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, bool user_gesture, bool is_redirect) {
-    (void)browser;
     (void)user_gesture;
-    (void)is_redirect;
     if (frame && !frame->IsMain()) return false;
     window_drag_regions_cache_.clear();
     std::string url = request ? request->GetURL().ToString() : std::string();
     NSString *urlString = [[NSString alloc] initWithBytes:url.data() length:url.size() encoding:NSUTF8StringEncoding] ?: @"";
     NSURL *nsURL = [NSURL URLWithString:urlString];
-    if ([host_ allowsNavigationURL:nsURL windowId:window_id_ policy:native_sdk_webview_policy(host_.webViewPolicies, WebViewLabel().c_str())]) return false;
+    if ([host_ allowsNavigationURL:nsURL windowId:window_id_ policy:native_sdk_webview_policy(host_.webViewPolicies, WebViewLabel().c_str())]) {
+        // Includes Chromium retrying a failed page when connectivity returns.
+        if (!webview_key_.empty() && !is_redirect) {
+            loading_ = provisional_ = true;
+            load_error_ = 0;
+            failed_url_.clear();
+            ReportNavigation(browser);
+        }
+        return false;
+    }
     if ([host_ openExternalURLIfAllowed:nsURL]) return true;
     return true;
 }
@@ -3869,6 +3923,9 @@ int native_sdk_appkit_webview_action(native_sdk_appkit_host_t *host, uint64_t wi
             }
             break;
         }
+        case NATIVE_SDK_STOP:
+            if (browser->IsLoading()) browser->StopLoad();
+            break;
         case NATIVE_SDK_RELOAD: {
             auto client = object.webviewCefClients->find(key.UTF8String);
             if (client != object.webviewCefClients->end() && client->second->HasCommittedPage()) browser->Reload();
