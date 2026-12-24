@@ -237,7 +237,11 @@ jobs:
         with:
           version: 0.16.0
       - name: Install WebKitGTK dependencies
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev xvfb dbus-x11
+      - name: Exercise sandboxed WebKitGTK child navigation
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          GDK_BACKEND=x11 xvfb-run -a dbus-run-session -- zig build test-linux-webview-navigation
       - name: Test message dialog button roles and GTK text layout
         run: zig build test-message-dialog-layout
       - name: Test which URLs the GTK host hands to the system as external links
@@ -305,6 +309,8 @@ jobs:
       # Protocol input: target=_blank links, window.open, and Ctrl, Shift
       # and middle clicks open no WebView2 popup; an allowed external URL goes
       # to the (replaced) system browser once, everything else nowhere.
+      # Also runs test-windows-webview-navigation, including the real
+      # WebView2 load results logged for interruptions and failed loads.
       - run: zig build test-windows-webview-new-windows
       # External links in the same host, clicked through DevTools Protocol
       # input: "*" opens http(s) URLs only, other schemes open when

@@ -12,7 +12,12 @@ template <> struct WebView2HandlerIid<ICoreWebView2CallDevToolsProtocolMethodCom
 };
 
 Host *fixture;
-std::string origin;
+std::string origin, retry_origin;
+SOCKET retry_listener;
+std::thread recovery;
+bool loading, saw_start, downloaded, blocked, stopped;
+int error_reason, navigation_events, completions;
+std::string title, failed_url;
 bool retry;
 HANDLE drop_request;
 std::atomic<bool> online{false}, attempted{false};
@@ -48,11 +53,13 @@ void require(bool ok, const char *message) {
 
 void serve(SOCKET listener) {
     const std::string body = R"HTML(<!doctype html>
+<title>Page</title>
 <style>a,button{position:absolute;left:0;width:200px;height:40px}</style>
 <a href="/b" style="top:0">next</a>
 <a href="/link" target="_blank" style="top:40px">popup</a>
 <button onclick="window.open('/button')" style="top:80px">open</button>
 <input id="text" style="position:absolute;top:130px">
+<a href="/download" style="top:160px">download</a>
 <script>
 function send(s){chrome.webview.postMessage(s)}
 if(!window.zero) send('child bridge missing')
@@ -68,6 +75,11 @@ if(location.pathname==='/a') setTimeout(()=>{window.open('/auto');send('timer')}
     // A site's own error page whose image never arrives. Its address and
     // history count as soon as the view switches to it.
     const std::string unfinished = page("404 Not Found", body + "<img src='/hang'>");
+    const std::string empty = page("200 OK", "<!doctype html><p>Untitled</p>");
+    const std::string no_content = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+    const std::string attachment = "HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=test.txt\r\n"
+        "Content-Type: application/octet-stream\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
+    const std::string missing = page("404 Not Found", "<title>Missing</title>Site error");
     std::vector<SOCKET> hanging;
     for (;;) {
         SOCKET client = accept(listener, nullptr, nullptr);
@@ -79,7 +91,7 @@ if(location.pathname==='/a') setTimeout(()=>{window.open('/auto');send('timer')}
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof(timeout));
         char request[4096];
         int received = 0;
-        while (received < 7) {
+        while (received < static_cast<int>(sizeof(request)) && !memchr(request, 10, received)) {
             int count = recv(client, request + received, sizeof(request) - received, 0);
             if (count <= 0) break;
             received += count;
@@ -90,7 +102,12 @@ if(location.pathname==='/a') setTimeout(()=>{window.open('/auto');send('timer')}
                 hanging.push_back(client);
                 continue;
             }
-            const auto &reply = received >= 7 && memcmp(request, "GET /b ", 7) == 0 ? unfinished : response;
+            const std::string line(request, received);
+            const auto &reply = line.find("GET /b ") == 0 ? unfinished :
+                line.find("GET /download ") == 0 ? attachment :
+                line.find("GET /204 ") == 0 ? no_content :
+                line.find("GET /empty ") == 0 ? empty :
+                line.find("GET /missing ") == 0 ? missing : response;
             if (online) send(client, reply.data(), static_cast<int>(reply.size()), 0);
             else if (received >= 7 && memcmp(request, "GET /a ", 7) == 0) {
                 // Hold the first request until its failure observer is installed.
@@ -138,6 +155,7 @@ void bridge(void *, uint64_t window_id, const char *label, size_t label_len, con
     } else if (from_main && message == "webview:navigate") ++main_navigations;
     else if (from_main && message == "webview:new-window") ++main_popups;
     else if (from_main && message == "main") main_clicked = true;
+    else if (window_id == 1 && view == "browser" && sender == retry_origin && message == "reload:/retry") return;
     else if (from_child && message == "reload:/a") {
         // WebView2 can classify Navigate to the same failed URL as a reload.
         require(retry && step == 1 && first_failed && online && !retry_reload_seen, "unexpected /a retry report");
@@ -251,9 +269,53 @@ void observeFailure(ChildWebView &child) {
     require(SetEvent(drop_request), "release the offline request");
 }
 
+// Log the engine result even for downloads, stop and policy cancellations
+// that deliberately do not become SDK errors.
+void observeCompletions(ChildWebView &child) {
+    EventRegistrationToken token{};
+    require(SUCCEEDED(child.webview->add_NavigationCompleted(
+        Callback<ICoreWebView2NavigationCompletedEventHandler>(
+            [](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
+                COREWEBVIEW2_WEB_ERROR_STATUS status{};
+                BOOL success = FALSE;
+                UINT64 id = 0;
+                args->get_NavigationId(&id);
+                args->get_IsSuccess(&success);
+                args->get_WebErrorStatus(&status);
+                int http = 0;
+                ComPtr<ICoreWebView2NavigationCompletedEventArgs2> details;
+                if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2,
+                        reinterpret_cast<void **>(details.GetAddressOf()))))
+                    details->get_HttpStatusCode(&http);
+                fprintf(stderr, "WebView2 step %d id=%llu success=%d WebErrorStatus=%d HTTP=%d\n",
+                    step.load(), static_cast<unsigned long long>(id), success, status, http);
+                ++completions;
+                return S_OK;
+            }).Get(), &token)), "observe engine results");
+    require(SUCCEEDED(child.webview->add_NavigationStarting(
+        Callback<ICoreWebView2NavigationStartingEventHandler>(
+            [](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *args) -> HRESULT {
+                BOOL cancelled = FALSE;
+                args->get_Cancel(&cancelled);
+                LPWSTR uri = nullptr;
+                if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+                    const std::string target = narrow(uri);
+                    fprintf(stderr, "WebView2 step %d target=%s cancelled=%d\n", step.load(), target.c_str(), cancelled);
+                    if (cancelled && target == "https://blocked.invalid/") blocked = true;
+                    CoTaskMemFree(uri);
+                }
+                return S_OK;
+            }).Get(), &token)), "observe blocked link");
+}
+
 VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
     if (!main_ready) return;
     auto &child = fixture->webviews.at(webViewKey(1, "browser"));
+    static bool observing_results = false;
+    if (child.webview && !observing_results) {
+        observeCompletions(child);
+        observing_results = true;
+    }
     switch (step.load()) {
         case 0: {
             child_ready = child.webview != nullptr;
@@ -267,19 +329,22 @@ VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
             }
             if (!first_failed || child.pending_navigation) return;
             if (!history(child, "failed A")) return;
-            require(!navigations && !child.committed, "failed first page emitted nothing");
+            if (!error_reason) return;
+            require(!navigations && !child.committed && current.empty() && title.empty() && !loading &&
+                    failed_url == origin + "/a", "first failure has no committed page");
             online = true;
             action(NATIVE_SDK_RELOAD);
             break;
         }
         case 1: {
-            if (!navigations || !timer_ran || child.pending_navigation) return;
+            if (!navigations || !timer_ran || child.pending_navigation || loading || title != "Page") return;
+            require(saw_start && !error_reason, "normal load completed and cleared errors");
             if (retry && !main_navigations) return;
             const auto page = history(child, retry ? "retry A" : "direct A");
             if (!page) return;
             require(!popups, "script popup ignored");
             if (retry) {
-                require(first_failed && child.committed && main_navigations == 1, "one successful recovery");
+                require(first_failed && child.committed && main_navigations > 0, "one successful recovery");
                 retry_back.available = page->back;
                 expectPage("/a", retry_back.available, false, 1);
                 fprintf(stderr, "retry A reload report=%d\n", retry_reload_seen);
@@ -312,9 +377,18 @@ VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
                 native_sdk_windows_stop(fixture);
                 break;
             }
-            if (navigations < 2) return;
-            if (!history(child, "direct A to B")) return;
-            expectPage("/b", true, false, 2);
+            if (navigations < 2 || title != "Page") return;
+            if (!stopped) {
+                require(loading && !error_reason, "site 404 committed with a hanging image");
+                if (!history(child, "direct A to B")) return;
+                expectPage("/b", true, false, 2);
+                action(NATIVE_SDK_STOP);
+                stopped = true;
+                return;
+            }
+            if (loading) return;
+            require(!error_reason && current == origin + "/b" && title == "Page", "stop kept the new document");
+            action(NATIVE_SDK_STOP); // idle
             action(NATIVE_SDK_RELOAD);
             break;
         case 3:
@@ -367,10 +441,58 @@ VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
             child.webview->ExecuteScript(L"send(document.querySelector('input').value==='kept'?'restored':'lost')", nullptr);
             break;
         case 12:
-            if (!restored || main_navigations < 6 || main_popups < 2) return;
-            require(main_navigations == 6 && main_popups == 2, "main receives both events exactly once");
+            if (!restored || main_navigations < navigation_events || main_popups < 2) return;
+            require(main_navigations == navigation_events && main_popups == 2, "main receives both events exactly once");
             expectPage("/b", true, true, 6);
             require(popups == 2 && b_reloads == 1, "two popups, one /b reload");
+            action(NATIVE_SDK_STOP);
+            break;
+        case 13:
+            if (loading) return;
+            child.webview->ExecuteScript(L"document.title='Edited'", nullptr);
+            break;
+        case 14:
+            if (title != "Edited") return;
+            click(child, 180);
+            break;
+        case 15:
+            if (!downloaded || loading) return;
+            require(!error_reason && title == "Edited", "download kept page");
+            completions = 0;
+            child.webview->ExecuteScript(L"location.href='/204'", nullptr);
+            break;
+        case 16:
+            if (!completions || loading) return;
+            require(!error_reason && title == "Edited", "204 kept page");
+            blocked = false;
+            child.webview->ExecuteScript(L"location.href='https://blocked.invalid/'", nullptr);
+            break;
+        case 17:
+            if (!blocked || loading) return;
+            require(!error_reason && title == "Edited" && current == origin + "/b", "policy kept page");
+            child.webview->ExecuteScript(L"location.href='/empty'", nullptr);
+            break;
+        case 18:
+            if (current != origin + "/empty" || loading) return;
+            require(title.empty() && !error_reason, "untitled page");
+            child.webview->ExecuteScript(L"location.href='/missing'", nullptr);
+            break;
+        case 19:
+            if (current != origin + "/missing" || title != "Missing" || loading) return;
+            require(!error_reason, "completed site 404");
+            require(SUCCEEDED(child.webview->Navigate(widen(retry_origin + "/retry").c_str())), "connect to closed port");
+            break;
+        case 20:
+            if (!error_reason) return;
+            require(error_reason == NATIVE_SDK_WEBVIEW_ERROR_NETWORK && failed_url == retry_origin + "/retry" &&
+                    !loading && current == origin + "/missing" && title == "Missing", "network error kept last page");
+            require(listen(retry_listener, 8) == 0, "start retry server");
+            recovery = std::thread(serve, retry_listener);
+            action(NATIVE_SDK_RELOAD);
+            break;
+        case 21:
+            if (current != retry_origin + "/retry" || title != "Page" || loading) return;
+            require(!error_reason && failed_url.empty(), "successful retry");
             KillTimer(nullptr, timer);
             native_sdk_windows_stop(fixture);
             break;
@@ -390,6 +512,8 @@ void event(void *, const WindowsEvent *e) {
         const auto &main = fixture->webviews.at(webViewKey(1, "main"));
         require(webViewAllowsNavigation(fixture, main, "data:text/html,main"), "main policy allows inline HTML");
         require(SetTimer(nullptr, 0, 50, advance) != 0, "driver");
+    } else if (e->kind == kWebViewDownload) {
+        if (std::string(e->download_url, e->download_url_len) == origin + "/download") downloaded = true;
     } else if (e->kind == kWebViewProcessGone) {
         fprintf(stderr, "WebView %.*s exited: reason=%d code=%lld\n", static_cast<int>(e->view_label_len),
             e->view_label, e->process_gone_reason, static_cast<long long>(e->process_code));
@@ -398,7 +522,17 @@ void event(void *, const WindowsEvent *e) {
         require(e->window_id == 1 && std::string(e->view_label, e->view_label_len) == "browser", "child identity");
         std::string url(e->webview_url, e->webview_url_len);
         if (e->kind == kWebViewNavigation) {
-            ++navigations;
+            ++navigation_events;
+            loading = e->webview_loading;
+            if (loading && url.empty()) saw_start = true;
+            title.assign(e->webview_title, e->webview_title_len);
+            failed_url.assign(e->webview_error_url, e->webview_error_url_len);
+            error_reason = e->webview_error_reason;
+            fprintf(stderr, "load step=%d url=%s loading=%d title=[%s] error=%d %s\n",
+                step.load(), url.c_str(), loading, title.c_str(), error_reason, failed_url.c_str());
+            if (url == origin + "/empty") require(title.empty(), "never pair new URL with old or synthesized title");
+            if (error_reason) require((retry && step == 0) || (!retry && step == 20), "unexpected load error");
+            if (url != current || back != e->can_go_back || forward != e->can_go_forward) ++navigations;
             current = url;
             back = e->can_go_back;
             forward = e->can_go_forward;
@@ -429,6 +563,11 @@ int main(int argc, char **argv) {
     require(bind(listener, reinterpret_cast<sockaddr *>(&addr), length) == 0 && listen(listener, 8) == 0 &&
         getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &length) == 0, "loopback");
     origin = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+    retry_listener = socket(AF_INET, SOCK_STREAM, 0);
+    addr.sin_port = 0;
+    require(bind(retry_listener, reinterpret_cast<sockaddr *>(&addr), length) == 0 &&
+        getsockname(retry_listener, reinterpret_cast<sockaddr *>(&addr), &length) == 0, "reserve closed port");
+    retry_origin = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
     drop_request = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     require(done && drop_request, "startup events");
@@ -441,15 +580,18 @@ int main(int argc, char **argv) {
     // grants nothing to the main page that installs the event listeners.
     const char main_origin[] = "zero://inline";
     native_sdk_windows_set_security_policy(fixture, main_origin, sizeof(main_origin) - 1, nullptr, 0, 0);
-    const char *origins[] = {origin.c_str()};
-    const native_sdk_webview_policy_t policy = {"browser", origins, 1, {}};
+    fixture->webview_downloads = kWebViewDownloadsDeny;
+    const char *origins[] = {origin.c_str(), retry_origin.c_str()};
+    const native_sdk_webview_policy_t policy = {"browser", origins, 2, {}};
     native_sdk_windows_set_webview_security(fixture, &policy, 1);
     native_sdk_windows_set_bridge_callback(fixture, bridge, nullptr);
     native_sdk_windows_run(fixture, event, nullptr);
-    require(step == (retry ? 3 : 13), "all steps completed");
+    require(step == (retry ? 3 : 22), "all steps completed");
     native_sdk_windows_destroy(fixture);
     closesocket(listener);
     server.join();
+    closesocket(retry_listener);
+    if (recovery.joinable()) recovery.join();
     CloseHandle(drop_request);
     WSACleanup();
     SetEvent(done);

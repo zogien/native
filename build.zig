@@ -413,6 +413,15 @@ pub fn build(b: *std.Build) void {
             engine_version_step.dependOn(&engine_version_run.step);
         }
 
+        const navigation_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+        navigation_mod.addCSourceFile(.{ .file = b.path("src/platform/linux/webview_navigation_test.c") });
+        for ([_][]const u8{ "gtk4", "webkitgtk-6.0", "libsoup-3.0", "dl", "m" }) |lib| navigation_mod.linkSystemLibrary(lib, .{});
+        const navigation_test = b.addExecutable(.{ .name = "linux-webview-navigation-test", .root_module = navigation_mod });
+        const navigation_run = b.addRunArtifact(navigation_test);
+        navigation_run.expectExitCode(0);
+        navigation_run.has_side_effects = true;
+        b.step("test-linux-webview-navigation", "Exercise child navigation against WebKitGTK (needs a display and a session bus)").dependOn(&navigation_run.step);
+
         // App assets with Range requests against the same production host
         // and a real WebKitGTK view (see
         // src/platform/linux/webview_asset_range_test.c): 206 slices, 416
@@ -963,7 +972,7 @@ pub fn build(b: *std.Build) void {
         const retry_run = windowsHostHarnessRun(b, navigation_test, loop_target);
         retry_run.addArg("--retry");
         retry_run.setName("WebView2 failed initial navigation and retry");
-        const navigation_step = b.step("test-windows-webview-navigation", "Exercise WebView2 child history, retry, popup events and visibility");
+        const navigation_step = b.step("test-windows-webview-navigation", "Exercise WebView2 child load state, stop, history, retry, popup events and visibility");
         navigation_step.dependOn(&navigation_run.step);
         navigation_step.dependOn(&retry_run.step);
 

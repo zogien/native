@@ -46,7 +46,9 @@ test("all stable event tags map independently of native union order", () => {
 test("child WebView events round trip stable tags, history flags and URLs", () => {
   for (const [name, tag] of [["webview_navigation", 33], ["webview_new_window", 34]] as const) {
     const slots: [string, Uint8Array][] = [["window_id", scalar(2n)], ["label", enc.encode("browser")], ["url", enc.encode("https://example.org/page")]];
-    if (tag === 33) slots.push(["can_go_back", Uint8Array.of(1)], ["can_go_forward", Uint8Array.of(0)]);
+    if (tag === 33) slots.push(["can_go_back", Uint8Array.of(1)], ["can_go_forward", Uint8Array.of(0)],
+      ["loading", Uint8Array.of(0)], ["title", enc.encode("Example")], ["error", Uint8Array.of(1)],
+      ["error.url", enc.encode("https://example.org/failure")], ["error.reason", Uint8Array.of(2)]);
     const encoded = run(request(2, false, new Uint8Array(), slots, name));
     assert.equal(encoded.status, 0);
     assert.equal(encoded.body[0], tag);

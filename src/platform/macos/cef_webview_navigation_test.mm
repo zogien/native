@@ -53,9 +53,13 @@ static void observe(void *, const native_sdk_appkit_event_t *event) {
     }
     if (event->kind != NATIVE_SDK_APPKIT_EVENT_WEBVIEW_NAVIGATION) return;
     require(event->window_id == 1 && std::string(event->view_label, event->view_label_len) == "page", "child identity");
-    require(step < std::size(expected), "extra event");
-    const auto &entry = expected[step];
     const std::string url(event->webview_url, event->webview_url_len);
+    require(!event->webview_error_reason && event->webview_loading, "404 page with outstanding image");
+    if (url.empty()) return;
+    if (step && url == page + expected[step - 1].fragment &&
+        event->can_go_back == expected[step - 1].back && event->can_go_forward == expected[step - 1].forward) return;
+    require(step < std::size(expected), "extra history change");
+    const auto &entry = expected[step];
     fprintf(stderr, "CEF history step %zu: %s back=%d forward=%d\n", step, url.c_str(), event->can_go_back, event->can_go_forward);
     require(url == page + entry.fragment && event->can_go_back == entry.back && event->can_go_forward == entry.forward,
         "one history entry per action with matching flags");
