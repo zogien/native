@@ -51,10 +51,9 @@ static bool webViewTitleValue(std::wstring_view json, std::wstring &title) {
     return json.find(L"\"exceptionDetails\"") == json.npos && webViewProtocolString(json, L"\"value\"", title);
 }
 
-// Network.loadingFailed has a request id but no frame or URL. A failed
-// main document's Page.frameNavigated carries that id as loaderId and
-// identifies the target as unreachableUrl. Either message may arrive first.
-// Keep only these ids during one provisional navigation.
+// Network.loadingFailed has a request id but no frame or URL. The error
+// document in Page.getFrameTree supplies the same id as loaderId and the
+// failed target as unreachableUrl. Keep only ids for this navigation.
 struct WebViewRefusal {
     std::wstring refused_request;
     std::wstring error_loader;
@@ -68,7 +67,9 @@ struct WebViewRefusal {
             refused_request = request;
     }
 
-    void frameNavigated(std::wstring_view json, std::wstring_view pending_url) {
+    void readFrameTree(std::wstring_view json, std::wstring_view pending_url) {
+        // Only the root frame can identify a failed top-level navigation.
+        json = json.substr(0, json.find(L"\"childFrames\""));
         if (confirmed() || json.find(L"\"parentId\"") != json.npos) return;
         std::wstring url, loader;
         if (webViewProtocolString(json, L"\"unreachableUrl\"", url) &&

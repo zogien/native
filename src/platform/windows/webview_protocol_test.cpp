@@ -24,20 +24,22 @@ struct BaseWebView {
 
 static void testRefusal() {
     constexpr auto target = L"http://127.0.0.1:1234/page#section";
-    constexpr auto frame = LR"({"frame":{"loaderId":"abc","unreachableUrl":"http://127.0.0.1:1234/page"}})";
+    constexpr auto frame = LR"({"frameTree":{"frame":{"loaderId":"abc","unreachableUrl":"http://127.0.0.1:1234/page"}}})";
     constexpr auto refused = LR"({"requestId":"abc","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})";
     WebViewRefusal evidence;
     check(!evidence.confirmed(), "unknown status alone is not a refusal");
     evidence.loadingFailed(refused);
-    evidence.frameNavigated(frame, L"http://127.0.0.1:1234/elsewhere");
+    evidence.readFrameTree(frame, L"http://127.0.0.1:1234/elsewhere");
     check(!evidence.confirmed(), "unrelated target");
-    evidence.frameNavigated(LR"({"frame":{"parentId":"top","loaderId":"abc","unreachableUrl":"http://127.0.0.1:1234/page"}})", target);
+    evidence.readFrameTree(LR"({"frame":{"parentId":"top","loaderId":"abc","unreachableUrl":"http://127.0.0.1:1234/page"}})", target);
     check(!evidence.confirmed(), "subframe");
-    evidence.frameNavigated(frame, target);
+    evidence.readFrameTree(LR"({"frameTree":{"frame":{"loaderId":"abc"},"childFrames":[{"frame":{"unreachableUrl":"http://127.0.0.1:1234/page"}}]}})", target);
+    check(!evidence.confirmed(), "ignore a child frame's failed URL");
+    evidence.readFrameTree(frame, target);
     check(evidence.confirmed(), "refusal matches main document without fragment");
 
     evidence = {};
-    evidence.frameNavigated(frame, target);
+    evidence.readFrameTree(frame, target);
     check(!evidence.confirmed(), "no refusal carried into retry");
     evidence.loadingFailed(LR"({"requestId":"abc","type":"Image","errorText":"net::ERR_CONNECTION_REFUSED"})");
     check(!evidence.confirmed(), "failed subresource");
@@ -46,7 +48,7 @@ static void testRefusal() {
     evidence.loadingFailed(LR"({"requestId":"def","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})");
     check(!evidence.confirmed(), "different request");
     evidence.loadingFailed(refused);
-    check(evidence.confirmed(), "frame before network event");
+    check(evidence.confirmed(), "frame tree before network event");
 }
 
 int main() {
