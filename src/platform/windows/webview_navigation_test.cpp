@@ -1,7 +1,7 @@
 /* Run a fresh A -> B history and a failed first load (--retry) in separate
  * WebViews. Drive links with CDP mouse input so IsUserInitiated distinguishes
- * the timer. A third run (--loads) covers load state and recovery without
- * depending on either popup/history scenario. */
+ * the timer. Each --loads <scenario> run has a separate process so no
+ * failure can mask another load result. */
 #define NOMINMAX
 #include <winsock2.h>
 #include <optional>
@@ -18,6 +18,7 @@ int error_reason, navigation_events, completions;
 std::string title, failed_url;
 bool retry, loads;
 const char *scenario;
+std::string_view load_case;
 HANDLE drop_request, observers_ready;
 std::string popup_target;
 int popup_gesture = -1;
@@ -73,7 +74,13 @@ if(location.pathname==='/a') setTimeout(()=>{window.open('/auto');send('timer')}
             std::to_string(html.size()) + "\r\n\r\n" + html;
     };
     const std::string response = page("200 OK", body);
-    const std::string ready = page("200 OK", "<title>Ready</title><a style='display:block;height:80px' href='/b'>Next</a>");
+    const std::string ready = page("200 OK", R"HTML(<!doctype html>
+<title>Ready</title>
+<style>a{position:absolute;left:0;width:200px;height:40px}</style>
+<a href="/b" style="top:0">Next</a>
+<a href="/download" style="top:40px">Download</a>
+<a href="/204" style="top:80px">No content</a>
+<a href="https://blocked.invalid/" style="top:120px">Blocked</a>)HTML");
     // A site's own error page whose image never arrives. Its address and
     // history count as soon as the view switches to it.
     const std::string unfinished = page("404 Not Found", body + "<img src='/hang'>");
@@ -106,9 +113,9 @@ if(location.pathname==='/a') setTimeout(()=>{window.open('/auto');send('timer')}
                 continue;
             }
             const std::string line(request, received);
-            // Install the raw popup observer before the /a timer can run.
-            if (line.find("GET /a ") == 0)
-                require(WaitForSingleObject(observers_ready, 30000) == WAIT_OBJECT_0, "install popup observer");
+            // Install observers before the first response or the /a timer.
+            if (line.find("GET /a ") == 0 || line.find("GET /loads ") == 0)
+                require(WaitForSingleObject(observers_ready, 30000) == WAIT_OBJECT_0, "install navigation observers");
             const auto &reply = line.find("GET /loads ") == 0 ? ready :
                 line.find("GET /b ") == 0 ? unfinished :
                 line.find("GET /download ") == 0 ? attachment :
@@ -283,19 +290,19 @@ void observeCompletions(ChildWebView &child) {
     require(SUCCEEDED(child.webview->add_NavigationCompleted(
         Callback<ICoreWebView2NavigationCompletedEventHandler>(
             [](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
-                COREWEBVIEW2_WEB_ERROR_STATUS status{};
-                BOOL success = FALSE;
                 UINT64 id = 0;
-                args->get_NavigationId(&id);
-                args->get_IsSuccess(&success);
-                args->get_WebErrorStatus(&status);
-                int http = 0;
-                ComPtr<ICoreWebView2NavigationCompletedEventArgs2> details;
-                if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2,
-                        reinterpret_cast<void **>(details.GetAddressOf()))))
-                    details->get_HttpStatusCode(&http);
-                fprintf(stderr, "WebView2 %s step %d id=%llu success=%d WebErrorStatus=%d HTTP=%d\n",
-                    scenario, step.load(), static_cast<unsigned long long>(id), success, status, http);
+                require(SUCCEEDED(args->get_NavigationId(&id)), "read completion ID");
+                const WebViewCompletion result(args);
+                const auto &refusal = fixture->webviews.at(webViewKey(1, "browser")).refusal;
+                fprintf(stderr, "WebView2 %s step %d id=%llu success=%d WebErrorStatus=%d HTTP=%d "
+                    "get_IsSuccess=0x%08lx get_WebErrorStatus=0x%08lx get_HttpStatusCode=0x%08lx "
+                    "refusedRequestId=[%s]\n",
+                    scenario, step.load(), static_cast<unsigned long long>(id),
+                    SUCCEEDED(result.success_hr) ? static_cast<int>(result.success) : -1,
+                    SUCCEEDED(result.status_hr) ? static_cast<int>(result.status) : -1,
+                    SUCCEEDED(result.http_hr) ? result.http : -1,
+                    static_cast<unsigned long>(result.success_hr), static_cast<unsigned long>(result.status_hr),
+                    static_cast<unsigned long>(result.http_hr), narrow(refusal.refused_request).c_str());
                 ++completions;
                 return S_OK;
             }).Get(), &token)), "observe engine results");
@@ -327,7 +334,7 @@ void observeCompletions(ChildWebView &child) {
                     scenario, step.load(), popup_target.c_str(), popup_gesture);
                 return S_OK;
             }).Get(), &token)), "observe popup gestures");
-    require(SetEvent(observers_ready), "release the timer page");
+    require(SetEvent(observers_ready), "release the first response");
 }
 
 enum LoadStep {
@@ -345,71 +352,88 @@ void advanceLoads(ChildWebView &child, UINT_PTR timer) {
             require(listen(listener, 8) == 0, "start server for first retry");
             server = std::thread(serve, listener);
             saw_start = false;
+            step = kReady;
             action(NATIVE_SDK_RELOAD);
-            break;
+            return;
         case kReady:
             if (loading || current != origin + "/loads" || title != "Ready") return;
-            require(saw_start && !error_reason && failed_url.empty(), "reload started and cleared failure");
-            click(child, 20);
-            break;
+            require(saw_start && !error_reason && failed_url.empty(), "load started and cleared failure");
+            if (load_case == "normal" || load_case == "first-refusal") break;
+            if (load_case == "later-refusal") {
+                step = kRefused;
+                require(SUCCEEDED(child.webview->Navigate(widen(retry_origin + "/retry").c_str())), "connect to closed port");
+            } else if (load_case == "stop") {
+                step = kHanging;
+                click(child, 20);
+            } else if (load_case == "title") {
+                step = kEdited;
+                require(SUCCEEDED(child.webview->ExecuteScript(LR"(document.title='Edited "title" \u754C')", nullptr)), "edit title");
+            } else if (load_case == "untitled") {
+                step = kUntitled;
+                require(SUCCEEDED(child.webview->Navigate(widen(origin + "/empty").c_str())), "load untitled page");
+            } else if (load_case == "site-404") {
+                step = kSiteError;
+                require(SUCCEEDED(child.webview->Navigate(widen(origin + "/missing").c_str())), "load site 404");
+            } else if (load_case == "download") {
+                step = kDownloaded;
+                click(child, 60);
+            } else if (load_case == "204") {
+                step = kNoContent;
+                completions = 0;
+                click(child, 100);
+            } else if (load_case == "blocked") {
+                step = kBlocked;
+                click(child, 140);
+            } else require(false, "unknown load scenario");
+            return;
         case kHanging:
             if (!image_requested || current != origin + "/b" || title != "Page") return;
             require(loading && !error_reason, "URL and title before the image finishes");
+            step = kStopped;
             action(NATIVE_SDK_STOP);
-            break;
+            return;
         case kStopped:
             if (loading) return;
             require(!error_reason && current == origin + "/b" && title == "Page", "stop kept the loaded page");
             action(NATIVE_SDK_STOP); // idle
-            child.webview->ExecuteScript(LR"(document.title='Edited "title" \u754C')", nullptr);
             break;
         case kEdited:
             if (title != edited) return;
-            click(child, 180);
+            require(!loading && !error_reason && current == origin + "/loads", "title change kept page");
             break;
         case kDownloaded:
-            if (!downloaded || loading) return;
-            require(!error_reason && title == edited, "download kept page");
-            completions = 0;
-            child.webview->ExecuteScript(L"location.href='/204'", nullptr);
-            break;
         case kNoContent:
-            if (!completions || loading) return;
-            require(!error_reason && title == edited, "204 kept page");
-            blocked = false;
-            child.webview->ExecuteScript(L"location.href='https://blocked.invalid/'", nullptr);
-            break;
         case kBlocked:
-            if (!blocked || loading) return;
-            require(!error_reason && title == edited && current == origin + "/b", "policy kept page");
-            child.webview->ExecuteScript(L"location.href='/empty'", nullptr);
+            if (loading || (step == kDownloaded && !downloaded) || (step == kNoContent && !completions) ||
+                    (step == kBlocked && !blocked)) return;
+            require(!error_reason && title == "Ready" && current == origin + "/loads", "interruption kept page");
             break;
         case kUntitled:
             if (current != origin + "/empty" || loading) return;
             require(title.empty() && !error_reason, "untitled page");
-            child.webview->ExecuteScript(L"location.href='/missing'", nullptr);
             break;
         case kSiteError:
             if (current != origin + "/missing" || title != "Missing" || loading) return;
             require(!error_reason, "completed site 404");
-            require(SUCCEEDED(child.webview->Navigate(widen(retry_origin + "/retry").c_str())), "connect to closed port");
             break;
         case kRefused:
             if (!error_reason) return;
             require(error_reason == NATIVE_SDK_WEBVIEW_ERROR_NETWORK && failed_url == retry_origin + "/retry" &&
-                    !loading && current == origin + "/missing" && title == "Missing", "network error kept last page");
+                    !loading && current == origin + "/loads" && title == "Ready", "network error kept last page");
             require(listen(retry_listener, 8) == 0, "start retry server");
             recovery = std::thread(serve, retry_listener);
+            step = kRecovered;
             action(NATIVE_SDK_RELOAD);
-            break;
+            return;
         case kRecovered:
             if (current != retry_origin + "/retry" || title != "Page" || loading) return;
             require(!error_reason && failed_url.empty(), "successful retry");
-            KillTimer(nullptr, timer);
-            native_sdk_windows_stop(fixture);
             break;
+        default: return;
     }
-    ++step;
+    step = kFinished;
+    KillTimer(nullptr, timer);
+    native_sdk_windows_stop(fixture);
 }
 
 VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
@@ -590,8 +614,13 @@ void event(void *, const WindowsEvent *e) {
                 step.load(), url.c_str(), loading, title.c_str(), error_reason, failed_url.c_str());
             if (url == origin + "/empty") require(title.empty(), "never pair new URL with old or synthesized title");
             if (loads && url == origin + "/b") require(title != "Ready", "new page must not carry the previous title");
-            if (error_reason) require((retry && step == 0) || (loads && (step == kFirstRefusal || step == kRefused)),
-                "unexpected load error");
+            if (error_reason) {
+                const auto &refusal = fixture->webviews.at(webViewKey(1, "browser")).refusal;
+                fprintf(stderr, "WebView2 %s refusedRequestId=[%s] errorPageLoaderId=[%s] matched=%d\n", scenario,
+                    narrow(refusal.refused_request).c_str(), narrow(refusal.error_loader).c_str(), refusal.confirmed());
+                require((retry && step == 0) || (loads && (step == kFirstRefusal || step == kRefused)),
+                    "unexpected load error");
+            }
             if (url != current || back != e->can_go_back || forward != e->can_go_forward) ++navigations;
             current = url;
             back = e->can_go_back;
@@ -614,11 +643,15 @@ void event(void *, const WindowsEvent *e) {
 
 int main(int argc, char **argv) {
     retry = argc == 2 && strcmp(argv[1], "--retry") == 0;
-    loads = argc == 2 && strcmp(argv[1], "--loads") == 0;
-    scenario = loads ? "loads" : retry ? "retry" : "direct";
-    require(argc == 1 || retry || loads, "expected no arguments, --retry or --loads");
+    loads = argc == 3 && strcmp(argv[1], "--loads") == 0;
+    scenario = loads ? argv[2] : retry ? "retry" : "direct";
+    require(argc == 1 || retry || loads, "expected no arguments, --retry or --loads <scenario>");
+    if (loads) load_case = scenario;
     online = !retry;
-    step = retry || loads ? 0 : 1;
+    step = loads ? (load_case == "first-refusal" ? kFirstRefusal : kReady) : (retry ? 0 : 1);
+    if (load_case == "normal")
+        require(webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, 0, {}) == NATIVE_SDK_WEBVIEW_ERROR_OTHER,
+            "unknown status with no response alone is not a network error");
     WSADATA data;
     require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "winsock");
     listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -638,7 +671,7 @@ int main(int argc, char **argv) {
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     observers_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     require(done && drop_request && observers_ready, "startup events");
-    if (!loads) {
+    if (load_case != "first-refusal") {
         require(listen(listener, 8) == 0, "listen on loopback");
         server = std::thread(serve, listener);
     }
@@ -668,6 +701,6 @@ int main(int argc, char **argv) {
     SetEvent(done);
     watchdog.join();
     CloseHandle(done);
-    puts("PASS: Windows child navigation");
+    printf("PASS: Windows child navigation (%s)\n", scenario);
     return 0;
 }
