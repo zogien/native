@@ -993,8 +993,16 @@ pub fn build(b: *std.Build) void {
         const retry_run = windowsHostHarnessRun(b, navigation_test, loop_target);
         retry_run.addArg("--retry");
         retry_run.setName("WebView2 failed initial navigation and retry");
+        // Run the load cases in their own process. A popup or history
+        // regression must not hide the later WebView2 completion codes.
+        const loads_run = windowsHostHarnessRun(b, navigation_test, loop_target);
+        loads_run.addArg("--loads");
+        loads_run.setName("WebView2 child load states and recovery");
+        const loads_step = b.step("test-windows-webview-loads", "Exercise WebView2 load states without popup or history tests");
+        loads_step.dependOn(&loads_run.step);
+        loads_step.dependOn(title_step);
         const navigation_step = b.step("test-windows-webview-navigation", "Exercise WebView2 child load state, stop, history, retry, popup events and visibility");
-        navigation_step.dependOn(title_step);
+        navigation_step.dependOn(loads_step);
         navigation_step.dependOn(&navigation_run.step);
         navigation_step.dependOn(&retry_run.step);
 
