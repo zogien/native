@@ -376,6 +376,10 @@ button { cursor: pointer; border: 0; background: none; }
 
 /* ── Error State ── */
 .error-state {
+  position: absolute;
+  inset: 0;
+  justify-content: center;
+  background: var(--stage-bg);
   display: flex;
   flex-direction: column;
   align-items: center;
