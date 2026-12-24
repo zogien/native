@@ -931,13 +931,13 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run package and framework tests");
 
-    // Exercise the base-interface title reader even without a Windows runtime.
-    const title_step = b.step("test-windows-webview-title", "Check title reads on the base WebView2 interface");
-    const title_source = b.path("src/platform/windows/webview_title_test.cpp");
+    // Exercise the WebView2 protocol helpers even without a Windows runtime.
+    const title_step = b.step("test-windows-webview-title", "Check title reads and refused navigation evidence on the base WebView2 interface");
+    const title_source = b.path("src/platform/windows/webview_protocol_test.cpp");
     if (b.graph.host.result.os.tag == .macos) {
         const compile_title = b.addSystemCommand(&.{ "xcrun", "clang++", "-std=c++17" });
         compile_title.addFileArg(title_source);
-        compile_title.addFileInput(b.path("src/platform/windows/webview_title.h"));
+        compile_title.addFileInput(b.path("src/platform/windows/webview_protocol.h"));
         compile_title.addArg("-o");
         const check_title = b.addSystemCommand(&.{"env"});
         check_title.addFileArg(compile_title.addOutputFileArg("webview-title-test"));

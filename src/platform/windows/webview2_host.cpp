@@ -80,7 +80,7 @@
 #include <WebView2.h>
 #include <wrl.h>
 #define NATIVE_SDK_HAS_WEBVIEW2 1
-#include "webview_title.h"
+#include "webview_protocol.h"
 using Microsoft::WRL::ComPtr;
 #endif
 
@@ -656,6 +656,8 @@ struct ChildWebView {
 #if NATIVE_SDK_HAS_WEBVIEW2
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
+    ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> loading_failed, frame_navigated;
+    WebViewRefusal refusal;
     /* Held until the view is replaced or closed: the environment raises
      * BrowserProcessExited only while someone keeps it alive. */
     ComPtr<ICoreWebView2Environment> environment;
@@ -6745,6 +6747,9 @@ template <> struct WebView2HandlerIid<ICoreWebView2DocumentTitleChangedEventHand
 template <> struct WebView2HandlerIid<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler> {
     static const GUID &value() { return IID_ICoreWebView2CallDevToolsProtocolMethodCompletedHandler; }
 };
+template <> struct WebView2HandlerIid<ICoreWebView2DevToolsProtocolEventReceivedEventHandler> {
+    static const GUID &value() { return IID_ICoreWebView2DevToolsProtocolEventReceivedEventHandler; }
+};
 template <> struct WebView2HandlerIid<ICoreWebView2ContentLoadingEventHandler> {
     static const GUID &value() { return IID_ICoreWebView2ContentLoadingEventHandler; }
 };
@@ -8023,6 +8028,8 @@ static void failChildWebViewLaunch(Host *host, const std::string &key, HRESULT r
     ChildWebView &webview = found->second;
     cancelViewResources(host, webview);
     if (webview.controller) webview.controller->Close();
+    webview.loading_failed.Reset();
+    webview.frame_navigated.Reset();
     webview.controller.Reset();
     webview.webview.Reset();
     webview.environment.Reset();
@@ -8126,8 +8133,70 @@ static void reportNavigation(Host *host, const std::string &key, ChildWebView &v
     queueWebViewEvent(host, std::move(event));
 }
 
-static int webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS status, int http) {
+// WebView2 can report UNKNOWN with no HTTP response for a refused
+// connection. Only consume failure and frame metadata, never response bodies.
+static void observeWebViewRefusals(Host *host, const std::string &key, ChildWebView &view) {
+    const auto generation = view.engine_generation;
+    std::weak_ptr<HostLifetime> lifetime = host->lifetime;
+    auto observe = [&](LPCWSTR name, ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> &receiver, bool failed) {
+        if (FAILED(view.webview->GetDevToolsProtocolEventReceiver(name, receiver.GetAddressOf())) || !receiver) return false;
+        EventRegistrationToken token{};
+        return SUCCEEDED(receiver->add_DevToolsProtocolEventReceived(
+            Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
+                [host, key, generation, lifetime, failed](ICoreWebView2 *, ICoreWebView2DevToolsProtocolEventReceivedEventArgs *args) -> HRESULT {
+                    auto alive = lifetime.lock();
+                    if (!alive || !alive->alive || !args) return S_OK;
+                    WebViewCallbackScope scope(host);
+                    auto it = host->webviews.find(key);
+                    if (it == host->webviews.end() || it->second.engine_generation != generation ||
+                        !it->second.pending_navigation) return S_OK;
+                    auto &child = it->second;
+                    LPWSTR json = nullptr;
+                    if (SUCCEEDED(args->get_ParameterObjectAsJson(&json)) && json) {
+                        if (failed) child.refusal.loadingFailed(json);
+                        else child.refusal.frameNavigated(json, widen(child.pending_url));
+                    }
+                    CoTaskMemFree(json);
+                    return S_OK;
+                }).Get(), &token));
+    };
+    if (!observe(L"Network.loadingFailed", view.loading_failed, true) ||
+        !observe(L"Page.frameNavigated", view.frame_navigated, false)) return;
+    auto done = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+        [](HRESULT, LPCWSTR) -> HRESULT { return S_OK; });
+    view.webview->CallDevToolsProtocolMethod(L"Page.enable", L"{}", done.Get());
+    view.webview->CallDevToolsProtocolMethod(L"Network.enable",
+        LR"({"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0})", done.Get());
+}
+
+// Keep the getter outcomes separate from UNKNOWN (0) and HTTP 0. The
+// navigation harness logs these same reads, including on older runtimes.
+struct WebViewCompletion {
+    BOOL success = FALSE;
+    COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+    int http = 0;
+    HRESULT success_hr, status_hr, http_hr;
+
+    explicit WebViewCompletion(ICoreWebView2NavigationCompletedEventArgs *args) {
+        success_hr = args->get_IsSuccess(&success);
+        if (FAILED(success_hr)) success = FALSE;
+        status_hr = args->get_WebErrorStatus(&status);
+        if (FAILED(status_hr)) {
+            fprintf(stderr, "native-sdk: WebView2 get_WebErrorStatus failed (0x%08lx)\n", static_cast<unsigned long>(status_hr));
+            status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+        }
+        ComPtr<ICoreWebView2NavigationCompletedEventArgs2> details;
+        http_hr = args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2,
+            reinterpret_cast<void **>(details.GetAddressOf()));
+        if (SUCCEEDED(http_hr)) http_hr = details->get_HttpStatusCode(&http);
+        if (FAILED(http_hr)) http = 0;
+    }
+};
+
+static int webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS status, int http, const WebViewRefusal &refusal) {
     switch (status) {
+        case COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN:
+            return http == 0 && refusal.confirmed() ? NATIVE_SDK_WEBVIEW_ERROR_NETWORK : NATIVE_SDK_WEBVIEW_ERROR_OTHER;
         case COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED: return 0;
         case COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED: return NATIVE_SDK_WEBVIEW_ERROR_HOST_NOT_FOUND;
         case COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT: return NATIVE_SDK_WEBVIEW_ERROR_TIMEOUT;
@@ -8524,6 +8593,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                         ++view.title_request; // discard outstanding reads, even if the load is cancelled
                                         view.pending_navigation = view.loading_navigation = id;
                                         view.pending_url = uri;
+                                        view.refusal = {};
                                         view.interrupted = false;
                                         view.load_error = 0;
                                         view.failed_url.clear();
@@ -8565,6 +8635,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 return S_OK;
                             };
                             auto &engine = found->second.webview;
+                            observeWebViewRefusals(host, key, found->second);
                             engine->add_HistoryChanged(Callback<ICoreWebView2HistoryChangedEventHandler>(
                                 [changed](ICoreWebView2 *, IUnknown *) -> HRESULT { return changed(false); }).Get(), &token);
                             engine->add_SourceChanged(Callback<ICoreWebView2SourceChangedEventHandler>(
@@ -8612,27 +8683,19 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                     WebViewCallbackScope scope(host);
                                     auto view = host->webviews.find(key);
                                     UINT64 id = 0;
-                                    BOOL success = FALSE;
                                     if (view == host->webviews.end() || view->second.engine_generation != generation ||
                                         FAILED(args->get_NavigationId(&id))) return S_OK;
                                     auto &child = view->second;
                                     if (id != child.loading_navigation) return S_OK; // superseded
-                                    args->get_IsSuccess(&success);
-                                    COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-                                    args->get_WebErrorStatus(&status);
-                                    int http = 0;
-                                    ComPtr<ICoreWebView2NavigationCompletedEventArgs2> details;
-                                    if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2,
-                                            reinterpret_cast<void **>(details.GetAddressOf()))))
-                                        details->get_HttpStatusCode(&http);
+                                    const WebViewCompletion result(args);
                                     // Only failures before the document switch count.
-                                    if (child.pending_navigation && !success && !child.interrupted && http != 204) {
-                                        child.load_error = webViewLoadError(status, http);
+                                    if (child.pending_navigation && !result.success && !child.interrupted && result.http != 204) {
+                                        child.load_error = webViewLoadError(result.status, result.http, child.refusal);
                                         if (child.load_error) child.failed_url = child.pending_url;
                                     }
                                     child.pending_navigation = child.loading_navigation = 0;
-                                    reportNavigation(host, key, child, !!success);
-                                    if (success) readWebViewTitle(host, key, child);
+                                    reportNavigation(host, key, child, !!result.success);
+                                    if (result.success) readWebViewTitle(host, key, child);
                                     return S_OK;
                                 }).Get(), &token);
                         }
@@ -8699,6 +8762,8 @@ static void loseChildWebViewEngine(Host *host, ChildWebView &webview) {
     cancelViewResources(host, webview);
 #if NATIVE_SDK_HAS_WEBVIEW2
     if (webview.controller) webview.controller->Close();
+    webview.loading_failed.Reset();
+    webview.frame_navigated.Reset();
     webview.controller.Reset();
     webview.webview.Reset();
 #endif

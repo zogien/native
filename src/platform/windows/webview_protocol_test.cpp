@@ -1,7 +1,7 @@
 // A runtime exposing only the original ICoreWebView2 method must support
 // the same title reads as a current one. In particular there is no
 // QueryInterface or ExecuteScriptWithResult here.
-#include "webview_title.h"
+#include "webview_protocol.h"
 #include <cstdio>
 #include <cstdlib>
 
@@ -22,6 +22,33 @@ struct BaseWebView {
     }
 };
 
+static void testRefusal() {
+    constexpr auto target = L"http://127.0.0.1:1234/page#section";
+    constexpr auto frame = LR"({"frame":{"loaderId":"abc","unreachableUrl":"http://127.0.0.1:1234/page"}})";
+    constexpr auto refused = LR"({"requestId":"abc","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})";
+    WebViewRefusal evidence;
+    check(!evidence.confirmed(), "unknown status alone is not a refusal");
+    evidence.loadingFailed(refused);
+    evidence.frameNavigated(frame, L"http://127.0.0.1:1234/elsewhere");
+    check(!evidence.confirmed(), "unrelated target");
+    evidence.frameNavigated(LR"({"frame":{"parentId":"top","loaderId":"abc","unreachableUrl":"http://127.0.0.1:1234/page"}})", target);
+    check(!evidence.confirmed(), "subframe");
+    evidence.frameNavigated(frame, target);
+    check(evidence.confirmed(), "refusal matches main document without fragment");
+
+    evidence = {};
+    evidence.frameNavigated(frame, target);
+    check(!evidence.confirmed(), "no refusal carried into retry");
+    evidence.loadingFailed(LR"({"requestId":"abc","type":"Image","errorText":"net::ERR_CONNECTION_REFUSED"})");
+    check(!evidence.confirmed(), "failed subresource");
+    evidence.loadingFailed(LR"({"requestId":"abc","type":"Document","errorText":"net::ERR_ABORTED"})");
+    check(!evidence.confirmed(), "cancelled request");
+    evidence.loadingFailed(LR"({"requestId":"def","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})");
+    check(!evidence.confirmed(), "different request");
+    evidence.loadingFailed(refused);
+    check(evidence.confirmed(), "frame before network event");
+}
+
 int main() {
     BaseWebView engine{LR"({"result":{"type":"string","value":"Page"}})"};
     std::wstring title;
@@ -37,5 +64,6 @@ int main() {
     check(!requestWebViewTitle(&engine, &title), "failed evaluation");
     engine.reply = LR"({"result":{"value":"\u0)";
     check(!requestWebViewTitle(&engine, &title), "truncated escape");
-    std::puts("PASS: base WebView2 title reads");
+    testRefusal();
+    std::puts("PASS: base WebView2 title reads and refused navigation evidence");
 }
