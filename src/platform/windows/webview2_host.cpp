@@ -8125,7 +8125,7 @@ static void reportNavigation(Host *host, const std::string &key, ChildWebView &v
     queueWebViewEvent(host, std::move(event));
 }
 
-static int webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS status) {
+static int webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS status, int http) {
     switch (status) {
         case COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED: return 0;
         case COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED: return NATIVE_SDK_WEBVIEW_ERROR_HOST_NOT_FOUND;
@@ -8135,6 +8135,10 @@ static int webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS status) {
         case COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS:
         case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED:
         case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID: return NATIVE_SDK_WEBVIEW_ERROR_CERTIFICATE;
+        // A connection closed before the first response byte arrives
+        // produces WebErrorStatus 8 with no HTTP status.
+        case COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE:
+            return http == 0 ? NATIVE_SDK_WEBVIEW_ERROR_NETWORK : NATIVE_SDK_WEBVIEW_ERROR_OTHER;
         case COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE:
         case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED:
         case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET:
@@ -8629,7 +8633,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                         details->get_HttpStatusCode(&http);
                                     // Only failures before the document switch count.
                                     if (child.pending_navigation && !success && !child.interrupted && http != 204) {
-                                        child.load_error = webViewLoadError(status);
+                                        child.load_error = webViewLoadError(status, http);
                                         if (child.load_error) child.failed_url = child.pending_url;
                                     }
                                     child.pending_navigation = child.loading_navigation = 0;

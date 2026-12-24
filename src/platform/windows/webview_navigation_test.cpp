@@ -330,6 +330,7 @@ VOID CALLBACK advance(HWND, UINT, UINT_PTR timer, DWORD) {
             if (!first_failed || child.pending_navigation) return;
             if (!history(child, "failed A")) return;
             if (!error_reason) return;
+            require(error_reason == NATIVE_SDK_WEBVIEW_ERROR_NETWORK, "connection closed before response is a network error");
             require(!navigations && !child.committed && current.empty() && title.empty() && !loading &&
                     failed_url == origin + "/a", "first failure has no committed page");
             online = true;
