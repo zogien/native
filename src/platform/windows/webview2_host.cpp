@@ -80,6 +80,7 @@
 #include <WebView2.h>
 #include <wrl.h>
 #define NATIVE_SDK_HAS_WEBVIEW2 1
+#include "webview_title.h"
 using Microsoft::WRL::ComPtr;
 #endif
 
@@ -597,7 +598,7 @@ struct ChildWebView {
     bool same_document = false;
     uint64_t pending_navigation = 0; // provisional, until ContentLoading
     uint64_t loading_navigation = 0; // includes outstanding resources
-    uint64_t document_id = 0;
+    uint64_t title_request = 0;
     std::string pending_url;
     std::string reported_url;
     std::string reported_title;
@@ -6741,8 +6742,8 @@ template <> struct WebView2HandlerIid<ICoreWebView2NavigationStartingEventHandle
 template <> struct WebView2HandlerIid<ICoreWebView2DocumentTitleChangedEventHandler> {
     static const GUID &value() { return IID_ICoreWebView2DocumentTitleChangedEventHandler; }
 };
-template <> struct WebView2HandlerIid<ICoreWebView2ExecuteScriptWithResultCompletedHandler> {
-    static const GUID &value() { return IID_ICoreWebView2ExecuteScriptWithResultCompletedHandler; }
+template <> struct WebView2HandlerIid<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler> {
+    static const GUID &value() { return IID_ICoreWebView2CallDevToolsProtocolMethodCompletedHandler; }
 };
 template <> struct WebView2HandlerIid<ICoreWebView2ContentLoadingEventHandler> {
     static const GUID &value() { return IID_ICoreWebView2ContentLoadingEventHandler; }
@@ -8148,29 +8149,23 @@ static int webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS status, int http) {
     }
 }
 
-// DocumentTitle invents a display name for untitled documents. Read the
-// actual title, and discard replies for documents that have since changed.
 static void readWebViewTitle(Host *host, const std::string &key, ChildWebView &view) {
     if (!view.committed || view.pending_navigation || view.load_error) return;
-    ComPtr<ICoreWebView2_21> engine;
-    if (FAILED(view.webview->QueryInterface(IID_ICoreWebView2_21, reinterpret_cast<void **>(engine.GetAddressOf())))) return;
-    const auto document = view.document_id, generation = view.engine_generation;
+    const auto request = ++view.title_request, generation = view.engine_generation;
     std::weak_ptr<HostLifetime> lifetime = host->lifetime;
-    engine->ExecuteScriptWithResult(L"document.title", Callback<ICoreWebView2ExecuteScriptWithResultCompletedHandler>(
-        [host, key, lifetime, generation, document](HRESULT hr, ICoreWebView2ExecuteScriptResult *result) -> HRESULT {
+    requestWebViewTitle(view.webview.Get(), Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+        [host, key, lifetime, generation, request](HRESULT hr, LPCWSTR result) -> HRESULT {
             auto alive = lifetime.lock();
             if (!alive || !alive->alive || FAILED(hr) || !result) return S_OK;
             WebViewCallbackScope scope(host);
             auto it = host->webviews.find(key);
             if (it == host->webviews.end() || it->second.engine_generation != generation ||
-                it->second.document_id != document || it->second.pending_navigation || it->second.load_error) return S_OK;
-            LPWSTR title = nullptr;
-            BOOL valid = FALSE;
-            if (SUCCEEDED(result->TryGetResultAsString(&title, &valid)) && valid) {
-                it->second.reported_title = title ? narrow(title) : "";
+                it->second.title_request != request || it->second.pending_navigation || it->second.load_error) return S_OK;
+            std::wstring title;
+            if (webViewTitleValue(result, title)) {
+                it->second.reported_title = narrow(title);
                 reportNavigation(host, key, it->second, true);
             }
-            CoTaskMemFree(title);
             return S_OK;
         }).Get());
 }
@@ -8188,7 +8183,6 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
     found->second.browser_released = false;
     found->second.committed = false;
     found->second.pending_navigation = found->second.loading_navigation = 0;
-    found->second.document_id = 0;
     std::weak_ptr<HostLifetime> lifetime = host->lifetime;
     HRESULT hr = factory(nullptr, webViewUserDataFolder(host), nullptr, Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
         [host, key, parent, lifetime, generation](HRESULT result, ICoreWebView2Environment *environment) -> HRESULT {
@@ -8527,6 +8521,7 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 auto &view = found->second;
                                 if (webViewAllowsNavigation(host, view, uri)) {
                                     if (view.label != "main" && id) {
+                                        ++view.title_request; // discard outstanding reads, even if the load is cancelled
                                         view.pending_navigation = view.loading_navigation = id;
                                         view.pending_url = uri;
                                         view.interrupted = false;
@@ -8603,7 +8598,6 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                     view->second.pending_navigation = 0;
                                     view->second.committed = true;
                                     view->second.same_document = false;
-                                    view->second.document_id = id;
                                     view->second.reported_title.clear();
                                     // Keep the commit even when Stop races HistoryChanged.
                                     // The following history notification supplies the new flags.

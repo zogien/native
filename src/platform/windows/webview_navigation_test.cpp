@@ -7,9 +7,6 @@
 #include "webview2_host.cpp"
 
 namespace {
-template <> struct WebView2HandlerIid<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler> {
-    static const GUID &value() { return IID_ICoreWebView2CallDevToolsProtocolMethodCompletedHandler; }
-};
 
 Host *fixture;
 std::string origin, retry_origin;

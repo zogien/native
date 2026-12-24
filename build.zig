@@ -930,6 +930,27 @@ pub fn build(b: *std.Build) void {
     };
 
     const test_step = b.step("test", "Run package and framework tests");
+
+    // Exercise the base-interface title reader even without a Windows runtime.
+    const title_step = b.step("test-windows-webview-title", "Check title reads on the base WebView2 interface");
+    const title_source = b.path("src/platform/windows/webview_title_test.cpp");
+    if (b.graph.host.result.os.tag == .macos) {
+        const compile_title = b.addSystemCommand(&.{ "xcrun", "clang++", "-std=c++17" });
+        compile_title.addFileArg(title_source);
+        compile_title.addFileInput(b.path("src/platform/windows/webview_title.h"));
+        compile_title.addArg("-o");
+        const check_title = b.addSystemCommand(&.{"env"});
+        check_title.addFileArg(compile_title.addOutputFileArg("webview-title-test"));
+        title_step.dependOn(&check_title.step);
+    } else {
+        const title_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
+        if (b.graph.host.result.abi != .msvc) title_mod.linkSystemLibrary("c++", .{});
+        title_mod.addCSourceFile(.{ .file = title_source, .flags = &.{"-std=c++17"} });
+        const title_run = b.addRunArtifact(b.addExecutable(.{ .name = "webview-title-test", .root_module = title_mod }));
+        title_run.expectExitCode(0);
+        title_step.dependOn(&title_run.step);
+    }
+
     if (b.graph.host.result.os.tag == .windows) {
         // The Windows host's loop model against a real WebView, with the
         // production host compiled into the harness (see
@@ -973,6 +994,7 @@ pub fn build(b: *std.Build) void {
         retry_run.addArg("--retry");
         retry_run.setName("WebView2 failed initial navigation and retry");
         const navigation_step = b.step("test-windows-webview-navigation", "Exercise WebView2 child load state, stop, history, retry, popup events and visibility");
+        navigation_step.dependOn(title_step);
         navigation_step.dependOn(&navigation_run.step);
         navigation_step.dependOn(&retry_run.step);
 
