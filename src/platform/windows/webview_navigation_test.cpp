@@ -14,6 +14,7 @@ std::string origin, retry_origin;
 SOCKET listener, retry_listener;
 std::thread server, recovery;
 bool loading, saw_start, downloaded, blocked, stopped;
+bool refusal_failed;
 int error_reason, navigation_events, completions;
 std::string title, failed_url;
 bool retry, loads;
@@ -342,13 +343,22 @@ enum LoadStep {
     kBlocked, kUntitled, kSiteError, kRefused, kRecovered, kFinished,
 };
 
+// A wrong classification should not hide the independent retry result.
+void checkRefusal(bool ok, const char *message) {
+    if (ok) return;
+    refusal_failed = true;
+    fprintf(stderr, "FAIL (%s) at step %d: %s (reason=%d, failed=%s, page=%s, title=[%s]); checking recovery\n",
+        scenario, step.load(), message, error_reason, failed_url.c_str(), current.c_str(), title.c_str());
+    fflush(stderr);
+}
+
 void advanceLoads(ChildWebView &child, UINT_PTR timer) {
     static const std::string edited = u8"Edited \"title\" \u754C";
     switch (step.load()) {
         case kFirstRefusal:
-            if (!error_reason) return;
-            require(saw_start && !loading && error_reason == NATIVE_SDK_WEBVIEW_ERROR_NETWORK &&
-                    current.empty() && title.empty() && failed_url == origin + "/loads", "first load refused");
+            if (!error_reason && (!saw_start || loading)) return;
+            checkRefusal(saw_start && !loading && error_reason == NATIVE_SDK_WEBVIEW_ERROR_NETWORK &&
+                current.empty() && title.empty() && failed_url == origin + "/loads", "first load refused");
             require(listen(listener, 8) == 0, "start server for first retry");
             server = std::thread(serve, listener);
             saw_start = false;
@@ -360,6 +370,7 @@ void advanceLoads(ChildWebView &child, UINT_PTR timer) {
             require(saw_start && !error_reason && failed_url.empty(), "load started and cleared failure");
             if (load_case == "normal" || load_case == "first-refusal") break;
             if (load_case == "later-refusal") {
+                saw_start = false;
                 step = kRefused;
                 require(SUCCEEDED(child.webview->Navigate(widen(retry_origin + "/retry").c_str())), "connect to closed port");
             } else if (load_case == "stop") {
@@ -417,20 +428,24 @@ void advanceLoads(ChildWebView &child, UINT_PTR timer) {
             require(!error_reason, "completed site 404");
             break;
         case kRefused:
-            if (!error_reason) return;
-            require(error_reason == NATIVE_SDK_WEBVIEW_ERROR_NETWORK && failed_url == retry_origin + "/retry" &&
-                    !loading && current == origin + "/loads" && title == "Ready", "network error kept last page");
+            if (!error_reason && (!saw_start || loading)) return;
+            checkRefusal(saw_start && error_reason == NATIVE_SDK_WEBVIEW_ERROR_NETWORK && failed_url == retry_origin + "/retry" &&
+                !loading && current == origin + "/loads" && title == "Ready", "network error kept last page");
             require(listen(retry_listener, 8) == 0, "start retry server");
             recovery = std::thread(serve, retry_listener);
+            saw_start = false;
             step = kRecovered;
             action(NATIVE_SDK_RELOAD);
             return;
         case kRecovered:
             if (current != retry_origin + "/retry" || title != "Page" || loading) return;
-            require(!error_reason && failed_url.empty(), "successful retry");
+            require(saw_start && !error_reason && failed_url.empty(), "successful retry");
             break;
         default: return;
     }
+    if (load_case == "first-refusal" || load_case == "later-refusal")
+        fprintf(stderr, "PASS (%s) recovery: url=%s title=[%s] loading=%d error=%d\n",
+            scenario, current.c_str(), title.c_str(), loading, error_reason);
     step = kFinished;
     KillTimer(nullptr, timer);
     native_sdk_windows_stop(fixture);
@@ -606,7 +621,7 @@ void event(void *, const WindowsEvent *e) {
         if (e->kind == kWebViewNavigation) {
             ++navigation_events;
             loading = e->webview_loading;
-            if (loading && url.empty()) saw_start = true;
+            if (loading && (url.empty() || (loads && (step == kRefused || step == kRecovered)))) saw_start = true;
             title.assign(e->webview_title, e->webview_title_len);
             failed_url.assign(e->webview_error_url, e->webview_error_url_len);
             error_reason = e->webview_error_reason;
@@ -715,6 +730,7 @@ int main(int argc, char **argv) {
     SetEvent(done);
     watchdog.join();
     CloseHandle(done);
+    if (refusal_failed) return 1;
     printf("PASS: Windows child navigation (%s)\n", scenario);
     return 0;
 }
