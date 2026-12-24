@@ -293,16 +293,16 @@ void observeCompletions(ChildWebView &child) {
                 UINT64 id = 0;
                 require(SUCCEEDED(args->get_NavigationId(&id)), "read completion ID");
                 const WebViewCompletion result(args);
-                const auto &refusal = fixture->webviews.at(webViewKey(1, "browser")).refusal;
+                const auto &evidence = fixture->webviews.at(webViewKey(1, "browser")).navigation_evidence;
                 fprintf(stderr, "WebView2 %s step %d id=%llu success=%d WebErrorStatus=%d HTTP=%d "
                     "get_IsSuccess=0x%08lx get_WebErrorStatus=0x%08lx get_HttpStatusCode=0x%08lx "
-                    "refusedRequestId=[%s]\n",
+                    "documentRequests=%zu\n",
                     scenario, step.load(), static_cast<unsigned long long>(id),
                     SUCCEEDED(result.success_hr) ? static_cast<int>(result.success) : -1,
                     SUCCEEDED(result.status_hr) ? static_cast<int>(result.status) : -1,
                     SUCCEEDED(result.http_hr) ? result.http : -1,
                     static_cast<unsigned long>(result.success_hr), static_cast<unsigned long>(result.status_hr),
-                    static_cast<unsigned long>(result.http_hr), narrow(refusal.refused_request).c_str());
+                    static_cast<unsigned long>(result.http_hr), evidence.documents.size());
                 ++completions;
                 return S_OK;
             }).Get(), &token)), "observe engine results");
@@ -614,13 +614,19 @@ void event(void *, const WindowsEvent *e) {
                 step.load(), url.c_str(), loading, title.c_str(), error_reason, failed_url.c_str());
             if (url == origin + "/empty") require(title.empty(), "never pair new URL with old or synthesized title");
             if (loads && url == origin + "/b") require(title != "Ready", "new page must not carry the previous title");
-            if (error_reason) {
-                const auto &refusal = fixture->webviews.at(webViewKey(1, "browser")).refusal;
-                fprintf(stderr, "WebView2 %s refusedRequestId=[%s] errorPageLoaderId=[%s] matched=%d\n", scenario,
-                    narrow(refusal.refused_request).c_str(), narrow(refusal.error_loader).c_str(), refusal.confirmed());
+            if (error_reason || (!loading && loads && (step == kDownloaded || step == kNoContent))) {
+                const auto &evidence = fixture->webviews.at(webViewKey(1, "browser")).navigation_evidence;
+                const auto *doc = evidence.mainDocument();
+                fprintf(stderr, "WebView2 %s mainFrame=[%s] requestId=[%s] loaderId=[%s] errorText=[%s] "
+                    "refused=%d attachment=%d noContent=%d cancelled=%d\n", scenario, narrow(evidence.main_frame).c_str(),
+                    doc ? narrow(doc->request_id).c_str() : "", narrow(evidence.error_loader).c_str(),
+                    doc ? narrow(doc->error).c_str() : "", evidence.result == WebViewDocumentResult::refused,
+                    evidence.result == WebViewDocumentResult::attachment, evidence.result == WebViewDocumentResult::no_content,
+                    doc && doc->cancelled);
+            }
+            if (error_reason)
                 require((retry && step == 0) || (loads && (step == kFirstRefusal || step == kRefused)),
                     "unexpected load error");
-            }
             if (url != current || back != e->can_go_back || forward != e->can_go_forward) ++navigations;
             current = url;
             back = e->can_go_back;
@@ -649,9 +655,17 @@ int main(int argc, char **argv) {
     if (loads) load_case = scenario;
     online = !retry;
     step = loads ? (load_case == "first-refusal" ? kFirstRefusal : kReady) : (retry ? 0 : 1);
-    if (load_case == "normal")
-        require(webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, 0, {}) == NATIVE_SDK_WEBVIEW_ERROR_OTHER,
+    if (load_case == "normal") {
+        using Result = WebViewDocumentResult;
+        constexpr auto aborted = COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED;
+        require(webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, 0, Result::unknown) == NATIVE_SDK_WEBVIEW_ERROR_OTHER,
             "unknown status with no response alone is not a network error");
+        require(webViewLoadError(aborted, 0, Result::unknown) == NATIVE_SDK_WEBVIEW_ERROR_NETWORK &&
+                webViewLoadError(aborted, 0, Result::failed) == NATIVE_SDK_WEBVIEW_ERROR_NETWORK,
+            "connection aborts remain network errors without evidence of cancellation");
+        require(!webViewLoadError(aborted, 0, Result::attachment) && !webViewLoadError(aborted, 0, Result::no_content) &&
+                !webViewLoadError(aborted, 0, Result::cancelled), "document interruptions have no error");
+    }
     WSADATA data;
     require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "winsock");
     listener = socket(AF_INET, SOCK_STREAM, 0);

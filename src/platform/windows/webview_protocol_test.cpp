@@ -22,33 +22,101 @@ struct BaseWebView {
     }
 };
 
-static void testRefusal() {
-    constexpr auto target = L"http://127.0.0.1:1234/page#section";
-    constexpr auto frame = LR"({"frameTree":{"frame":{"loaderId":"abc","unreachableUrl":"http://127.0.0.1:1234/page"}}})";
-    constexpr auto refused = LR"({"requestId":"abc","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})";
-    WebViewRefusal evidence;
-    check(!evidence.confirmed(), "unknown status alone is not a refusal");
-    evidence.loadingFailed(refused);
-    evidence.readFrameTree(frame, L"http://127.0.0.1:1234/elsewhere");
-    check(!evidence.confirmed(), "unrelated target");
-    evidence.readFrameTree(LR"({"frame":{"parentId":"top","loaderId":"abc","unreachableUrl":"http://127.0.0.1:1234/page"}})", target);
-    check(!evidence.confirmed(), "subframe");
-    evidence.readFrameTree(LR"({"frameTree":{"frame":{"loaderId":"abc"},"childFrames":[{"frame":{"unreachableUrl":"http://127.0.0.1:1234/page"}}]}})", target);
-    check(!evidence.confirmed(), "ignore a child frame's failed URL");
-    evidence.readFrameTree(frame, target);
-    check(evidence.confirmed(), "refusal matches main document without fragment");
+using Result = WebViewDocumentResult;
 
-    evidence = {};
-    evidence.readFrameTree(frame, target);
-    check(!evidence.confirmed(), "no refusal carried into retry");
-    evidence.loadingFailed(LR"({"requestId":"abc","type":"Image","errorText":"net::ERR_CONNECTION_REFUSED"})");
-    check(!evidence.confirmed(), "failed subresource");
-    evidence.loadingFailed(LR"({"requestId":"abc","type":"Document","errorText":"net::ERR_ABORTED"})");
-    check(!evidence.confirmed(), "cancelled request");
-    evidence.loadingFailed(LR"({"requestId":"def","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})");
-    check(!evidence.confirmed(), "different request");
+static void testRefusal() {
+    // WebView2 generated a separate error document for each of these
+    // connections. Preserve the request/loader pairs seen in Windows CI.
+    WebViewNavigationEvidence evidence;
+    evidence.begin(L"http://127.0.0.1:49550/loads");
+    evidence.requestWillBeSent(LR"({"requestId":"C4364D29A5B0DF8BF2482AB5B2CC2484","frameId":"main",
+        "request":{"url":"http://127.0.0.1:49550/loads"},"initiator":{"type":"other"},"type":"Document"})");
+    evidence.loadingFailed(LR"({"requestId":"C4364D29A5B0DF8BF2482AB5B2CC2484","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})");
+    evidence.readFrameTree(LR"({"frameTree":{"frame":{"id":"main","loaderId":"9813D3246B728B900297BF5AB38A35DC",
+        "unreachableUrl":"http://127.0.0.1:49550/loads"}}})");
+    check(evidence.result == Result::refused, "first refusal with different error page loader");
+
+    evidence.begin(L"http://127.0.0.1:49565/retry#section");
+    evidence.requestWillBeSent(LR"({"requestId":"F2DEC7BD8A0562CB13CC88C9F169F216","type":"Document","frameId":"main",
+        "request":{"url":"http://127.0.0.1:49565/retry"}})");
+    evidence.loadingFailed(LR"({"requestId":"F2DEC7BD8A0562CB13CC88C9F169F216","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})");
+    evidence.readFrameTree(LR"({"frameTree":{"frame":{"id":"main","loaderId":"C2391AA707668875B157E5A7AD7382B2",
+        "unreachableUrl":"http://127.0.0.1:49565/retry"}}})");
+    check(evidence.result == Result::refused, "later refusal without URL fragment");
+}
+
+static void testRequestIsolation() {
+    constexpr auto target = L"http://localhost/a";
+    constexpr auto request = LR"({"requestId":"new","frameId":"main","type":"Document","request":{"url":"http://localhost/a"}})";
+    constexpr auto refused = LR"({"requestId":"new","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})";
+    constexpr auto tree = LR"({"frameTree":{"frame":{"id":"main","loaderId":"other","unreachableUrl":"http://localhost/a"}}})";
+    WebViewNavigationEvidence evidence;
+    evidence.begin(target);
+    evidence.requestWillBeSent(LR"({"requestId":"old","frameId":"main","type":"Document","request":{"url":"http://localhost/a"}})");
+    evidence.begin(target);
+    evidence.requestWillBeSent(request);
+    evidence.loadingFailed(LR"({"requestId":"old","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})");
+    evidence.readFrameTree(tree);
+    check(evidence.result == Result::unknown, "late refusal from a previous attempt at the same URL");
+
+    evidence.requestWillBeSent(LR"({"requestId":"sub","frameId":"child","type":"Document","request":{"url":"http://localhost/a"}})");
+    evidence.loadingFailed(LR"({"requestId":"sub","type":"Document","errorText":"net::ERR_CONNECTION_REFUSED"})");
+    evidence.requestWillBeSent(LR"({"requestId":"img","frameId":"main","type":"Image","request":{"url":"http://localhost/a"}})");
+    evidence.loadingFailed(LR"({"requestId":"img","type":"Image","errorText":"net::ERR_CONNECTION_REFUSED"})");
+    evidence.loadingFailed(LR"({"requestId":"new","type":"Image","errorText":"net::ERR_CONNECTION_REFUSED"})");
+    evidence.readFrameTree(tree);
+    check(evidence.result == Result::unknown, "subframe and image failures are unrelated");
     evidence.loadingFailed(refused);
-    check(evidence.confirmed(), "frame tree before network event");
+    evidence.readFrameTree(LR"({"frameTree":{"frame":{"id":"main","unreachableUrl":"http://localhost/b"},
+        "childFrames":[{"frame":{"id":"child","unreachableUrl":"http://localhost/a"}}]}})");
+    check(evidence.result == Result::unknown, "only the root error target counts");
+    evidence.readFrameTree(tree);
+    check(evidence.result == Result::refused, "main request survived unrelated failures");
+    evidence.begin(L"http://localhost/b");
+    evidence.requestWillBeSent(request);
+    evidence.loadingFailed(refused);
+    evidence.readFrameTree(LR"({"frameTree":{"frame":{"id":"main","unreachableUrl":"http://localhost/b"}}})");
+    check(evidence.result == Result::unknown, "failed request must match the pending target");
+}
+
+static void testInterruption() {
+    // Downloads and 204 leave the previous document in the main frame.
+    constexpr auto tree = LR"({"frameTree":{"frame":{"id":"main","url":"http://localhost/previous"}}})";
+    constexpr auto request = LR"({"requestId":"r","type":"Document","frameId":"main","request":{"url":"http://localhost/link"}})";
+    constexpr auto aborted = LR"({"requestId":"r","type":"Document","errorText":"net::ERR_ABORTED","canceled":true})";
+    WebViewNavigationEvidence evidence;
+    auto start = [&] {
+        evidence.begin(L"http://localhost/link");
+        evidence.requestWillBeSent(request);
+    };
+    start();
+    evidence.responseReceived(LR"({"requestId":"r","type":"Document","response":{"status":200,
+        "headers":{"Content-Disposition":"attachment; filename=test.txt"}}})");
+    evidence.loadingFailed(aborted);
+    evidence.readFrameTree(tree);
+    check(evidence.result == Result::attachment, "download before DownloadStarting");
+    start();
+    evidence.responseReceived(LR"({"requestId":"r","type":"Document","response":{"status": 204}})");
+    evidence.readFrameTree(tree);
+    check(evidence.result == Result::no_content, "204 even without a WebView2 HTTP status");
+    start();
+    evidence.loadingFailed(aborted);
+    evidence.readFrameTree(tree);
+    check(evidence.result == Result::cancelled, "Chromium canceled the document");
+    start();
+    evidence.responseReceived(LR"({"requestId":"old","type":"Document","response":{"status":204}})");
+    evidence.loadingFailed(LR"({"requestId":"old","type":"Document","errorText":"net::ERR_ABORTED","canceled":true})");
+    evidence.readFrameTree(tree);
+    check(evidence.result == Result::unknown, "no cancellation evidence for the current document");
+    evidence.loadingFailed(LR"({"requestId":"r","type":"Document","errorText":"net::ERR_CONNECTION_ABORTED","canceled":false})");
+    evidence.loadingFailed(aborted);
+    evidence.readFrameTree(tree);
+    check(evidence.result == Result::failed, "a transport abort is a failure even after a cancellation");
+    start();
+    evidence.responseReceived(LR"({"requestId":"r","type":"Document","response":{"status":200,
+        "headers":{"content-DISPOSITION":" AttAchment; filename=report"}}})");
+    evidence.readFrameTree(tree);
+    check(evidence.result == Result::attachment, "header names and disposition types ignore ASCII case");
 }
 
 int main() {
@@ -67,5 +135,7 @@ int main() {
     engine.reply = LR"({"result":{"value":"\u0)";
     check(!requestWebViewTitle(&engine, &title), "truncated escape");
     testRefusal();
-    std::puts("PASS: base WebView2 title reads and refused navigation evidence");
+    testRequestIsolation();
+    testInterruption();
+    std::puts("PASS: base WebView2 title reads, refused requests and navigation interruptions");
 }
