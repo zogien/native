@@ -80,7 +80,6 @@
 #include <WebView2.h>
 #include <wrl.h>
 #define NATIVE_SDK_HAS_WEBVIEW2 1
-#include "webview_protocol.h"
 using Microsoft::WRL::ComPtr;
 #endif
 
@@ -604,7 +603,6 @@ struct ChildWebView {
     std::string reported_title;
     std::string failed_url;
     int load_error = 0;
-    bool interrupted = false;
     BOOL reported_back = FALSE;
     BOOL reported_forward = FALSE;
     bool window_drag_script_ready = false;
@@ -656,8 +654,6 @@ struct ChildWebView {
 #if NATIVE_SDK_HAS_WEBVIEW2
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
-    ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> request_sent, response_received, loading_failed;
-    WebViewNavigationEvidence navigation_evidence;
     /* Held until the view is replaced or closed: the environment raises
      * BrowserProcessExited only while someone keeps it alive. */
     ComPtr<ICoreWebView2Environment> environment;
@@ -6747,9 +6743,6 @@ template <> struct WebView2HandlerIid<ICoreWebView2DocumentTitleChangedEventHand
 template <> struct WebView2HandlerIid<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler> {
     static const GUID &value() { return IID_ICoreWebView2CallDevToolsProtocolMethodCompletedHandler; }
 };
-template <> struct WebView2HandlerIid<ICoreWebView2DevToolsProtocolEventReceivedEventHandler> {
-    static const GUID &value() { return IID_ICoreWebView2DevToolsProtocolEventReceivedEventHandler; }
-};
 template <> struct WebView2HandlerIid<ICoreWebView2ContentLoadingEventHandler> {
     static const GUID &value() { return IID_ICoreWebView2ContentLoadingEventHandler; }
 };
@@ -7160,7 +7153,6 @@ static void startDownload(Host *host, const std::string &key, ICoreWebView2Downl
         url = downloadReportUrl(uri);
         CoTaskMemFree(uri);
     }
-    if (view->second.pending_navigation && url == view->second.pending_url) view->second.interrupted = true;
     std::wstring suggested;
     LPWSTR result_path = nullptr;
     if (SUCCEEDED(args->get_ResultFilePath(&result_path)) && result_path) {
@@ -8028,10 +8020,6 @@ static void failChildWebViewLaunch(Host *host, const std::string &key, HRESULT r
     ChildWebView &webview = found->second;
     cancelViewResources(host, webview);
     if (webview.controller) webview.controller->Close();
-    webview.request_sent.Reset();
-    webview.response_received.Reset();
-    webview.loading_failed.Reset();
-    webview.navigation_evidence = {};
     webview.controller.Reset();
     webview.webview.Reset();
     webview.environment.Reset();
@@ -8135,70 +8123,22 @@ static void reportNavigation(Host *host, const std::string &key, ChildWebView &v
     queueWebViewEvent(host, std::move(event));
 }
 
-// The WebView2 completion can omit the HTTP status and arrive before
-// DownloadStarting. Keep just the current document's network metadata.
-static void observeWebViewRequests(Host *host, const std::string &key, ChildWebView &view) {
-    const auto generation = view.engine_generation;
-    std::weak_ptr<HostLifetime> lifetime = host->lifetime;
-    using Evidence = WebViewNavigationEvidence;
-    auto listen = [&](LPCWSTR name, ComPtr<ICoreWebView2DevToolsProtocolEventReceiver> &receiver,
-                      void (Evidence::*record)(std::wstring_view)) {
-        if (FAILED(view.webview->GetDevToolsProtocolEventReceiver(name, receiver.GetAddressOf())) || !receiver) return false;
-        EventRegistrationToken token{};
-        auto handler = Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
-            [host, key, generation, lifetime, record](ICoreWebView2 *, ICoreWebView2DevToolsProtocolEventReceivedEventArgs *args) -> HRESULT {
-                auto alive = lifetime.lock();
-                if (!alive || !alive->alive || !args) return S_OK;
-                WebViewCallbackScope scope(host);
-                auto it = host->webviews.find(key);
-                if (it == host->webviews.end() || it->second.engine_generation != generation ||
-                    !it->second.pending_navigation) return S_OK;
-                LPWSTR json = nullptr;
-                if (SUCCEEDED(args->get_ParameterObjectAsJson(&json)) && json)
-                    (it->second.navigation_evidence.*record)(json);
-                CoTaskMemFree(json);
-                return S_OK;
-            });
-        return SUCCEEDED(receiver->add_DevToolsProtocolEventReceived(handler.Get(), &token));
-    };
-    if (!listen(L"Network.requestWillBeSent", view.request_sent, &Evidence::requestWillBeSent) ||
-        !listen(L"Network.loadingFailed", view.loading_failed, &Evidence::loadingFailed)) return;
-    listen(L"Network.responseReceived", view.response_received, &Evidence::responseReceived);
-    auto done = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-        [](HRESULT, LPCWSTR) -> HRESULT { return S_OK; });
-    view.webview->CallDevToolsProtocolMethod(L"Network.enable",
-        LR"({"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0})", done.Get());
-}
-
-// Keep the getter outcomes separate from UNKNOWN (0) and HTTP 0. The
-// navigation harness logs these same reads, including on older runtimes.
-struct WebViewCompletion {
-    BOOL success = FALSE;
+static int webViewLoadError(ICoreWebView2NavigationCompletedEventArgs *args) {
     COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-    int http = 0;
-    HRESULT success_hr, status_hr, http_hr;
-
-    explicit WebViewCompletion(ICoreWebView2NavigationCompletedEventArgs *args) {
-        success_hr = args->get_IsSuccess(&success);
-        if (FAILED(success_hr)) success = FALSE;
-        status_hr = args->get_WebErrorStatus(&status);
-        if (FAILED(status_hr)) {
-            fprintf(stderr, "native-sdk: WebView2 get_WebErrorStatus failed (0x%08lx)\n", static_cast<unsigned long>(status_hr));
-            status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-        }
-        ComPtr<ICoreWebView2NavigationCompletedEventArgs2> details;
-        http_hr = args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2,
-            reinterpret_cast<void **>(details.GetAddressOf()));
-        if (SUCCEEDED(http_hr)) http_hr = details->get_HttpStatusCode(&http);
-        if (FAILED(http_hr)) http = 0;
-    }
-};
-
-static int webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS status, int http, WebViewDocumentResult result) {
+    args->get_WebErrorStatus(&status);
     switch (status) {
-        case COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN:
-            return http == 0 && result == WebViewDocumentResult::refused
-                ? NATIVE_SDK_WEBVIEW_ERROR_NETWORK : NATIVE_SDK_WEBVIEW_ERROR_OTHER;
+        // WebView2 reports a refused connection as UNKNOWN. Nothing
+        // answered, so there is no HTTP status either.
+        case COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN: {
+            int http = 0;
+            ComPtr<ICoreWebView2NavigationCompletedEventArgs2> details;
+            if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2NavigationCompletedEventArgs2,
+                    reinterpret_cast<void **>(details.GetAddressOf())))) details->get_HttpStatusCode(&http);
+            return http ? NATIVE_SDK_WEBVIEW_ERROR_OTHER : NATIVE_SDK_WEBVIEW_ERROR_NETWORK;
+        }
+        // Chromium aborts the load for stop, a download and HTTP 204. A
+        // connection the system aborts looks the same and also ends quietly.
+        case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED:
         case COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED: return 0;
         case COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED: return NATIVE_SDK_WEBVIEW_ERROR_HOST_NOT_FOUND;
         case COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT: return NATIVE_SDK_WEBVIEW_ERROR_TIMEOUT;
@@ -8207,16 +8147,8 @@ static int webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS status, int http, WebV
         case COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS:
         case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED:
         case COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID: return NATIVE_SDK_WEBVIEW_ERROR_CERTIFICATE;
-        // A connection closed before the first response byte arrives
-        // produces WebErrorStatus 8 with no HTTP status.
+        // Also a connection closed before the first response byte.
         case COREWEBVIEW2_WEB_ERROR_STATUS_ERROR_HTTP_INVALID_SERVER_RESPONSE:
-            return http == 0 ? NATIVE_SDK_WEBVIEW_ERROR_NETWORK : NATIVE_SDK_WEBVIEW_ERROR_OTHER;
-        case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED:
-            // WebView2 also reports 9/0 when a download or HTTP 204 cancels
-            // navigation. A transport abort or missing evidence stays network.
-            if (result == WebViewDocumentResult::attachment || result == WebViewDocumentResult::no_content ||
-                result == WebViewDocumentResult::cancelled) return 0;
-            return NATIVE_SDK_WEBVIEW_ERROR_NETWORK;
         case COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE:
         case COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET:
         case COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED:
@@ -8225,65 +8157,35 @@ static int webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS status, int http, WebV
     }
 }
 
+// DocumentTitle names an untitled page after its URL, so read the page's own
+// title. ExecuteScript would count as a click and let page timers open
+// windows; userGesture=false does not.
 static void readWebViewTitle(Host *host, const std::string &key, ChildWebView &view) {
     if (!view.committed || view.pending_navigation || view.load_error) return;
     const auto request = ++view.title_request, generation = view.engine_generation;
     std::weak_ptr<HostLifetime> lifetime = host->lifetime;
-    requestWebViewTitle(view.webview.Get(), Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-        [host, key, lifetime, generation, request](HRESULT hr, LPCWSTR result) -> HRESULT {
-            auto alive = lifetime.lock();
-            if (!alive || !alive->alive || FAILED(hr) || !result) return S_OK;
-            WebViewCallbackScope scope(host);
-            auto it = host->webviews.find(key);
-            if (it == host->webviews.end() || it->second.engine_generation != generation ||
-                it->second.title_request != request || it->second.pending_navigation || it->second.load_error) return S_OK;
-            std::wstring title;
-            if (webViewTitleValue(result, title)) {
-                it->second.reported_title = narrow(title);
-                reportNavigation(host, key, it->second, true);
-            }
-            return S_OK;
-        }).Get());
-}
-
-static void reportWebViewCompletion(Host *host, const std::string &key, ChildWebView &child, const WebViewCompletion &result) {
-    // Only failures before the document switch count.
-    if (child.pending_navigation && !result.success && !child.interrupted && result.http != 204) {
-        child.load_error = webViewLoadError(result.status, result.http, child.navigation_evidence.result);
-        if (child.load_error) child.failed_url = child.pending_url;
-    }
-    child.pending_navigation = child.loading_navigation = 0;
-    reportNavigation(host, key, child, !!result.success);
-    if (result.success) readWebViewTitle(host, key, child);
-}
-
-static void completeWebViewNavigation(Host *host, const std::string &key, ChildWebView &child, const WebViewCompletion &result) {
-    // Query the root frame only for ambiguous failures. This also gives
-    // pending response and cancellation notifications time to arrive.
-    const bool ambiguous = result.status == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN ||
-        result.status == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED;
-    if (child.pending_navigation && !result.success && !child.interrupted && ambiguous && !result.http && child.loading_failed) {
-        const auto generation = child.engine_generation;
-        const auto id = child.loading_navigation;
-        std::weak_ptr<HostLifetime> lifetime = host->lifetime;
-        auto read_frame = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-            [host, key, lifetime, generation, id, result](HRESULT hr, LPCWSTR json) -> HRESULT {
+    view.webview->CallDevToolsProtocolMethod(L"Runtime.evaluate",
+        LR"json({"expression":"encodeURIComponent(document.title)","returnByValue":true,"silent":true,"userGesture":false})json",
+        Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [host, key, lifetime, generation, request](HRESULT hr, LPCWSTR result) -> HRESULT {
                 auto alive = lifetime.lock();
-                if (!alive || !alive->alive) return S_OK;
+                if (!alive || !alive->alive || FAILED(hr) || !result) return S_OK;
                 WebViewCallbackScope scope(host);
                 auto it = host->webviews.find(key);
                 if (it == host->webviews.end() || it->second.engine_generation != generation ||
-                    it->second.loading_navigation != id) return S_OK;
-                auto &view = it->second;
-                if (SUCCEEDED(hr) && json)
-                    view.navigation_evidence.readFrameTree(json);
-                reportWebViewCompletion(host, key, view, result);
+                    it->second.title_request != request || it->second.pending_navigation || it->second.load_error) return S_OK;
+                // {"result":{"type":"string","value":"Page%20title"}}
+                static const std::string marker = "\"value\":\"";
+                const std::string reply = narrow(result);
+                const size_t found = reply.find(marker);
+                if (found == std::string::npos) return S_OK;
+                const size_t start = found + marker.size();
+                std::string title;
+                if (!urlDecodePath(reply.substr(start, reply.find('"', start) - start), &title)) return S_OK;
+                it->second.reported_title = title;
+                reportNavigation(host, key, it->second, true);
                 return S_OK;
-            });
-        if (SUCCEEDED(child.webview->CallDevToolsProtocolMethod(
-                L"Page.getFrameTree", L"{}", read_frame.Get()))) return;
-    }
-    reportWebViewCompletion(host, key, child, result);
+            }).Get());
 }
 
 /* Start the view's engine. A failure returned here happened before any
@@ -8640,8 +8542,6 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                         ++view.title_request; // discard outstanding reads, even if the load is cancelled
                                         view.pending_navigation = view.loading_navigation = id;
                                         view.pending_url = uri;
-                                        view.navigation_evidence.begin(uri_wide);
-                                        view.interrupted = false;
                                         view.load_error = 0;
                                         view.failed_url.clear();
                                         reportNavigation(host, key, view);
@@ -8651,7 +8551,6 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 }
                                 // A blocked redirect ends an already-started navigation.
                                 if (id && id == view.pending_navigation) {
-                                    view.interrupted = true;
                                     view.pending_navigation = view.loading_navigation = 0;
                                     reportNavigation(host, key, view);
                                 }
@@ -8682,7 +8581,6 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                 return S_OK;
                             };
                             auto &engine = found->second.webview;
-                            observeWebViewRequests(host, key, found->second);
                             engine->add_HistoryChanged(Callback<ICoreWebView2HistoryChangedEventHandler>(
                                 [changed](ICoreWebView2 *, IUnknown *) -> HRESULT { return changed(false); }).Get(), &token);
                             engine->add_SourceChanged(Callback<ICoreWebView2SourceChangedEventHandler>(
@@ -8734,7 +8632,16 @@ static HRESULT createChildWebView(Host *host, const std::string &key) {
                                         FAILED(args->get_NavigationId(&id))) return S_OK;
                                     auto &child = view->second;
                                     if (id != child.loading_navigation) return S_OK; // superseded
-                                    completeWebViewNavigation(host, key, child, WebViewCompletion(args));
+                                    BOOL success = FALSE;
+                                    args->get_IsSuccess(&success);
+                                    // Only failures before the document switch count.
+                                    if (!success && child.pending_navigation) {
+                                        child.load_error = webViewLoadError(args);
+                                        if (child.load_error) child.failed_url = child.pending_url;
+                                    }
+                                    child.pending_navigation = child.loading_navigation = 0;
+                                    reportNavigation(host, key, child, !!success);
+                                    if (success) readWebViewTitle(host, key, child);
                                     return S_OK;
                                 }).Get(), &token);
                         }
@@ -8801,10 +8708,6 @@ static void loseChildWebViewEngine(Host *host, ChildWebView &webview) {
     cancelViewResources(host, webview);
 #if NATIVE_SDK_HAS_WEBVIEW2
     if (webview.controller) webview.controller->Close();
-    webview.request_sent.Reset();
-    webview.response_received.Reset();
-    webview.loading_failed.Reset();
-    webview.navigation_evidence = {};
     webview.controller.Reset();
     webview.webview.Reset();
 #endif
@@ -12791,13 +12694,7 @@ int native_sdk_windows_webview_action(Host *host, uint64_t window_id, const char
     if (found == host->webviews.end() || found->second.label == "main") return 0;
     auto &view = found->second;
     if (action == NATIVE_SDK_STOP) {
-        if (!view.webview || !view.loading_navigation) return 1;
-        view.interrupted = true;
-        if (FAILED(view.webview->Stop())) {
-            view.interrupted = false;
-            return 0;
-        }
-        return 1;
+        return !view.webview || !view.loading_navigation || SUCCEEDED(view.webview->Stop());
     }
     if (action == NATIVE_SDK_RELOAD) {
         if (view.committed && view.webview) return SUCCEEDED(view.webview->Reload());

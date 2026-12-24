@@ -293,17 +293,12 @@ void observeCompletions(ChildWebView &child) {
             [](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
                 UINT64 id = 0;
                 require(SUCCEEDED(args->get_NavigationId(&id)), "read completion ID");
-                const WebViewCompletion result(args);
-                const auto &evidence = fixture->webviews.at(webViewKey(1, "browser")).navigation_evidence;
-                fprintf(stderr, "WebView2 %s step %d id=%llu success=%d WebErrorStatus=%d HTTP=%d "
-                    "get_IsSuccess=0x%08lx get_WebErrorStatus=0x%08lx get_HttpStatusCode=0x%08lx "
-                    "documentRequests=%zu\n",
-                    scenario, step.load(), static_cast<unsigned long long>(id),
-                    SUCCEEDED(result.success_hr) ? static_cast<int>(result.success) : -1,
-                    SUCCEEDED(result.status_hr) ? static_cast<int>(result.status) : -1,
-                    SUCCEEDED(result.http_hr) ? result.http : -1,
-                    static_cast<unsigned long>(result.success_hr), static_cast<unsigned long>(result.status_hr),
-                    static_cast<unsigned long>(result.http_hr), evidence.documents.size());
+                BOOL success = FALSE;
+                COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                args->get_IsSuccess(&success);
+                args->get_WebErrorStatus(&status);
+                fprintf(stderr, "WebView2 %s step %d id=%llu success=%d WebErrorStatus=%d\n",
+                    scenario, step.load(), static_cast<unsigned long long>(id), success, status);
                 ++completions;
                 return S_OK;
             }).Get(), &token)), "observe engine results");
@@ -339,7 +334,7 @@ void observeCompletions(ChildWebView &child) {
 }
 
 enum LoadStep {
-    kFirstRefusal, kReady, kHanging, kStopped, kEdited, kDownloaded, kNoContent,
+    kFirstRefusal, kReady, kHanging, kStopped, kWaiting, kInterrupted, kEdited, kDownloaded, kNoContent,
     kBlocked, kUntitled, kSiteError, kRefused, kRecovered, kFinished,
 };
 
@@ -376,6 +371,9 @@ void advanceLoads(ChildWebView &child, UINT_PTR timer) {
             } else if (load_case == "stop") {
                 step = kHanging;
                 click(child, 20);
+            } else if (load_case == "stop-early") {
+                step = kWaiting;
+                require(SUCCEEDED(child.webview->Navigate(widen(origin + "/hang").c_str())), "load a page that never answers");
             } else if (load_case == "title") {
                 step = kEdited;
                 require(SUCCEEDED(child.webview->ExecuteScript(LR"(document.title='Edited "title" \u754C')", nullptr)), "edit title");
@@ -408,10 +406,16 @@ void advanceLoads(ChildWebView &child, UINT_PTR timer) {
             require(!error_reason && current == origin + "/b" && title == "Page", "stop kept the loaded page");
             action(NATIVE_SDK_STOP); // idle
             break;
+        case kWaiting:
+            if (!image_requested || !loading) return;
+            step = kInterrupted;
+            action(NATIVE_SDK_STOP);
+            return;
         case kEdited:
             if (title != edited) return;
             require(!loading && !error_reason && current == origin + "/loads", "title change kept page");
             break;
+        case kInterrupted:
         case kDownloaded:
         case kNoContent:
         case kBlocked:
@@ -629,16 +633,6 @@ void event(void *, const WindowsEvent *e) {
                 step.load(), url.c_str(), loading, title.c_str(), error_reason, failed_url.c_str());
             if (url == origin + "/empty") require(title.empty(), "never pair new URL with old or synthesized title");
             if (loads && url == origin + "/b") require(title != "Ready", "new page must not carry the previous title");
-            if (error_reason || (!loading && loads && (step == kDownloaded || step == kNoContent))) {
-                const auto &evidence = fixture->webviews.at(webViewKey(1, "browser")).navigation_evidence;
-                const auto *doc = evidence.mainDocument();
-                fprintf(stderr, "WebView2 %s mainFrame=[%s] requestId=[%s] loaderId=[%s] errorText=[%s] "
-                    "refused=%d attachment=%d noContent=%d cancelled=%d\n", scenario, narrow(evidence.main_frame).c_str(),
-                    doc ? narrow(doc->request_id).c_str() : "", narrow(evidence.error_loader).c_str(),
-                    doc ? narrow(doc->error).c_str() : "", evidence.result == WebViewDocumentResult::refused,
-                    evidence.result == WebViewDocumentResult::attachment, evidence.result == WebViewDocumentResult::no_content,
-                    doc && doc->cancelled);
-            }
             if (error_reason)
                 require((retry && step == 0) || (loads && (step == kFirstRefusal || step == kRefused)),
                     "unexpected load error");
@@ -670,17 +664,6 @@ int main(int argc, char **argv) {
     if (loads) load_case = scenario;
     online = !retry;
     step = loads ? (load_case == "first-refusal" ? kFirstRefusal : kReady) : (retry ? 0 : 1);
-    if (load_case == "normal") {
-        using Result = WebViewDocumentResult;
-        constexpr auto aborted = COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED;
-        require(webViewLoadError(COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, 0, Result::unknown) == NATIVE_SDK_WEBVIEW_ERROR_OTHER,
-            "unknown status with no response alone is not a network error");
-        require(webViewLoadError(aborted, 0, Result::unknown) == NATIVE_SDK_WEBVIEW_ERROR_NETWORK &&
-                webViewLoadError(aborted, 0, Result::failed) == NATIVE_SDK_WEBVIEW_ERROR_NETWORK,
-            "connection aborts remain network errors without evidence of cancellation");
-        require(!webViewLoadError(aborted, 0, Result::attachment) && !webViewLoadError(aborted, 0, Result::no_content) &&
-                !webViewLoadError(aborted, 0, Result::cancelled), "document interruptions have no error");
-    }
     WSADATA data;
     require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "winsock");
     listener = socket(AF_INET, SOCK_STREAM, 0);

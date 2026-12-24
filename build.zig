@@ -930,27 +930,6 @@ pub fn build(b: *std.Build) void {
     };
 
     const test_step = b.step("test", "Run package and framework tests");
-
-    // Exercise the WebView2 protocol helpers even without a Windows runtime.
-    const title_step = b.step("test-windows-webview-title", "Check title reads and refused navigation evidence on the base WebView2 interface");
-    const title_source = b.path("src/platform/windows/webview_protocol_test.cpp");
-    if (b.graph.host.result.os.tag == .macos) {
-        const compile_title = b.addSystemCommand(&.{ "xcrun", "clang++", "-std=c++17" });
-        compile_title.addFileArg(title_source);
-        compile_title.addFileInput(b.path("src/platform/windows/webview_protocol.h"));
-        compile_title.addArg("-o");
-        const check_title = b.addSystemCommand(&.{"env"});
-        check_title.addFileArg(compile_title.addOutputFileArg("webview-title-test"));
-        title_step.dependOn(&check_title.step);
-    } else {
-        const title_mod = b.createModule(.{ .target = b.graph.host, .optimize = optimize, .link_libc = true });
-        if (b.graph.host.result.abi != .msvc) title_mod.linkSystemLibrary("c++", .{});
-        title_mod.addCSourceFile(.{ .file = title_source, .flags = &.{"-std=c++17"} });
-        const title_run = b.addRunArtifact(b.addExecutable(.{ .name = "webview-title-test", .root_module = title_mod }));
-        title_run.expectExitCode(0);
-        title_step.dependOn(&title_run.step);
-    }
-
     if (b.graph.host.result.os.tag == .windows) {
         // The Windows host's loop model against a real WebView, with the
         // production host compiled into the harness (see
@@ -996,13 +975,12 @@ pub fn build(b: *std.Build) void {
         // Each scenario owns a fresh WebView and watchdog. A failing assertion
         // fails the aggregate step without skipping any of its siblings.
         const loads_step = b.step("test-windows-webview-loads", "Exercise WebView2 load states without popup or history tests");
-        for ([_][]const u8{ "normal", "first-refusal", "later-refusal", "stop", "title", "untitled", "site-404", "download", "204", "blocked" }) |scenario| {
+        for ([_][]const u8{ "normal", "first-refusal", "later-refusal", "stop", "stop-early", "title", "untitled", "site-404", "download", "204", "blocked" }) |scenario| {
             const run = windowsHostHarnessRun(b, navigation_test, loop_target);
             run.addArgs(&.{ "--loads", scenario });
             run.setName(b.fmt("WebView2 child load {s}", .{scenario}));
             loads_step.dependOn(&run.step);
         }
-        loads_step.dependOn(title_step);
         const navigation_step = b.step("test-windows-webview-navigation", "Exercise WebView2 child load state, stop, history, retry, popup events and visibility");
         navigation_step.dependOn(loads_step);
         navigation_step.dependOn(&navigation_run.step);
