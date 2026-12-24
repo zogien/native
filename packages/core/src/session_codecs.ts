@@ -115,7 +115,7 @@ function nscjSchema(record: number, name: string): NscJournalField[] {
     case "app_activated": return nscjFields([]);
     case "app_deactivated": return nscjFields([]);
     case "app_reopened": return nscjFields([["has_visible_windows", "bool", ""]]);
-    case "webview_navigation": return nscjFields([["window_id", "u64", ""], ["label", "str", ""], ["url", "str", ""], ["can_go_back", "bool", ""], ["can_go_forward", "bool", ""]]);
+    case "webview_navigation": return nscjFields([["window_id", "u64", ""], ["label", "str", ""], ["url", "str", ""], ["can_go_back", "bool", ""], ["can_go_forward", "bool", ""], ["loading", "bool", ""], ["title", "str", ""], ["error", "optional-webview-error", ""]]);
     case "webview_new_window": return nscjFields([["window_id", "u64", ""], ["label", "str", ""], ["url", "str", ""]]);
     case "webview_download": return nscjFields([["window_id", "u64", ""], ["label", "str", ""], ["id", "u64", ""], ["state", "enum", "WebViewDownloadState"], ["url", "str", ""], ["path", "str", ""]]);
     case "frame_requested": return nscjFields([]);
@@ -137,6 +137,7 @@ function nscjEnumValid(domain: string, value: number): boolean {
   switch (domain) {
     case "WebViewProcess": return value >= 0 && value <= 1;
     case "WebViewProcessGoneReason": return value >= 0 && value <= 5;
+    case "WebViewErrorReason": return value >= 1 && value <= 5;
     case "WebViewDownloadState": return value >= 0 && value <= 3;
     case "ColorScheme": return value >= 0 && value <= 1;
     case "AudioEventKind": return value >= 0 && value <= 4;
@@ -241,6 +242,11 @@ class NscJournalCursor implements nscContracts.Acyclic {
         const names = ["primary", "command", "control", "option", "shift"]; let mask = 0;
         for (let i = 0; i < names.length; i++) if (this.slot(path + "." + names[i]!)[0] === 1) mask |= 1 << i;
         const bits = new Uint8Array(1); bits[0] = mask; this.write(bits);
+      }
+    } else if (kind === "optional-webview-error") {
+      if (this.scalar(path, "bool", "") !== 0) {
+        this.string(path + ".url");
+        this.scalar(path + ".reason", "enum", "WebViewErrorReason");
       }
     } else if (kind === "optional-point" || kind === "optional-i64" || kind === "optional-usize" || kind === "optional-range") {
       if (this.scalar(path, "bool", "") !== 0) {

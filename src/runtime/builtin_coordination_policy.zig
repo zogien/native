@@ -60,6 +60,7 @@ pub const Verb = enum(u8) {
     webview_goBack,
     webview_goForward,
     webview_reload,
+    webview_stop,
 };
 pub const Program = struct {
     bytes: [512]u8 = @splat(0xa5),

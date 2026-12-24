@@ -297,7 +297,7 @@ pub fn RuntimeWindowViewRuntime(comptime Runtime: type) type {
             while (cursor + 1 < self.webview_count) : (cursor += 1) {
                 const next = self.webviews[cursor + 1];
                 self.webviews[cursor] = next;
-                self.webviews[cursor].current_url = self.webviews[cursor].current_url_storage[0..next.current_url.len];
+                self.webviews[cursor].bindNavigation();
                 self.webviews[cursor].label = copyInto(&self.webviews[cursor].label_storage, next.label) catch unreachable;
                 self.webviews[cursor].parent = if (next.parent) |parent| copyInto(&self.webviews[cursor].parent_storage, parent) catch unreachable else null;
                 self.webviews[cursor].url = copyInto(&self.webviews[cursor].url_storage, next.url) catch unreachable;

@@ -209,6 +209,8 @@ pub const ShellTab = app_manifest.ShellTab;
 pub const ShellPrimaryAction = app_manifest.ShellPrimaryAction;
 pub const ShellChrome = app_manifest.ShellChrome;
 
+pub const WebViewErrorReason = platform.WebViewErrorReason;
+pub const WebViewLoadError = platform.WebViewLoadError;
 pub const WebViewAction = platform.WebViewAction;
 pub const WebViewSource = platform.WebViewSource;
 pub const WebViewSourceKind = platform.WebViewSourceKind;

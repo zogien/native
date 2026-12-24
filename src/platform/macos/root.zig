@@ -187,6 +187,12 @@ const AppKitEvent = extern struct {
     webview_url_len: usize,
     can_go_back: c_int,
     can_go_forward: c_int,
+    webview_loading: c_int,
+    webview_title: [*]const u8,
+    webview_title_len: usize,
+    webview_error_reason: c_int,
+    webview_error_url: [*]const u8,
+    webview_error_url_len: usize,
 };
 
 const AppKitCallback = *const fn (context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) void;
@@ -1140,13 +1146,7 @@ fn appkitCallback(context: ?*anyopaque, event: *const AppKitEvent) callconv(.c) 
             .reason = event.update_error[0..event.update_error_len],
             .user_initiated = event.update_user_initiated != 0,
         } }),
-        .webview_navigation => state.emit(.{ .webview_navigation = .{
-            .window_id = event.window_id,
-            .label = event.view_label[0..event.view_label_len],
-            .url = event.webview_url[0..event.webview_url_len],
-            .can_go_back = event.can_go_back != 0,
-            .can_go_forward = event.can_go_forward != 0,
-        } }),
+        .webview_navigation => state.emit(.{ .webview_navigation = platform_mod.WebViewNavigationEvent.fromNative(event) }),
         .webview_new_window => state.emit(.{ .webview_new_window = .{
             .window_id = event.window_id,
             .label = event.view_label[0..event.view_label_len],

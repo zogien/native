@@ -140,6 +140,12 @@ typedef struct {
     size_t webview_url_len;
     int can_go_back;
     int can_go_forward;
+    int webview_loading;
+    const char *webview_title;
+    size_t webview_title_len;
+    int webview_error_reason;
+    const char *webview_error_url;
+    size_t webview_error_url_len;
 } native_sdk_gtk_event_t;
 
 /* One context-menu entry crossing the C ABI (the same shape the macOS

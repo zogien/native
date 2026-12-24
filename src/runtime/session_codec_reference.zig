@@ -277,6 +277,13 @@ pub fn encodeEvent(event: platform.Event, buffer: []u8) JournalError![]const u8 
             if (tag == .webview_navigation) {
                 try cursor.writeBool(detail.can_go_back);
                 try cursor.writeBool(detail.can_go_forward);
+                try cursor.writeBool(detail.loading);
+                try cursor.writeStr(detail.title);
+                try cursor.writeBool(detail.@"error" != null);
+                if (detail.@"error") |failure| {
+                    try cursor.writeStr(failure.url);
+                    try cursor.writeEnum(failure.reason);
+                }
             }
         },
         .webview_download => |download| {
@@ -538,6 +545,12 @@ pub fn decodeEvent(bytes: []const u8, storage: *EventDecodeStorage) JournalError
             .url = try cursor.readStr(),
             .can_go_back = try cursor.readBool(),
             .can_go_forward = try cursor.readBool(),
+            .loading = try cursor.readBool(),
+            .title = try cursor.readStr(),
+            .@"error" = if (try cursor.readBool()) .{
+                .url = try cursor.readStr(),
+                .reason = try cursor.readEnum(platform.WebViewErrorReason),
+            } else null,
         } },
         .webview_new_window => .{ .webview_new_window = .{
             .window_id = try cursor.readInt(u64),

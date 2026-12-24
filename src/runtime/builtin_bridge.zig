@@ -138,6 +138,7 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
                 .webview_goBack => Self.webViewActionFromJson(self, request.payload, source_window_id, .go_back, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
                 .webview_goForward => Self.webViewActionFromJson(self, request.payload, source_window_id, .go_forward, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
                 .webview_reload => Self.webViewActionFromJson(self, request.payload, source_window_id, .reload, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
+                .webview_stop => Self.webViewActionFromJson(self, request.payload, source_window_id, .stop, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
                 .webview_navigate => Self.navigateWebViewFromJson(self, request.payload, source_window_id, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
                 .webview_setZoom => Self.setWebViewZoomFromJson(self, request.payload, source_window_id, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
                 .webview_setLayer => Self.setWebViewLayerFromJson(self, request.payload, source_window_id, result_buffer) catch |err| return Self.writeCompiledBuiltinError(self, request.id, err, response_buffer),
@@ -435,6 +436,8 @@ pub fn RuntimeBuiltinBridge(comptime Runtime: type) type {
                 Self.webViewActionFromJson(self, request.payload, source_window_id, .go_forward, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
             else if (std.mem.eql(u8, request.command, "native-sdk.webview.reload"))
                 Self.webViewActionFromJson(self, request.payload, source_window_id, .reload, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
+            else if (std.mem.eql(u8, request.command, "native-sdk.webview.stop"))
+                Self.webViewActionFromJson(self, request.payload, source_window_id, .stop, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
             else if (std.mem.eql(u8, request.command, "native-sdk.webview.navigate"))
                 Self.navigateWebViewFromJson(self, request.payload, source_window_id, result_buffer) catch |err| return bridge.writeErrorResponse(response_buffer, request.id, builtinBridgeErrorCode(err), builtinBridgeErrorMessage(err))
             else if (std.mem.eql(u8, request.command, "native-sdk.webview.setZoom"))

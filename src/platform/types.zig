@@ -2910,7 +2910,16 @@ pub const Appearance = struct {
     high_contrast: bool = false,
 };
 
-pub const WebViewAction = enum(u8) { go_back, go_forward, reload };
+pub const WebViewAction = enum(u8) { go_back, go_forward, reload, stop };
+
+pub const max_webview_title_bytes = 512;
+
+// Zero in the native event ABI means no error.
+pub const WebViewErrorReason = enum(u8) { network = 1, host_not_found, timeout, certificate, other };
+pub const WebViewLoadError = struct {
+    url: []const u8,
+    reason: WebViewErrorReason,
+};
 
 pub const WebViewNavigationEvent = struct {
     window_id: WindowId,
@@ -2918,6 +2927,34 @@ pub const WebViewNavigationEvent = struct {
     url: []const u8,
     can_go_back: bool,
     can_go_forward: bool,
+    loading: bool = false,
+    title: []const u8 = "",
+    @"error": ?WebViewLoadError = null,
+
+    pub fn boundedTitle(value: []const u8) []const u8 {
+        if (value.len <= max_webview_title_bytes) return value;
+        var end: usize = max_webview_title_bytes;
+        while (end != 0 and value[end] & 0xc0 == 0x80) end -= 1;
+        return value[0..end];
+    }
+
+    /// The desktop hosts share this part of the event ABI. Bound external
+    /// page titles before the platform event reaches the session recorder.
+    pub fn fromNative(event: anytype) WebViewNavigationEvent {
+        return .{
+            .window_id = event.window_id,
+            .label = event.view_label[0..event.view_label_len],
+            .url = event.webview_url[0..event.webview_url_len],
+            .can_go_back = event.can_go_back != 0,
+            .can_go_forward = event.can_go_forward != 0,
+            .loading = event.webview_loading != 0,
+            .title = boundedTitle(event.webview_title[0..event.webview_title_len]),
+            .@"error" = if (event.webview_error_reason == 0) null else .{
+                .url = event.webview_error_url[0..event.webview_error_url_len],
+                .reason = @enumFromInt(event.webview_error_reason),
+            },
+        };
+    }
 };
 
 pub const WebViewNewWindowEvent = struct {
